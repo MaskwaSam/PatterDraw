@@ -8,7 +8,7 @@ import {
   sanitizeProject,
 } from "./safety";
 import { cachedSha256Hex, sha256Hex } from "./sha256";
-import { recentProjectEntries } from "./recent-projects";
+import { recentProjectEntries, recentProjectKeys, type RecentProjectSummary } from "./recent-projects";
 import {
   assertProjectFitsContentBudget,
   type ProjectContentSize,
@@ -93,6 +93,7 @@ export interface SaveAutosaveOptions {
   replacePdfBlobs?: boolean;
   /** Keep the outgoing workspace in the same transaction as its replacement. */
   parkProject?: LoadedClassroomProject;
+  consumeRecent?: RecentProjectSummary;
 }
 
 export interface LoadAutosaveOptions {
@@ -344,6 +345,7 @@ export function commitAutosaveTransaction(
   signal?: AbortSignal,
   precommitGuard?: () => void,
   parkProject?: LoadedClassroomProject,
+  consumeRecent?: RecentProjectSummary,
 ): Promise<AutosaveCommitResult> {
   if (signal?.aborted) return Promise.reject(autosaveAbortReason(signal));
   const nextRevision = nextAutosaveRevision(
@@ -396,6 +398,8 @@ export function commitAutosaveTransaction(
     let revisionReady = false;
     let keysReady = false;
     let writesQueued = false;
+    let recentReady = !consumeRecent;
+    let recentSummary: RecentProjectSummary | undefined;
 
     const abort = (error: unknown) => {
       // Preserve the actionable caller/write failure. Some IndexedDB
@@ -409,7 +413,7 @@ export function commitAutosaveTransaction(
       }
     };
     const queueWrites = () => {
-      if (!projectReady || !revisionReady || !keysReady || writesQueued) return;
+      if (!projectReady || !revisionReady || !keysReady || !recentReady || writesQueued) return;
       writesQueued = true;
       if (signal?.aborted) {
         abortForSignal();
@@ -430,6 +434,12 @@ export function commitAutosaveTransaction(
         // caller can therefore close a live-state TOCTOU after async
         // verification and Web Lock waiting without allowing a partial write.
         precommitGuard?.();
+        if (consumeRecent) {
+          if (recentSummary?.version !== consumeRecent.version) {
+            throw new Error("The recent project changed. Open Recent Projects again.");
+          }
+          for (const key of recentProjectKeys(consumeRecent.id)) store.delete(key);
+        }
         for (const [key, value] of getAutosaveWriteEntries(
           verifiedProject,
           pdfBytes,
@@ -461,6 +471,15 @@ export function commitAutosaveTransaction(
       // IndexedDB serializes that transaction across tabs even when the Web
       // Locks API is unavailable, so unchanged large PDF blobs stay untouched
       // without reopening the manifest/blob race this fallback prevents.
+      if (consumeRecent) {
+        const recentRequest = store.get(recentProjectKeys(consumeRecent.id)[0]);
+        recentRequest.onsuccess = () => {
+          recentSummary = recentRequest.result as RecentProjectSummary | undefined;
+          recentReady = true;
+          queueWrites();
+        };
+        recentRequest.onerror = () => abort(recentRequest.error);
+      }
       const projectRequest = store.get(PROJECT_KEY);
       const revisionRequest = store.get(AUTOSAVE_REVISION_KEY);
       const keyRequest = store.getAllKeys();
@@ -954,6 +973,7 @@ async function setManyAndDeleteStaleAtomically(
   signal?: AbortSignal,
   precommitGuard?: () => void,
   parkProject?: LoadedClassroomProject,
+  consumeRecent?: RecentProjectSummary,
 ): Promise<AutosaveCommitResult> {
   // Unit environments can replace createStore with an unavailable test
   // double. Production browsers always use this single readwrite transaction,
@@ -1004,6 +1024,7 @@ async function setManyAndDeleteStaleAtomically(
       signal,
       precommitGuard,
       parkProject,
+      consumeRecent,
     ),
   );
 }
@@ -1031,6 +1052,9 @@ export async function saveAutosave(
   options: SaveAutosaveOptions = {},
 ): Promise<ProjectContentSize & AutosaveCommitResult> {
   throwIfAutosaveAborted(options.signal);
+  if (options.consumeRecent && (!autosaveStore || options.consumeRecent.id !== project.id)) {
+    throw new Error("Recent Projects requires transactional browser storage.");
+  }
   const writerId = options.writerId || AUTOSAVE_WRITER_ID;
   const sequence = ++writerSequence;
   const strictCas = Boolean(autosaveStore)
@@ -1137,6 +1161,7 @@ export async function saveAutosave(
         options.signal,
         options.precommitGuard,
         options.parkProject,
+        options.consumeRecent,
       );
       return;
     }

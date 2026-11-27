@@ -14668,21 +14668,24 @@ test("switches named Recent Projects and resumes the annotated PDF page", async 
   await expect.poll(() => autosavedPdfAnnotationCounts(page)).toEqual([0, 1]);
 
   const firstDialog = await recentProjectsDialog(page);
-  const newNavigation = page.waitForEvent("framenavigated", (frame) => frame === page.mainFrame());
+  await page.context().setOffline(true);
   await firstDialog.getByRole("button", { name: "New Project", exact: true }).click();
-  await newNavigation;
+  await expect(title).toHaveValue("Untitled PatterDraw canvas");
   await expect(page.locator(".app-shell")).toHaveClass(/is-board-mode/);
   await expect(page.getByRole("button", { name: "PDF", exact: true })).toBeDisabled();
   expect(await autosavePdfKeys(page)).toEqual([]);
   await title.fill("Geometry");
 
   const secondDialog = await recentProjectsDialog(page);
-  const recentNavigation = page.waitForEvent("framenavigated", (frame) => frame === page.mainFrame());
   await secondDialog.getByRole("button", { name: /^Fractions/ }).click();
-  await recentNavigation;
+
   await expect(title).toHaveValue("Fractions");
   await expect(pageTwo).toHaveAttribute("aria-current", "page", { timeout: 10_000 });
   expect(await autosavedPdfAnnotationCounts(page)).toEqual([0, 1]);
+  const active = await keyvalValue<{ id: string }>(page, "patterdraw:autosave:project:v1");
+  expect(active).toBeDefined();
+  expect(await keyvalValue(page, `patterdraw:recent:project:v1:${active?.id}`)).toBeUndefined();
+  await page.context().setOffline(false);
 
   const thirdDialog = await recentProjectsDialog(page);
   await expect(thirdDialog.getByRole("button", { name: /^Geometry/ })).toBeVisible();
@@ -14692,8 +14695,7 @@ test("switches named Recent Projects and resumes the annotated PDF page", async 
   expect(saved.suggestedFilename()).toBe("Fractions.patterdraw");
   const savedBytes = await downloadBytes(saved);
 
-  await recentProjectsDialog(page);
-  await page.getByLabel("Open saved project archive", { exact: true }).setInputFiles({
+  await page.getByLabel("Open project file", { exact: true }).setInputFiles({
     name: saved.suggestedFilename(),
     mimeType: "application/vnd.patterdraw+zip",
     buffer: savedBytes,
@@ -14715,6 +14717,7 @@ test("keeps the active project when parking it in Recent Projects fails", async 
     const put = IDBObjectStore.prototype.put;
     IDBObjectStore.prototype.put = function (value, key) {
       if (typeof key === "string" && key.startsWith("patterdraw:recent:project:")) {
+        IDBObjectStore.prototype.put = put;
         throw new DOMException("Test quota failure", "QuotaExceededError");
       }
       return put.call(this, value, key);
@@ -14728,4 +14731,23 @@ test("keeps the active project when parking it in Recent Projects fails", async 
   expect((await keyvalValue<{ title: string }>(page, "patterdraw:autosave:project:v1"))?.title)
     .toBe("Keep this lesson");
   await expect(dialog.getByText("No previous projects yet")).toBeVisible();
+  await dialog.getByRole("button", { name: "Close", exact: true }).click();
+  await title.fill("Autosave recovered");
+  await expect(page.getByText("Saved locally", { exact: true })).toBeVisible();
+  expect((await keyvalValue<{ title: string }>(page, "patterdraw:autosave:project:v1"))?.title)
+    .toBe("Autosave recovered");
+});
+
+test("restores the outgoing lesson if its replacement archive is invalid", async ({ page }) => {
+  const title = page.getByRole("textbox", { name: "Project title", exact: true });
+  await title.fill("Preserve the original lesson");
+  await page.getByLabel("Open project file", { exact: true }).setInputFiles({
+    name: "damaged.patterdraw",
+    mimeType: "application/vnd.patterdraw+zip",
+    buffer: Buffer.from("This file is not a project archive"),
+  });
+  await confirmProjectOpenWithoutDownloading(page);
+  await expect(page.getByRole("alert")).toBeVisible();
+  await expect(title).toHaveValue("Preserve the original lesson");
+  await expect(page.getByText("Saved locally", { exact: true })).toBeVisible();
 });

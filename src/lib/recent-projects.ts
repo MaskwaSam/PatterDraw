@@ -62,13 +62,19 @@ export async function listRecentProjects(): Promise<RecentProjectSummary[]> {
     .sort((first, second) => second.leftAt - first.leftAt);
 }
 
-export async function loadRecentProject(id: string): Promise<LoadedClassroomProject> {
-  const loaded = await get<LoadedClassroomProject>(PROJECT_PREFIX + id);
-  if (!loaded || loaded.project.id !== id) {
+export function recentProjectKeys(id: string): [string, string] {
+  return [SUMMARY_PREFIX + id, PROJECT_PREFIX + id];
+}
+
+export async function loadRecentProject(id: string): Promise<LoadedClassroomProject & { summary: RecentProjectSummary }> {
+  const [summary, loaded] = await getMany(recentProjectKeys(id)) as [
+    RecentProjectSummary | undefined, LoadedClassroomProject | undefined,
+  ];
+  if (!summary || summary.id !== id || !loaded || loaded.project.id !== id) {
     throw new Error("This recent project is no longer available.");
   }
   assertSafeProject(loaded.project);
-  return { project: sanitizeProject(loaded.project), pdfBytes: loaded.pdfBytes };
+  return { project: sanitizeProject(loaded.project), pdfBytes: loaded.pdfBytes, summary };
 }
 
 export async function deleteRecentProject(entry: RecentProjectSummary): Promise<boolean> {
@@ -98,10 +104,6 @@ export function readRecentProjectSwitch(): RecentProjectSwitch | null {
   } catch {
     return null;
   }
-}
-
-export function writeRecentProjectSwitch(intent: RecentProjectSwitch): void {
-  sessionStorage.setItem(SWITCH_KEY, JSON.stringify(intent));
 }
 
 export function clearRecentProjectSwitch(): void {
