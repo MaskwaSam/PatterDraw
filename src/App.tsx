@@ -7093,7 +7093,12 @@ export default function App() {
           { signal: operation.signal },
         );
         if (!isCurrentOperation()) return;
-        const recentCopy = await getRecentProjectSummary(loaded.project.id);
+        const recentCopy = await getRecentProjectSummary(loaded.project.id).catch((error) => {
+          // A confirmed recovery import can still open in memory when the
+          // browser's local store is unreadable.
+          if (!replaceProtectedAutosave || keepOutgoingInRecents) throw error;
+          return undefined;
+        });
         if (!isCurrentOperation()) return;
         if (recentCopy || (keepOutgoingInRecents && loaded.project.id === projectRef.current?.id)) {
           loaded.project = {
