@@ -42,6 +42,7 @@ interface TopBarProps {
   onPdfPreferenceChange: (key: PdfPreferenceKey, enabled: boolean) => void;
   onThemePreferenceChange: (preference: ThemePreference) => void;
   onOpenShortcutHelp: (returnFocusTarget?: HTMLElement | null) => void;
+  onOpenRecentProjects?: (returnFocusTarget?: HTMLElement | null) => void;
   onOpenRecoveryHistory: (returnFocusTarget?: HTMLElement | null) => void;
   recoveryHistoryCount: number;
   onRestoreFeaturePreferences: () => void;
@@ -255,6 +256,7 @@ export function TopBar({
   onPdfPreferenceChange,
   onThemePreferenceChange,
   onOpenShortcutHelp,
+  onOpenRecentProjects,
   onOpenRecoveryHistory,
   recoveryHistoryCount,
   onRestoreFeaturePreferences,
@@ -296,6 +298,7 @@ export function TopBar({
           onPdfPreferenceChange={onPdfPreferenceChange}
           onThemePreferenceChange={onThemePreferenceChange}
           onOpenShortcutHelp={onOpenShortcutHelp}
+          onOpenRecentProjects={onOpenRecentProjects}
           onOpenRecoveryHistory={onOpenRecoveryHistory}
           recoveryHistoryCount={recoveryHistoryCount}
           onRestorePdfDefaults={onRestorePdfPreferences}

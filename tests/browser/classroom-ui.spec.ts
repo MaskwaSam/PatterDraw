@@ -14642,3 +14642,90 @@ test("protects the main board from a stale clear when the active scene changes d
   await expect(page.locator("#pdf-page-rail .pdf-page-item")).toHaveCount(1);
   await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
 });
+
+async function recentProjectsDialog(page: import("@playwright/test").Page) {
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.getByRole("dialog", { name: "Settings", exact: true })
+    .getByRole("button", { name: /Recent Projects/ }).click();
+  return page.getByRole("dialog", { name: "Recent Projects", exact: true });
+}
+
+test("switches named Recent Projects and resumes the annotated PDF page", async ({ page }) => {
+  test.setTimeout(35_000);
+  const title = page.getByRole("textbox", { name: "Project title", exact: true });
+  const document = await PDFDocument.create();
+  document.addPage([500, 700]);
+  document.addPage([500, 700]);
+  await page.getByLabel("Open project file").setInputFiles({
+    name: "fractions.pdf",
+    mimeType: "application/pdf",
+    buffer: Buffer.from(await document.save()),
+  });
+  await title.fill("Fractions");
+  const pageTwo = page.locator(".pdf-page-open").nth(1);
+  await pageTwo.click();
+  await drawPdfRectangleAnnotation(page, { x: 310, y: 230 }, { x: 395, y: 290 });
+  await expect.poll(() => autosavedPdfAnnotationCounts(page)).toEqual([0, 1]);
+
+  const firstDialog = await recentProjectsDialog(page);
+  const newNavigation = page.waitForEvent("framenavigated", (frame) => frame === page.mainFrame());
+  await firstDialog.getByRole("button", { name: "New Project", exact: true }).click();
+  await newNavigation;
+  await expect(page.locator(".app-shell")).toHaveClass(/is-board-mode/);
+  await expect(page.getByRole("button", { name: "PDF", exact: true })).toBeDisabled();
+  expect(await autosavePdfKeys(page)).toEqual([]);
+  await title.fill("Geometry");
+
+  const secondDialog = await recentProjectsDialog(page);
+  const recentNavigation = page.waitForEvent("framenavigated", (frame) => frame === page.mainFrame());
+  await secondDialog.getByRole("button", { name: /^Fractions/ }).click();
+  await recentNavigation;
+  await expect(title).toHaveValue("Fractions");
+  await expect(pageTwo).toHaveAttribute("aria-current", "page", { timeout: 10_000 });
+  expect(await autosavedPdfAnnotationCounts(page)).toEqual([0, 1]);
+
+  const thirdDialog = await recentProjectsDialog(page);
+  await expect(thirdDialog.getByRole("button", { name: /^Geometry/ })).toBeVisible();
+  const download = page.waitForEvent("download");
+  await thirdDialog.getByRole("button", { name: "Save Project File" }).click();
+  const saved = await download;
+  expect(saved.suggestedFilename()).toBe("Fractions.patterdraw");
+  const savedBytes = await downloadBytes(saved);
+
+  await recentProjectsDialog(page);
+  await page.getByLabel("Open saved project archive", { exact: true }).setInputFiles({
+    name: saved.suggestedFilename(),
+    mimeType: "application/vnd.patterdraw+zip",
+    buffer: savedBytes,
+  });
+  await confirmProjectOpenWithoutDownloading(page);
+  await expect(title).toHaveValue("Fractions (copy)");
+  const importedDialog = await recentProjectsDialog(page);
+  await expect(importedDialog.getByRole("button", { name: /^Fractions \d/ })).toBeVisible();
+  page.once("dialog", (confirmation) => void confirmation.accept());
+  await importedDialog.getByRole("button", { name: "Remove Geometry from Recent Projects" }).click();
+  await expect(importedDialog.getByRole("button", { name: /^Geometry/ })).toHaveCount(0);
+});
+
+test("keeps the active project when parking it in Recent Projects fails", async ({ page }) => {
+  const title = page.getByRole("textbox", { name: "Project title", exact: true });
+  await title.fill("Keep this lesson");
+  await expect(page.getByText("Saved locally", { exact: true })).toBeVisible();
+  await page.evaluate(() => {
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (value, key) {
+      if (typeof key === "string" && key.startsWith("patterdraw:recent:project:")) {
+        throw new DOMException("Test quota failure", "QuotaExceededError");
+      }
+      return put.call(this, value, key);
+    };
+  });
+
+  const dialog = await recentProjectsDialog(page);
+  await dialog.getByRole("button", { name: "New Project", exact: true }).click();
+  await expect(dialog.getByRole("alert")).toContainText("Your current workspace is still open");
+  await expect(title).toHaveValue("Keep this lesson");
+  expect((await keyvalValue<{ title: string }>(page, "patterdraw:autosave:project:v1"))?.title)
+    .toBe("Keep this lesson");
+  await expect(dialog.getByText("No previous projects yet")).toBeVisible();
+});

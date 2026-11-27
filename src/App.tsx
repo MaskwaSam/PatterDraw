@@ -90,6 +90,18 @@ import { EquationDialog } from "./components/EquationDialog";
 import { MermaidDialog } from "./components/MermaidDialog";
 import { ProjectFindPanel } from "./components/ProjectFindPanel";
 import { useModalDialog } from "./components/useModalDialog";
+import { RecentProjectsDialog } from "./components/RecentProjectsDialog";
+import {
+  clearRecentProjectSwitch,
+  deleteRecentProject,
+  getRecentProjectSummary,
+  listRecentProjects,
+  loadRecentProject,
+  readRecentProjectSwitch,
+  recentProjectTitle,
+  writeRecentProjectSwitch,
+  type RecentProjectSummary,
+} from "./lib/recent-projects";
 import { ScreenshotCaptureOverlay } from "./components/ScreenshotCaptureOverlay";
 import { ObsCaptureGuide } from "./components/ObsCaptureGuide";
 import { WorkspaceStatusControls } from "./components/WorkspaceStatusControls";
@@ -117,6 +129,7 @@ import { createBlankProject } from "./types";
 import {
   AutosaveConflictError,
   autosaveManifestHash,
+  autosaveManifestsMatch,
   loadAutosave,
   saveAutosave,
 } from "./lib/persistence";
@@ -519,6 +532,7 @@ type PendingVisualPdfFallback = {
   boardTheme: "light" | "dark";
 };
 type PendingProjectSwitch = {
+  keepOutgoingInRecents?: boolean;
   file: File;
   processing: boolean;
 };
@@ -3155,6 +3169,12 @@ export default function App() {
   ));
   const [exportOpen, setExportOpen] = useState(false);
   const [pendingVisualPdfFallback, setPendingVisualPdfFallback] = useState<PendingVisualPdfFallback | null>(null);
+  const [isRecentProjectsOpen, setIsRecentProjectsOpen] = useState(false);
+  const [recentProjectEntries, setRecentProjectEntries] = useState<RecentProjectSummary[] | null>(null);
+  const [recentProjectsError, setRecentProjectsError] = useState<string | null>(null);
+  const [recentProjectsBusy, setRecentProjectsBusy] = useState(false);
+  const recentProjectsBusyRef = useRef(false);
+  const recentProjectsReturnFocusRef = useRef<HTMLElement | null>(null);
   const [pendingProjectSwitch, setPendingProjectSwitch] = useState<PendingProjectSwitch | null>(null);
   const [pendingBoardClear, setPendingBoardClear] = useState<{
     projectId: string;
@@ -3396,6 +3416,7 @@ export default function App() {
     featurePreferences.snapToObjects,
   ]);
   const inputRef = useRef<HTMLInputElement>(null);
+  const recentProjectFileInputRef = useRef<HTMLInputElement>(null);
   const pdfOpenInputRef = useRef<HTMLInputElement>(null);
   const pdfInsertInputRef = useRef<HTMLInputElement>(null);
   const pdfInsertTriggerRef = useRef<HTMLButtonElement | null>(null);
@@ -4976,9 +4997,55 @@ export default function App() {
     loadAutosave({ signal: controller.signal })
       .then(async (loaded) => {
         if (!isCurrentStartupLoad()) return;
+        let resumePdf = false;
+        const switchIntent = readRecentProjectSwitch();
+        if (
+          switchIntent
+          && loaded?.project.id === switchIntent.blankId
+          && loaded.autosaveManifestHash === switchIntent.blankManifestHash
+        ) {
+          try {
+            const recent = await loadRecentProject(switchIntent.recentId);
+            if (!isCurrentStartupLoad()) return;
+            if (featurePreferencesRef.current.pdf && recent.project.scenes[recent.project.activeSceneId]?.pdfPage) {
+              resumePdf = true;
+            }
+            await saveAutosave(recent.project, recent.pdfBytes, {
+              prepared: true,
+              replacePdfBlobs: true,
+              expectedRevision: loaded.autosaveRevision,
+              expectedManifestHash: loaded.autosaveManifestHash,
+              signal: controller.signal,
+            });
+            if (!isCurrentStartupLoad()) return;
+            loaded = {
+              ...loaded,
+              project: recent.project,
+              pdfBytes: recent.pdfBytes,
+            };
+          } catch (error) {
+            if (!isCurrentStartupLoad() || isAbortLikeError(error)) return;
+            resumePdf = false;
+            setErrorMessage(`Recent project could not be opened. The saved copy remains in Recent Projects. ${error instanceof Error ? error.message : String(error)}`);
+            if (error instanceof AutosaveConflictError) {
+              // Preserve the normal startup conflict protection on the blank
+              // workspace if another tab won the replacement.
+              autosaveSuspendedRef.current = true;
+              setAutosaveRecoveryKind("conflict");
+              setAutosaveRecoveryDetail(error.message);
+              setSaveStatus("error");
+            }
+          }
+        }
+        if (switchIntent && isCurrentStartupLoad()) {
+          if (loaded?.project.id === switchIntent.blankId && loaded.autosaveManifestHash !== switchIntent.blankManifestHash) {
+            setErrorMessage("The workspace changed during the switch. Choose the lesson again in Recent Projects.");
+          }
+          clearRecentProjectSwitch();
+        }
         if (loaded) {
           const framesVisible = loaded.project.slideFramesVisible !== false;
-          const loadedStartupProject = projectForBoardStartup(loaded.project);
+          const loadedStartupProject = resumePdf ? loaded.project : projectForBoardStartup(loaded.project);
           const preparedAlarms = await prepareClassroomAlarmPublication(
             loadedStartupProject,
             Date.now(),
@@ -5016,6 +5083,7 @@ export default function App() {
           // startup does not have to rediscover the same unsafe generation.
           skipNextAutosaveEffectRef.current = startupProject === loadedStartupProject;
           setAreSlideFramesVisible(framesVisible);
+          if (resumePdf) setWorkspaceMode("pdf");
           setProject(startupProject);
           setPdfBytes(loaded.pdfBytes);
           if (!await activatePublishedClassroomAlarmReceipts(preparedAlarms.receipts)) {
@@ -6526,6 +6594,7 @@ export default function App() {
     loaded: LoadedClassroomProject,
     operation?: FileOpenOperation,
     forceOverwriteProtectedCopy = false,
+    keepOutgoingInRecents = false,
   ): Promise<boolean> => {
     const isCurrentOperation = () => !operation || isCurrentFileOpenOperation(operation);
     if (!isCurrentOperation()) return false;
@@ -6537,6 +6606,12 @@ export default function App() {
     const outgoingProject = commitLiveScenePersistence(
       hydratedSceneIdRef.current || activeSceneIdRef.current || projectRef.current?.activeSceneId || "",
     );
+    const outgoingPdfBytes = pdfBytesRef.current;
+    const parkProject = keepOutgoingInRecents && outgoingProject
+      && outgoingProject.id !== loaded.project.id
+      && projectNeedsSwitchProtection(outgoingProject)
+      ? { project: outgoingProject, pdfBytes: outgoingPdfBytes }
+      : undefined;
     flushAutosave(true);
     await autosaveQueueRef.current.catch(() => undefined);
     if (!isCurrentOperation()) return false;
@@ -6632,6 +6707,19 @@ export default function App() {
         forceOverwrite: forceOverwriteProtectedCopy,
         replacePdfBlobs: true,
         signal: operation?.signal,
+        parkProject,
+        precommitGuard: keepOutgoingInRecents ? () => {
+          if (
+            pdfBytesRef.current !== outgoingPdfBytes
+            || (
+              projectRef.current !== outgoingProject
+              && !autosaveManifestsMatch(outgoingProject ?? undefined, projectRef.current ?? undefined)
+            )
+            || autosaveSuspensionGenerationRef.current !== operation?.generation
+          ) {
+            throw new Error("The current project changed during the switch. Try again.");
+          }
+        } : undefined,
       },
     ).then((contentSize) => {
       autosaveContentBytesRef.current = contentSize.totalBytes;
@@ -6658,6 +6746,22 @@ export default function App() {
       if (!await restoreOutgoingAlarmsAfterAbandon()) {
         setErrorMessage("The superseded project open was stopped, but its prior classroom timers had to be paused because their exact alarm schedule could not be restored.");
       }
+      return false;
+    }
+    if (keepOutgoingInRecents && !replacementSaved) {
+      await rollbackPreparedClassroomAlarmReceipts(preparedAlarms.receipts);
+      const restored = await restoreOutgoingAlarmsAfterAbandon();
+      autosaveSuspendedRef.current = Boolean(replacementConflict);
+      autosaveSuspensionGenerationRef.current = null;
+      autosaveCoveredSnapshotRef.current = null;
+      autosaveDirtyRef.current = true;
+      autosaveNeedsUnloadWarningRef.current = true;
+      setSaveStatus("error");
+      if (replacementConflict) {
+        setAutosaveRecoveryKind("conflict");
+        setAutosaveRecoveryDetail(replacementConflict.message);
+      }
+      if (!restored) setErrorMessage("The project stayed open, but some classroom timers had to be paused.");
       return false;
     }
     if (!replacementSaved) {
@@ -6752,6 +6856,7 @@ export default function App() {
   const openFileAfterProtection = useCallback(async (
     file: File,
     compatibilityAttempt?: PdfCompatibilityAttempt,
+    keepOutgoingInRecents = false,
   ) => {
     const operation = beginFileOpenOperation();
     const isCurrentOperation = () => isCurrentFileOpenOperation(operation);
@@ -6988,8 +7093,18 @@ export default function App() {
           { signal: operation.signal },
         );
         if (!isCurrentOperation()) return;
+        const recentCopy = await getRecentProjectSummary(loaded.project.id);
+        if (!isCurrentOperation()) return;
+        if (recentCopy || (keepOutgoingInRecents && loaded.project.id === projectRef.current?.id)) {
+          loaded.project = {
+            ...loaded.project,
+            id: createLocalId(),
+            title: `${recentProjectTitle(loaded.project)} (copy)`,
+            titleMode: "custom",
+          };
+        }
         setBusyMessage(`Saving ${file.name} locally…`);
-        await openLoadedProject(loaded, operation, replaceProtectedAutosave);
+        await openLoadedProject(loaded, operation, replaceProtectedAutosave, keepOutgoingInRecents);
       } else if (
         lowerName.endsWith(".excalidraw")
         || file.type === "application/vnd.excalidraw+json"
@@ -7094,7 +7209,7 @@ export default function App() {
     restoreAbandonedOpenClassroomAlarms,
   ]);
 
-  const handleFile = useCallback(async (file: File) => {
+  const handleFile = useCallback(async (file: File, keepOutgoingInRecents = false) => {
     const lowerName = file.name.toLowerCase();
     const replacesProject = lowerName.endsWith(".patterdraw")
       || lowerName.endsWith(".canvasclassroom")
@@ -7108,11 +7223,11 @@ export default function App() {
           || "",
       ) ?? projectRef.current;
       if (current && projectNeedsSwitchProtection(current)) {
-        setPendingProjectSwitch({ file, processing: false });
+        setPendingProjectSwitch({ file, processing: false, keepOutgoingInRecents });
         return;
       }
     }
-    await openFileAfterProtection(file);
+    await openFileAfterProtection(file, undefined, keepOutgoingInRecents);
   }, [commitLiveScenePersistence, openFileAfterProtection]);
 
   const saveProjectFile = useCallback(async (): Promise<boolean> => {
@@ -7155,6 +7270,76 @@ export default function App() {
       }
     }
   }, [beginFileOpenOperation, commitCurrentLiveScenePersistence, isCurrentFileOpenOperation]);
+
+  const openRecentProjects = useCallback((returnFocusTarget?: HTMLElement | null) => {
+    recentProjectsReturnFocusRef.current = returnFocusTarget ?? null;
+    setRecentProjectsError(null);
+    setRecentProjectEntries(null);
+    setIsRecentProjectsOpen(true);
+    void listRecentProjects()
+      .then(setRecentProjectEntries)
+      .catch(() => setRecentProjectsError("Recent Projects could not be read from this browser."));
+  }, []);
+
+  const switchRecentProject = useCallback(async (recentId?: string) => {
+    if (recentProjectsBusyRef.current || busyMessage || autosaveSuspendedRef.current) {
+      setRecentProjectsError("Finish the current operation or resolve the autosave issue before switching.");
+      return;
+    }
+    recentProjectsBusyRef.current = true;
+    setRecentProjectsBusy(true);
+    setRecentProjectsError(null);
+    setErrorMessage(null);
+    const operation = beginFileOpenOperation();
+    const blank = createBlankProject();
+    let completed = false;
+    try {
+      // The narrow, tab-local intent only applies after the matching blank
+      // autosave commits. The reload drops the old editor and PDF caches
+      // before startup fetches the selected workspace from IndexedDB.
+      if (recentId) {
+        const blankManifestHash = autosaveManifestHash(blank);
+        if (!blankManifestHash) throw new Error("The new workspace could not be prepared.");
+        writeRecentProjectSwitch({ blankId: blank.id, blankManifestHash, recentId });
+      }
+      setBusyMessage("Saving the current project…");
+      completed = await openLoadedProject({ project: blank, pdfBytes: {} }, operation, false, true);
+      if (!completed) {
+        setRecentProjectsError("The project could not be switched. Your current workspace is still open.");
+        return;
+      }
+      window.location.reload();
+    } catch (error) {
+      setRecentProjectsError(error instanceof Error ? error.message : String(error));
+    } finally {
+      if (!completed) {
+        if (recentId) clearRecentProjectSwitch();
+        recentProjectsBusyRef.current = false;
+        setRecentProjectsBusy(false);
+        if (isCurrentFileOpenOperation(operation)) setBusyMessage(null);
+      }
+    }
+  }, [beginFileOpenOperation, busyMessage, isCurrentFileOpenOperation, openLoadedProject]);
+
+  const removeRecentProject = useCallback(async (entry: RecentProjectSummary) => {
+    if (recentProjectsBusyRef.current || !window.confirm(`Remove the saved local project “${entry.title}”?`)) return;
+    recentProjectsBusyRef.current = true;
+    setRecentProjectsBusy(true);
+    setRecentProjectsError(null);
+    try {
+      if (await deleteRecentProject(entry)) {
+        setRecentProjectEntries((entries) => entries?.filter(({ id }) => id !== entry.id) ?? null);
+      } else {
+        setRecentProjectEntries(await listRecentProjects());
+        setRecentProjectsError("This project changed since the list opened. Review the updated copy before removing it.");
+      }
+    } catch {
+      setRecentProjectsError("This browser could not remove the saved project.");
+    } finally {
+      recentProjectsBusyRef.current = false;
+      setRecentProjectsBusy(false);
+    }
+  }, []);
 
   const pauseUnauthorizedLiveClassroomTimeWidgets = useCallback((now = Date.now()) => {
     const currentProject = projectRef.current;
@@ -7385,7 +7570,7 @@ export default function App() {
       const currentProject = commitCurrentLiveScenePersistence();
       if (!currentProject || !projectNeedsSwitchProtection(currentProject)) {
         setPendingProjectSwitch(null);
-        await openFileAfterProtection(pending.file);
+        await openFileAfterProtection(pending.file, undefined, pending.keepOutgoingInRecents);
         return;
       }
       flushAutosave(true);
@@ -7444,7 +7629,7 @@ export default function App() {
       }
       if (!isCurrentOperation()) return;
       setPendingProjectSwitch(null);
-      await openFileAfterProtection(pending.file);
+      await openFileAfterProtection(pending.file, undefined, pending.keepOutgoingInRecents);
     } catch (error) {
       if (isCurrentOperation() && !isAbortLikeError(error)) {
         setErrorMessage(error instanceof Error ? error.message : String(error));
@@ -14423,6 +14608,7 @@ export default function App() {
           onPdfPreferenceChange={setPdfPreference}
           onThemePreferenceChange={setThemePreference}
           onOpenShortcutHelp={openShortcutHelp}
+          onOpenRecentProjects={openRecentProjects}
           onOpenRecoveryHistory={openRecoveryHistory}
           recoveryHistoryCount={recoverySnapshots.length}
           onRestoreFeaturePreferences={restoreFeaturePreferences}
@@ -14917,6 +15103,28 @@ export default function App() {
         }}
       />
       <input
+        ref={recentProjectFileInputRef}
+        className="visually-hidden"
+        type="file"
+        aria-label="Open saved project archive"
+        accept=".patterdraw,.canvasclassroom"
+        onChange={(event) => {
+          const file = event.currentTarget.files?.[0];
+          event.currentTarget.value = "";
+          if (!file) return;
+          if (!/\.(?:patterdraw|canvasclassroom)$/i.test(file.name)) {
+            setRecentProjectsError("Choose a .patterdraw or .canvasclassroom project file.");
+            return;
+          }
+          if (autosaveSuspendedRef.current) {
+            setRecentProjectsError("Resolve the autosave issue before switching projects.");
+            return;
+          }
+          setIsRecentProjectsOpen(false);
+          void handleFile(file, true);
+        }}
+      />
+      <input
         ref={inputRef}
         className="visually-hidden"
         type="file"
@@ -14970,6 +15178,24 @@ export default function App() {
           onCancel={() => { if (!boardClearProcessingRef.current) setPendingBoardClear(null); }}
           onConfirm={() => void confirmBoardClear()}
           returnFocusRef={clearBoardButtonRef}
+        />
+      ) : null}
+      {isRecentProjectsOpen ? (
+        <RecentProjectsDialog
+          activeTitle={recentProjectTitle(project)}
+          entries={recentProjectEntries?.filter((entry) => entry.id !== project.id) ?? null}
+          error={recentProjectsError}
+          busy={recentProjectsBusy}
+          returnFocusRef={recentProjectsReturnFocusRef}
+          onClose={() => setIsRecentProjectsOpen(false)}
+          onNew={() => void switchRecentProject()}
+          onSave={() => {
+            setIsRecentProjectsOpen(false);
+            void saveProjectFile();
+          }}
+          onOpenFile={() => recentProjectFileInputRef.current?.click()}
+          onOpen={(id) => void switchRecentProject(id)}
+          onRemove={(entry) => void removeRecentProject(entry)}
         />
       ) : null}
       {pendingProjectSwitch ? (

@@ -8,6 +8,7 @@ import {
   sanitizeProject,
 } from "./safety";
 import { cachedSha256Hex, sha256Hex } from "./sha256";
+import { recentProjectEntries } from "./recent-projects";
 import {
   assertProjectFitsContentBudget,
   type ProjectContentSize,
@@ -90,6 +91,8 @@ export interface SaveAutosaveOptions {
   forceOverwrite?: boolean;
   /** Rewrite every referenced PDF blob as part of this save. */
   replacePdfBlobs?: boolean;
+  /** Keep the outgoing workspace in the same transaction as its replacement. */
+  parkProject?: LoadedClassroomProject;
 }
 
 export interface LoadAutosaveOptions {
@@ -340,6 +343,7 @@ export function commitAutosaveTransaction(
   expected?: AutosaveCasExpectation,
   signal?: AbortSignal,
   precommitGuard?: () => void,
+  parkProject?: LoadedClassroomProject,
 ): Promise<AutosaveCommitResult> {
   if (signal?.aborted) return Promise.reject(autosaveAbortReason(signal));
   const nextRevision = nextAutosaveRevision(
@@ -434,6 +438,9 @@ export function commitAutosaveTransaction(
           replacePdfBlobs,
         )) {
           store.put(value, key);
+        }
+        if (parkProject) {
+          for (const [key, value] of recentProjectEntries(parkProject)) store.put(value, key);
         }
         if (expected) store.put(nextRevision, AUTOSAVE_REVISION_KEY);
         for (const key of getStaleAutosaveKeys(storedKeys, referencedPdfKeys)) {
@@ -946,6 +953,7 @@ async function setManyAndDeleteStaleAtomically(
   expected?: AutosaveCasExpectation,
   signal?: AbortSignal,
   precommitGuard?: () => void,
+  parkProject?: LoadedClassroomProject,
 ): Promise<AutosaveCommitResult> {
   // Unit environments can replace createStore with an unavailable test
   // double. Production browsers always use this single readwrite transaction,
@@ -981,7 +989,7 @@ async function setManyAndDeleteStaleAtomically(
     if (expected) entries.push([AUTOSAVE_REVISION_KEY, nextRevision]);
     throwIfAutosaveAborted(signal);
     precommitGuard?.();
-    await setMany(entries);
+    await setMany(parkProject ? [...entries, ...recentProjectEntries(parkProject)] : entries);
     return { revision: nextRevision.revision, writerId: nextRevision.writerId };
   }
   return autosaveStore(
@@ -995,6 +1003,7 @@ async function setManyAndDeleteStaleAtomically(
       expected,
       signal,
       precommitGuard,
+      parkProject,
     ),
   );
 }
@@ -1087,6 +1096,17 @@ export async function saveAutosave(
   // Keep autosave's write path subject to the same image/PDF preflight as
   // archive restore. This runs before the first IndexedDB put, so malformed or
   // oversized local images cannot be persisted and then rejected on reload.
+  if (options.parkProject) {
+    const parked = options.parkProject;
+    assertProjectFitsContentBudget(parked.project, parked.pdfBytes);
+    await assertLoadedProjectRasterSafety(parked, { signal: options.signal });
+    for (const [id, source] of Object.entries(parked.project.pdfDocuments)) {
+      throwIfAutosaveAborted(options.signal);
+      if (source.sha256 && await sha256Hex(parked.pdfBytes[id]) !== source.sha256) {
+        throw new Error(`Recent project PDF data does not match ${source.name}.`);
+      }
+    }
+  }
   await assertLoadedProjectRasterSafety(
     { project: verifiedProject, pdfBytes },
     { signal: options.signal },
@@ -1116,6 +1136,7 @@ export async function saveAutosave(
         expected,
         options.signal,
         options.precommitGuard,
+        options.parkProject,
       );
       return;
     }
@@ -1148,7 +1169,7 @@ export async function saveAutosave(
     if (expected) entries.push([AUTOSAVE_REVISION_KEY, nextRevision]);
     throwIfAutosaveAborted(options.signal);
     options.precommitGuard?.();
-    await setMany(entries);
+    await setMany(options.parkProject ? [...entries, ...recentProjectEntries(options.parkProject)] : entries);
     commitResult = { revision: nextRevision.revision, writerId };
 
     const staleKeys = getStaleAutosaveKeys(existingKeys, referencedKeys);

@@ -30,6 +30,7 @@ export interface SettingsMenuProps {
   onPdfPreferenceChange?: (key: PdfPreferenceKey, enabled: boolean) => void;
   onThemePreferenceChange: (preference: ThemePreference) => void;
   onOpenShortcutHelp: (returnFocusTarget?: HTMLElement | null) => void;
+  onOpenRecentProjects?: (returnFocusTarget?: HTMLElement | null) => void;
   onOpenRecoveryHistory?: (returnFocusTarget?: HTMLElement | null) => void;
   recoveryHistoryCount?: number;
   onRestorePdfDefaults?: () => void;
@@ -132,6 +133,7 @@ export function SettingsMenu({
   onPdfPreferenceChange,
   onThemePreferenceChange,
   onOpenShortcutHelp,
+  onOpenRecentProjects,
   onOpenRecoveryHistory,
   recoveryHistoryCount = 0,
   onRestorePdfDefaults,
@@ -246,6 +248,26 @@ export function SettingsMenu({
             </div>
             <span>On this device</span>
           </div>
+
+          {onOpenRecentProjects ? (
+            <div className="settings-group" role="group" aria-labelledby="projects-settings-label">
+              <h3 id="projects-settings-label">Projects</h3>
+              <button
+                className="settings-help-link"
+                type="button"
+                onClick={() => {
+                  restoreSettingsFocusRef.current = false;
+                  setOpen(false);
+                  onOpenRecentProjects(triggerRef.current);
+                }}
+              >
+                <span>
+                  <strong>Recent Projects</strong>
+                  <small>Switch projects or open and save project files</small>
+                </span>
+              </button>
+            </div>
+          ) : null}
 
           <div className="settings-group" role="group" aria-labelledby="workspace-settings-label">
             <h3 id="workspace-settings-label">Workspaces</h3>
