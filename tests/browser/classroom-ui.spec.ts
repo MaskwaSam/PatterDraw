@@ -5522,6 +5522,19 @@ test("queues an urgent page-exit snapshot behind an in-flight save without a tim
 test("keeps a newly opened project ahead of an older slow autosave", async ({ page }) => {
   await expect(page.getByText("Saved locally", { exact: true })).toBeVisible();
   await installAutosaveMutationLockGate(page);
+  const oldProject = await keyvalValue<{ id: string }>(page, "patterdraw:autosave:project:v1");
+  expect(oldProject).toBeDefined();
+  await page.evaluate(() => {
+    const state = window as Window & { archiveWriteTitles?: string[] };
+    state.archiveWriteTitles = [];
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (value, key) {
+      if (key === "patterdraw:autosave:project:v1") {
+        state.archiveWriteTitles?.push((value as { title: string }).title);
+      }
+      return put.call(this, value, key);
+    };
+  });
 
   await page.getByRole("textbox", { name: "Project title" })
     .fill("Old project save still running");
@@ -5550,7 +5563,20 @@ test("keeps a newly opened project ahead of an older slow autosave", async ({ pa
       await releaseAutosaveMutationLockGate(page);
     },
   );
-  await expect.poll(() => autosaveMutationLockRequestCount(page)).toBe(2);
+  await expect(page.getByText("Saved locally", { exact: true })).toBeVisible();
+  const writeTitles = await page.evaluate(() => (
+    (window as Window & { archiveWriteTitles?: string[] }).archiveWriteTitles || []
+  ));
+  expect(writeTitles.slice(0, 2)).toEqual([
+    "Old project save still running",
+    "Untitled PatterDraw canvas",
+  ]);
+  expect(writeTitles.slice(2).length).toBeGreaterThan(0);
+  expect(writeTitles.slice(2).every((title) => title === "Detached slides fixture")).toBe(true);
+  const parked = await keyvalValue<{ project: { title: string } }>(
+    page, `patterdraw:recent:project:v1:${oldProject?.id}`,
+  );
+  expect(parked?.project.title).toBe("Old project save still running");
 
   await page.reload();
   await expect(page.getByRole("textbox", { name: "Project title" }))
@@ -14668,7 +14694,6 @@ test("switches named Recent Projects and resumes the annotated PDF page", async 
   await expect.poll(() => autosavedPdfAnnotationCounts(page)).toEqual([0, 1]);
 
   const firstDialog = await recentProjectsDialog(page);
-  await page.context().setOffline(true);
   await firstDialog.getByRole("button", { name: "New Project", exact: true }).click();
   await expect(title).toHaveValue("Untitled PatterDraw canvas");
   await expect(page.locator(".app-shell")).toHaveClass(/is-board-mode/);
@@ -14685,7 +14710,6 @@ test("switches named Recent Projects and resumes the annotated PDF page", async 
   const active = await keyvalValue<{ id: string }>(page, "patterdraw:autosave:project:v1");
   expect(active).toBeDefined();
   expect(await keyvalValue(page, `patterdraw:recent:project:v1:${active?.id}`)).toBeUndefined();
-  await page.context().setOffline(false);
 
   const thirdDialog = await recentProjectsDialog(page);
   await expect(thirdDialog.getByRole("button", { name: /^Geometry/ })).toBeVisible();
@@ -14750,4 +14774,63 @@ test("restores the outgoing lesson if its replacement archive is invalid", async
   await expect(page.getByRole("alert")).toBeVisible();
   await expect(title).toHaveValue("Preserve the original lesson");
   await expect(page.getByText("Saved locally", { exact: true })).toBeVisible();
+});
+
+test("canceling a slow archive reopens the lesson and resumes autosave", async ({ page }) => {
+  const title = page.getByRole("textbox", { name: "Project title", exact: true });
+  await title.fill("Original lesson");
+  await page.evaluate(() => {
+    const state = window as Window & { finishArchiveRead?: () => void };
+    const arrayBuffer = File.prototype.arrayBuffer;
+    File.prototype.arrayBuffer = function () {
+      if (this.name !== "slow-archive.patterdraw") return arrayBuffer.call(this);
+      return new Promise<ArrayBuffer>((resolve, reject) => {
+        state.finishArchiveRead = () => { void arrayBuffer.call(this).then(resolve, reject); };
+      });
+    };
+  });
+  await page.getByLabel("Open project file", { exact: true }).setInputFiles({
+    name: "slow-archive.patterdraw",
+    mimeType: "application/vnd.patterdraw+zip",
+    buffer: Buffer.from("Held before decoding"),
+  });
+  await page.getByRole("dialog", { name: "Open another project?", exact: true })
+    .getByRole("button", { name: "Open without downloading", exact: true }).click();
+  await page.waitForFunction(() => Boolean((window as Window & { finishArchiveRead?: () => void }).finishArchiveRead));
+  await expect(title).toHaveValue("Untitled PatterDraw canvas");
+  await page.locator(".busy-overlay").getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(title).toHaveValue("Original lesson");
+  await expect(page.locator(".busy-overlay")).toHaveCount(0);
+  await page.evaluate(() => (window as Window & { finishArchiveRead?: () => void }).finishArchiveRead?.());
+  await expect(page.getByTestId("scene-hydration-input-guard")).toHaveCount(0);
+  await title.fill("Edited after cancellation");
+  await expect(page.getByText("Saved locally", { exact: true })).toBeVisible();
+  await page.reload();
+  await expect(title).toHaveValue("Edited after cancellation");
+});
+
+test("keeps the active lesson when a displayed recent project was removed", async ({ page }) => {
+  const title = page.getByRole("textbox", { name: "Project title", exact: true });
+  await expect(page.getByText("Saved locally", { exact: true })).toBeVisible();
+  const initial = await keyvalValue<{ id: string }>(page, "patterdraw:autosave:project:v1");
+  expect(initial).toBeDefined();
+  await title.fill("Removed lesson");
+  const firstDialog = await recentProjectsDialog(page);
+  await firstDialog.getByRole("button", { name: "New Project", exact: true }).click();
+  await expect(title).toHaveValue("Untitled PatterDraw canvas");
+
+  await title.fill("Keep working here");
+  const dialog = await recentProjectsDialog(page);
+  const staleEntry = dialog.getByRole("button", { name: /^Removed lesson/ });
+  await expect(staleEntry).toBeVisible();
+  await deleteKeyvalValues(page, [
+    `patterdraw:recent:summary:v1:${initial?.id}`,
+    `patterdraw:recent:project:v1:${initial?.id}`,
+  ]);
+  await staleEntry.click();
+  await expect(dialog.getByRole("alert")).toContainText("no longer available");
+  await expect(staleEntry).toHaveCount(0);
+  await expect(title).toHaveValue("Keep working here");
+  await page.reload();
+  await expect(title).toHaveValue("Keep working here");
 });

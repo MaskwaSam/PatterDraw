@@ -2106,3 +2106,38 @@ test("keeps the 320px production layout inside the viewport", async ({ page }) =
 });
 
 });
+
+test("switches recent lessons offline when service workers are unavailable", async ({ page, context }, testInfo) => {
+  test.skip(testInfo.project.name !== "chromium", "The disconnected editor regression is covered once in Chromium.");
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "serviceWorker", { value: undefined });
+  });
+  await page.goto(productionRoute, { waitUntil: "domcontentloaded" });
+  const title = page.getByRole("textbox", { name: "Project title", exact: true });
+  await expect(page.getByText("Saved locally", { exact: true })).toBeVisible({
+    timeout: PRODUCTION_EDITOR_MOUNT_TIMEOUT,
+  });
+
+  const openRecents = async () => {
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    await page.getByRole("button", { name: /Recent Projects/ }).click();
+    return page.getByRole("dialog", { name: "Recent Projects", exact: true });
+  };
+  await title.fill("Offline lesson");
+  const documentStart = await page.evaluate(() => performance.timeOrigin);
+
+  await context.setOffline(true);
+  try {
+    const firstDialog = await openRecents();
+    await firstDialog.getByRole("button", { name: "New Project", exact: true }).click();
+    await expect(title).toHaveValue("Untitled PatterDraw canvas");
+    await expect(firstDialog).toHaveCount(0);
+    const secondDialog = await openRecents();
+    await secondDialog.getByRole("button", { name: /^Offline lesson/ }).click();
+    await expect(title).toHaveValue("Offline lesson");
+    await expect(secondDialog).toHaveCount(0);
+    expect(await page.evaluate(() => performance.timeOrigin)).toBe(documentStart);
+  } finally {
+    await context.setOffline(false);
+  }
+});

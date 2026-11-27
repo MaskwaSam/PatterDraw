@@ -646,6 +646,7 @@ type SceneHydrationBaseline = {
   generation: number;
   snapshot: SceneHydrationSnapshot;
 };
+type ParkedWorkspace = { projectId: string; blankId: string };
 type FileOpenOperation = {
   generation: number;
   signal: AbortSignal;
@@ -6680,6 +6681,12 @@ export default function App() {
       }
       return false;
     }
+    // Once replacement owns autosave, finish it before accepting another
+    // user cancellation. Otherwise the mounted editor can be left suspended.
+    if (operation) {
+      busyCancelRef.current = null;
+      setBusyCanCancel(false);
+    }
     pendingFrameIdRef.current = null;
     pendingProjectSearchTargetRef.current = null;
     pendingSlideFrameActionRef.current = null;
@@ -6885,6 +6892,23 @@ export default function App() {
   const openLoadedProjectRef = useRef(openLoadedProject);
   openLoadedProjectRef.current = openLoadedProject;
 
+  const restoreParkedWorkspace = useCallback(async (
+    workspace: ParkedWorkspace,
+    restoreOperation: FileOpenOperation,
+  ): Promise<boolean> => {
+    const canRestore = () => isCurrentFileOpenOperation(restoreOperation)
+      && projectRef.current?.id === workspace.blankId;
+    if (!canRestore()) return false;
+    try {
+      const prior = await loadRecentProject(workspace.projectId);
+      return canRestore()
+        && await openLoadedProjectRef.current(prior, restoreOperation, false, { consumeRecent: prior.summary });
+    } catch {
+      // A failed IndexedDB transaction leaves the saved project in Recents.
+      return false;
+    }
+  }, [isCurrentFileOpenOperation]);
+
   const openFileAfterProtection = useCallback(async (
     file: File,
     compatibilityAttempt?: PdfCompatibilityAttempt,
@@ -6892,18 +6916,38 @@ export default function App() {
   ) => {
     const operation = beginFileOpenOperation();
     const isCurrentOperation = () => isCurrentFileOpenOperation(operation);
-    busyCancelRef.current = () => {
-      if (fileOpenGenerationRef.current !== operation.generation) return;
-      fileOpenAbortControllerRef.current?.abort();
+    let parkedWorkspace: ParkedWorkspace | undefined;
+    const disableCancel = () => {
       busyCancelRef.current = null;
       setBusyCanCancel(false);
-      setBusyMessage(null);
-      if (inputRef.current) inputRef.current.value = "";
     };
-    setBusyCanCancel(true);
+    const cancelOpen = () => {
+      if (!isCurrentOperation()) return;
+      disableCancel();
+      if (inputRef.current) inputRef.current.value = "";
+      if (!parkedWorkspace) {
+        fileOpenAbortControllerRef.current?.abort();
+        setBusyMessage(null);
+        return;
+      }
+
+      // Abort the archive read or decode and restore with a fresh signal. The
+      // old import cannot publish or dismiss this operation's progress.
+      const restoreOperation = beginFileOpenOperation();
+      setBusyMessage("Restoring the previous project…");
+      void restoreParkedWorkspace(parkedWorkspace, restoreOperation).then((restored) => {
+        if (!isCurrentFileOpenOperation(restoreOperation)) return;
+        setBusyMessage(null);
+        if (!restored) setErrorMessage("Open canceled. Your previous project is available in Recent Projects.");
+      });
+    };
+    const enableCancel = () => {
+      busyCancelRef.current = cancelOpen;
+      setBusyCanCancel(true);
+    };
+    enableCancel();
     setErrorMessage(null);
     setBusyMessage(`Opening ${file.name}…`);
-    let parkedProjectId: string | undefined;
     try {
       const lowerName = file.name.toLowerCase();
       const knownNonPdfFile = lowerName.endsWith(".patterdraw")
@@ -7120,14 +7164,21 @@ export default function App() {
       ) {
         if (keepOutgoingInRecents && !replaceProtectedAutosave
           && projectRef.current && projectNeedsSwitchProtection(projectRef.current)) {
-          const outgoingId = projectRef.current.id;
+          const projectId = projectRef.current.id;
+          const blank = createBlankProject();
+          // Parking replaces the active autosave and publishes the blank
+          // editor as one switch. Offer Cancel again once it can restore it.
+          disableCancel();
+          setBusyMessage("Saving the current project…");
           if (!await openLoadedProject(
-            { project: createBlankProject(), pdfBytes: {} }, operation, false,
+            { project: blank, pdfBytes: {} }, operation, false,
             { keepOutgoingInRecents: true, remountEditor: true },
           )) return;
-          parkedProjectId = outgoingId;
+          parkedWorkspace = { projectId, blankId: blank.id };
           await afterNextPaint();
           if (!isCurrentOperation()) return;
+          enableCancel();
+          setBusyMessage(`Opening ${file.name}…`);
         }
         const bytes = await readBoundedProjectFileBytes(file);
         if (!isCurrentOperation()) return;
@@ -7152,11 +7203,12 @@ export default function App() {
             titleMode: "custom",
           };
         }
+        disableCancel();
         setBusyMessage(`Saving ${file.name} locally…`);
         const opened = await openLoadedProjectRef.current(
-          loaded, operation, replaceProtectedAutosave, { keepOutgoingInRecents: Boolean(parkedProjectId) },
+          loaded, operation, replaceProtectedAutosave, { keepOutgoingInRecents: Boolean(parkedWorkspace) },
         );
-        if (!opened && parkedProjectId && isCurrentOperation()) {
+        if (!opened && parkedWorkspace && isCurrentOperation()) {
           throw new Error("The archive could not be saved locally.");
         }
       } else if (
@@ -7183,12 +7235,14 @@ export default function App() {
       }
     } catch (error) {
       if (isCurrentOperation() && !isAbortLikeError(error)) {
-        if (parkedProjectId) {
-          try {
-            const prior = await loadRecentProject(parkedProjectId);
-            if (isCurrentOperation()) await openLoadedProjectRef.current(prior, operation, false, { consumeRecent: prior.summary });
-          } catch {
-            // The atomic restore leaves the saved project in Recents on failure.
+        if (parkedWorkspace) {
+          disableCancel();
+          setBusyMessage("Restoring the previous project…");
+          const restored = await restoreParkedWorkspace(parkedWorkspace, operation);
+          if (isCurrentOperation() && !restored) {
+            const detail = error instanceof Error ? error.message : String(error);
+            setErrorMessage(`${detail} Your previous project is available in Recent Projects.`);
+            return;
           }
         }
         if (!isCurrentOperation()) return;
@@ -7270,6 +7324,7 @@ export default function App() {
     openLoadedProject,
     persistPdfCandidateBeforePublication,
     restoreAbandonedOpenClassroomAlarms,
+    restoreParkedWorkspace,
   ]);
 
   const handleFile = useCallback(async (file: File) => {
@@ -7353,10 +7408,14 @@ export default function App() {
     setRecentProjectsError(null);
     setErrorMessage(null);
     const operation = beginFileOpenOperation();
+    let parkedWorkspace: ParkedWorkspace | undefined;
     try {
+      const projectId = projectRef.current && projectNeedsSwitchProtection(projectRef.current)
+        ? projectRef.current.id : undefined;
+      const blank = createBlankProject();
       setBusyMessage("Saving the current project…");
       const parked = await openLoadedProject(
-        { project: createBlankProject(), pdfBytes: {} }, operation, false,
+        { project: blank, pdfBytes: {} }, operation, false,
         { keepOutgoingInRecents: true, remountEditor: true },
       );
       if (!parked) {
@@ -7364,6 +7423,7 @@ export default function App() {
         return;
       }
       if (recentId) {
+        if (projectId) parkedWorkspace = { projectId, blankId: blank.id };
         await afterNextPaint();
         if (!isCurrentFileOpenOperation(operation)) return;
         setBusyMessage("Opening the recent project…");
@@ -7374,14 +7434,23 @@ export default function App() {
       }
       setIsRecentProjectsOpen(false);
     } catch (error) {
-      setRecentProjectsError(error instanceof Error ? error.message : String(error));
+      if (!isCurrentFileOpenOperation(operation)) return;
+      const detail = error instanceof Error ? error.message : String(error);
+      let notice = detail;
+      if (parkedWorkspace) {
+        setBusyMessage("Restoring the previous project…");
+        const restored = await restoreParkedWorkspace(parkedWorkspace, operation);
+        if (!isCurrentFileOpenOperation(operation)) return;
+        if (!restored) notice = `${detail} Your previous project is available in Recent Projects.`;
+      }
+      setRecentProjectsError(notice);
       setRecentProjectEntries(await listRecentProjects().catch(() => null));
     } finally {
       recentProjectsBusyRef.current = false;
       setRecentProjectsBusy(false);
       if (isCurrentFileOpenOperation(operation)) setBusyMessage(null);
     }
-  }, [beginFileOpenOperation, busyMessage, isCurrentFileOpenOperation, openLoadedProject]);
+  }, [beginFileOpenOperation, busyMessage, isCurrentFileOpenOperation, openLoadedProject, restoreParkedWorkspace]);
 
   const removeRecentProject = useCallback(async (entry: RecentProjectSummary) => {
     if (recentProjectsBusyRef.current || !window.confirm(`Remove the saved local project “${entry.title}”?`)) return;

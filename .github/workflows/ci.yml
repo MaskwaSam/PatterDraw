@@ -35,7 +35,8 @@ jobs:
 
   browser-dev:
     name: Development browser suite
-    runs-on: ubuntu-latest
+    # Playwright 1.59.1 supports Ubuntu 24.04. ubuntu-latest can select 26.04.
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       # v4.2.2
@@ -72,7 +73,7 @@ jobs:
 
   browser-production:
     name: Packaged production browser suite
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       # v4.2.2
