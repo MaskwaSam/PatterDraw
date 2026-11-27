@@ -584,7 +584,24 @@ test("pastes and restores a local 3DGeoGon vector export", async ({ page }) => {
     name: "Open without downloading",
     exact: true,
   }).click();
-  await expect(projectTitle).toHaveValue("3DGeoGon save verification");
+  // Opening an archive with the active project's ID creates a distinct copy.
+  await expect(projectTitle).toHaveValue("3DGeoGon save verification (copy)");
+  await expect.poll(() => autosavedImageSummary(page)).toMatchObject({
+    count: 1,
+    mimeTypes: ["image/svg+xml"],
+    naturalSizes: ["640x480"],
+  });
+  await expect.poll(async () => (
+    (await autosavedSceneElements(page)).find((element) => element.type === "image")
+      ?.customData?.classroomGeoGon
+  )).toEqual({ transfer: "svg", version: 1 });
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.getByRole("dialog", { name: "Settings", exact: true })
+    .getByRole("button", { name: /Recent Projects/ }).click();
+  const recents = page.getByRole("dialog", { name: "Recent Projects", exact: true });
+  await recents.getByRole("button", { name: /^Temporary project title/ }).click();
+  await expect(projectTitle).toHaveValue("Temporary project title");
+  await expect(recents).toHaveCount(0);
   await expect.poll(() => autosavedImageSummary(page)).toMatchObject({
     count: 1,
     mimeTypes: ["image/svg+xml"],

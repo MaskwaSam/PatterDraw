@@ -7411,6 +7411,15 @@ export default function App() {
     const operation = beginFileOpenOperation();
     let parkedWorkspace: ParkedWorkspace | undefined;
     try {
+      if (recentId) {
+        setBusyMessage("Checking the recent project…");
+        const summary = await getRecentProjectSummary(recentId);
+        if (!isCurrentFileOpenOperation(operation)) return;
+        if (summary?.id !== recentId) {
+          throw new Error("This recent project is no longer available.");
+        }
+      }
+
       const projectId = projectRef.current && projectNeedsSwitchProtection(projectRef.current)
         ? projectRef.current.id : undefined;
       const blank = createBlankProject();

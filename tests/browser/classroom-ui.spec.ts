@@ -2790,18 +2790,23 @@ test("customizes optional features from device-local settings", async ({ page })
   const dialog = page.getByRole("dialog", { name: "Settings", exact: true });
   await expect(dialog).toBeVisible();
   await expect(dialog).toContainText("Preferences stay on this device.");
+  const recentProjects = dialog.getByRole("button", { name: /^Recent Projects\b/ });
   const slidesPreference = dialog.getByRole("switch", { name: "Slides", exact: true });
   const restoreDefaults = dialog.getByRole("button", { name: "Restore defaults", exact: true });
+  await expect(recentProjects).toBeFocused();
+  await page.keyboard.press("Tab");
   await expect(slidesPreference).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(recentProjects).toBeFocused();
   await page.keyboard.press("ControlOrMeta+Shift+H");
   await page.keyboard.press("ControlOrMeta+Shift+F");
   await expect(dialog).toBeVisible();
   await expect(page.locator(".topbar")).toBeVisible();
   await expect(page.locator(".statusbar")).toBeVisible();
-  await expect(slidesPreference).toBeFocused();
+  await expect(recentProjects).toBeFocused();
   await restoreDefaults.focus();
   await page.keyboard.press("Tab");
-  await expect(slidesPreference).toBeFocused();
+  await expect(recentProjects).toBeFocused();
   await page.keyboard.press("Shift+Tab");
   await expect(restoreDefaults).toBeFocused();
   await page.keyboard.press("Escape");
@@ -14812,28 +14817,53 @@ test("canceling a slow archive reopens the lesson and resumes autosave", async (
   await expect(title).toHaveValue("Edited after cancellation");
 });
 
-test("keeps the active lesson when a displayed recent project was removed", async ({ page }) => {
-  const title = page.getByRole("textbox", { name: "Project title", exact: true });
-  await expect(page.getByText("Saved locally", { exact: true })).toBeVisible();
-  const initial = await keyvalValue<{ id: string }>(page, "patterdraw:autosave:project:v1");
-  expect(initial).toBeDefined();
-  await title.fill("Removed lesson");
-  const firstDialog = await recentProjectsDialog(page);
-  await firstDialog.getByRole("button", { name: "New Project", exact: true }).click();
-  await expect(title).toHaveValue("Untitled PatterDraw canvas");
+for (const timing of ["before selection", "during the switch"] as const) {
+  test(`keeps the active lesson when a displayed recent project is removed ${timing}`, async ({ page }) => {
+    const title = page.getByRole("textbox", { name: "Project title", exact: true });
+    await expect(page.getByText("Saved locally", { exact: true })).toBeVisible();
+    const initial = await keyvalValue<{ id: string }>(page, "patterdraw:autosave:project:v1");
+    expect(initial).toBeDefined();
+    await title.fill("Removed lesson");
+    const firstDialog = await recentProjectsDialog(page);
+    await firstDialog.getByRole("button", { name: "New Project", exact: true }).click();
+    await expect(title).toHaveValue("Untitled PatterDraw canvas");
 
-  await title.fill("Keep working here");
-  const dialog = await recentProjectsDialog(page);
-  const staleEntry = dialog.getByRole("button", { name: /^Removed lesson/ });
-  await expect(staleEntry).toBeVisible();
-  await deleteKeyvalValues(page, [
-    `patterdraw:recent:summary:v1:${initial?.id}`,
-    `patterdraw:recent:project:v1:${initial?.id}`,
-  ]);
-  await staleEntry.click();
-  await expect(dialog.getByRole("alert")).toContainText("no longer available");
-  await expect(staleEntry).toHaveCount(0);
-  await expect(title).toHaveValue("Keep working here");
-  await page.reload();
-  await expect(title).toHaveValue("Keep working here");
-});
+    await title.fill("Keep working here");
+    await expect(page.getByText("Saved locally", { exact: true })).toBeVisible();
+    const activeRevision = await keyvalValue<{ revision: string }>(page, "patterdraw:autosave:revision:v1");
+    expect(activeRevision?.revision).toBeTruthy();
+    const dialog = await recentProjectsDialog(page);
+    const staleEntry = dialog.getByRole("button", { name: /^Removed lesson/ });
+    await expect(staleEntry).toBeVisible();
+    const targetKeys = [
+      `patterdraw:recent:summary:v1:${initial?.id}`,
+      `patterdraw:recent:project:v1:${initial?.id}`,
+    ];
+    if (timing === "before selection") {
+      await deleteKeyvalValues(page, targetKeys);
+    } else {
+      // Simulate removal after the summary check by deleting the target in the
+      // transaction that parks the outgoing workspace and activates the blank.
+      await page.evaluate((keys) => {
+        const put = IDBObjectStore.prototype.put;
+        IDBObjectStore.prototype.put = function (value, key) {
+          if (key === "patterdraw:autosave:project:v1"
+            && (value as { title: string }).title === "Untitled PatterDraw canvas") {
+            IDBObjectStore.prototype.put = put;
+            for (const recentKey of keys) this.delete(recentKey);
+          }
+          return put.call(this, value, key);
+        };
+      }, targetKeys);
+    }
+    await staleEntry.click();
+    await expect(dialog.getByRole("alert")).toContainText("no longer available");
+    await expect(staleEntry).toHaveCount(0);
+    await expect(title).toHaveValue("Keep working here");
+    const revisionAfter = await keyvalValue(page, "patterdraw:autosave:revision:v1");
+    if (timing === "before selection") expect(revisionAfter).toEqual(activeRevision);
+    else expect(revisionAfter).not.toEqual(activeRevision);
+    await page.reload();
+    await expect(title).toHaveValue("Keep working here");
+  });
+}
