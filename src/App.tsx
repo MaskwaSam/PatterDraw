@@ -6692,8 +6692,6 @@ export default function App() {
     pendingSlideFrameActionRef.current = null;
     pendingSlideRotationActionRef.current = null;
     setSlideRotationTargetId(null);
-    const outgoingAutosaveReady = autosaveStartupReadyRef.current;
-    autosaveStartupReadyRef.current = false;
     pendingScenePersistenceRef.current = null;
     if (scenePersistenceTimerRef.current !== null) {
       window.clearTimeout(scenePersistenceTimerRef.current);
@@ -6772,7 +6770,6 @@ export default function App() {
       await rollbackPreparedClassroomAlarmReceipts(preparedAlarms.receipts);
       const restored = await restoreOutgoingAlarmsAfterAbandon();
       if (!isCurrentOperation()) return false;
-      autosaveStartupReadyRef.current = outgoingAutosaveReady;
       autosaveSuspendedRef.current = Boolean(replacementConflict);
       autosaveSuspensionGenerationRef.current = null;
       autosaveCoveredSnapshotRef.current = null;
@@ -6802,6 +6799,10 @@ export default function App() {
     // the previous editor stuck with switchingSceneRef=true.
     stopPresentationRef.current?.();
     beginSceneHydration();
+    // The outgoing editor (including a temporary blank during an import)
+    // can finish its own hydration while the replacement save is pending.
+    // Only the incoming editor may mark the newly published project ready.
+    autosaveStartupReadyRef.current = false;
     pdfBytesRef.current = loaded.pdfBytes;
     projectRef.current = startupProject;
     // From this point the incoming project is the synchronously published

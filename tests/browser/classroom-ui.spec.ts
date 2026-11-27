@@ -5567,12 +5567,15 @@ test("keeps a newly opened project ahead of an older slow autosave", async ({ pa
   const writeTitles = await page.evaluate(() => (
     (window as Window & { archiveWriteTitles?: string[] }).archiveWriteTitles || []
   ));
-  expect(writeTitles.slice(0, 2)).toEqual([
+  const replacementIndex = writeTitles.indexOf("Detached slides fixture");
+  expect(replacementIndex).toBeGreaterThan(1);
+  // Hydrating the new editor can persist the temporary blank again. It
+  // must never write after the incoming archive or replay the old lesson.
+  expect(writeTitles).toEqual([
     "Old project save still running",
-    "Untitled PatterDraw canvas",
+    ...Array<string>(replacementIndex - 1).fill("Untitled PatterDraw canvas"),
+    ...Array<string>(writeTitles.length - replacementIndex).fill("Detached slides fixture"),
   ]);
-  expect(writeTitles.slice(2).length).toBeGreaterThan(0);
-  expect(writeTitles.slice(2).every((title) => title === "Detached slides fixture")).toBe(true);
   const parked = await keyvalValue<{ project: { title: string } }>(
     page, `patterdraw:recent:project:v1:${oldProject?.id}`,
   );
