@@ -1363,6 +1363,28 @@ describe("PatterDraw autosave persistence", () => {
     ]);
   });
 
+  it.each([
+    ["current", "patterdraw:autosave:project:v1"],
+    ["legacy", "excalidraw-classroom:autosave:project:v1"],
+  ])("bounds %s autosave restore before reading PDF bytes", async (_kind, key) => {
+    const project = createBlankProject();
+    for (let index = 0; index < 5; index += 1) {
+      const id = `source-${index}`;
+      project.pdfDocuments[id] = {
+        id,
+        name: `${id}.pdf`,
+        mimeType: "application/pdf",
+        byteLength: 70 * 1024 * 1024,
+        pageCount: 1,
+        archivePath: `documents/${id}.pdf`,
+      };
+    }
+    getMock.mockImplementation(async (storageKey: string) => storageKey === key ? project : undefined);
+
+    await expect(loadAutosave()).rejects.toThrow(/complete project is too large/);
+    expect(getMock.mock.calls.some(([storageKey]) => storageKey.includes(":pdf:"))).toBe(false);
+  });
+
   it("persists legacy default-title ownership when loading the current autosave key", async () => {
     const project = createBlankProject();
     project.title = "Untitled classroom canvas";

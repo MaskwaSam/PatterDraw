@@ -1,4 +1,5 @@
 import type { ClassroomProject, SerializedScene } from "../types";
+import { MAX_PROJECT_BYTES } from "./project-size-limits";
 import { MAX_AUXILIARY_STORAGE_BYTES } from "./storage-budget";
 import {
   MAX_CALENDAR_EVENTS_PER_LAYER,
@@ -11,8 +12,8 @@ import {
  * validator. They run while data is still untrusted, before a defensive
  * structuredClone/sanitizer or an Excalidraw migration routine can walk it.
  *
- * The byte ceilings leave room for the existing 150 MiB project archive and
- * 64 MiB auxiliary-storage budgets while bounding the shapes that can make a
+ * The byte ceilings complement the project and library storage budgets by
+ * bounding the shapes that can make a
  * browser spend disproportionate time or memory traversing otherwise small
  * JSON values. PDF pages can retain large local raster data URLs, hence the
  * per-string ceiling is intentionally generous (96 MiB).
@@ -43,7 +44,7 @@ export const MAX_PROJECT_TOTAL_FILES = 25_000;
 export const MAX_PROJECT_CLASSROOM_TIME_WIDGETS = MAX_CLASSROOM_TIME_WIDGETS;
 export const MAX_PROJECT_CALENDAR_EVENTS = MAX_CALENDAR_EVENTS_PER_LAYER;
 
-/** The auxiliary storage budget is 64 MiB; these counts leave migration room. */
+/** Library item and element counts bound traversal independently of stored bytes. */
 export const MAX_LIBRARY_ITEMS = 4_096;
 export const MAX_LIBRARY_ELEMENTS_PER_ITEM = 10_000;
 export const MAX_LIBRARY_TOTAL_ELEMENTS = 50_000;
@@ -51,9 +52,9 @@ export const MAX_LIBRARY_TOTAL_ELEMENTS = 50_000;
 /**
  * Native Excalidraw scene files become PatterDraw projects, so their input
  * envelope matches the existing project ceiling. Libraries are retained in
- * the 64 MiB auxiliary-storage namespace and therefore use that ceiling.
+ * the shared auxiliary-storage namespace and therefore use that ceiling.
  */
-export const MAX_NATIVE_SCENE_TEXT_BYTES = 150 * MEBIBYTE;
+export const MAX_NATIVE_SCENE_TEXT_BYTES = MAX_PROJECT_BYTES;
 export const MAX_NATIVE_SCENE_BLOB_BYTES = MAX_NATIVE_SCENE_TEXT_BYTES;
 export const MAX_NATIVE_LIBRARY_TEXT_BYTES = MAX_AUXILIARY_STORAGE_BYTES;
 export const MAX_NATIVE_LIBRARY_BLOB_BYTES = MAX_NATIVE_LIBRARY_TEXT_BYTES;
@@ -419,6 +420,7 @@ export function assertProjectStructure(
   assertStructuredData(value, {
     maxArrayLength: MAX_PROJECT_TOTAL_ELEMENTS,
     maxObjectKeys: MAX_PROJECT_ELEMENTS_PER_SCENE,
+    maxTotalStringBytes: MAX_PROJECT_BYTES,
     ...options,
     label,
   });
@@ -512,6 +514,7 @@ export function assertSceneStructure(
   const label = options.label?.trim() || "Scene";
   assertStructuredData(value, {
     maxObjectKeys: MAX_PROJECT_ELEMENTS_PER_SCENE,
+    maxTotalStringBytes: MAX_PROJECT_BYTES,
     ...options,
     label,
   });

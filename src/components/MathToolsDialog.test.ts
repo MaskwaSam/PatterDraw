@@ -53,6 +53,7 @@ describe("MathToolsDialog classroom category", () => {
     const root = createRoot(container);
     roots.push(root);
     act(() => root.render(createElement(MathToolsDialog, {
+      editorHost: null,
       calculatorOpen: false,
       onToggleCalculator: vi.fn(),
       onCancel: vi.fn(),
@@ -88,6 +89,7 @@ describe("MathToolsDialog calculator", () => {
     const root = createRoot(container);
     roots.push(root);
     act(() => root.render(createElement(MathToolsDialog, {
+      editorHost: null,
       calculatorOpen: true,
       onToggleCalculator,
       onCancel: vi.fn(),

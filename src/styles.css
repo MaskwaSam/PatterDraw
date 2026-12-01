@@ -1027,21 +1027,46 @@ button { color: inherit; }
 .rail-mode-switch:disabled { opacity: .45; cursor: default; }
 
 .editor-region {
+  --editor-footer-height: calc(45px + var(--safe-area-bottom));
   grid-column: 1;
   grid-row: 2;
   min-width: 0;
   min-height: 0;
   display: grid;
-  grid-template-rows: minmax(0, 1fr) calc(45px + var(--safe-area-bottom));
+  grid-template-rows: minmax(0, 1fr) auto var(--editor-footer-height);
   background: var(--workspace);
   position: relative;
 }
-.is-footer-hidden .editor-region { grid-template-rows: minmax(0, 1fr) 0; }
+.is-footer-hidden .editor-region { --editor-footer-height: 0px; }
 .is-slide-mode .editor-region,
 .is-pdf-mode .editor-region { grid-column: 2; }
 .is-slide-mode.is-slide-rail-hidden .editor-region,
 .is-pdf-mode.is-pdf-rail-hidden .editor-region { grid-column: 1; }
-.editor-host { min-height: 0; position: relative; }
+.project-size-advisory {
+  grid-row: 2;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 5px 12px;
+  border-top: 1px solid var(--border);
+  background: var(--accent-soft);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.project-size-advisory button {
+  flex: none;
+  min-height: 28px;
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--panel);
+  color: var(--accent);
+  cursor: pointer;
+}
+.project-size-advisory button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.editor-host { grid-row: 1; min-height: 0; position: relative; }
+.editor-region > .statusbar { grid-row: 3; }
 .editor-host > .excalidraw { height: 100%; }
 .pdf-link-overlay { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
 .pdf-link-overlay[hidden] { display: none; }
@@ -1308,6 +1333,8 @@ button { color: inherit; }
   white-space: pre-wrap;
 }
 .project-find-empty { margin: 20px 4px; color: var(--muted); font-size: 12px; text-align: center; }
+.excalidraw .sidebar-tabs-root:has(> .library-capacity-advice) > [role="tabpanel"] { order: 1; }
+.excalidraw .sidebar-tabs-root > .library-capacity-advice { flex: none; margin: 0 14px; }
 .screenshot-library {
   height: 100%;
   min-height: 0;
@@ -1907,8 +1934,9 @@ body:has(.app-shell:fullscreen.is-obs-capture-enabled) #patterdraw-offline-app-s
 .recovery-history-heading h2 { margin: 2px 0 0; color: #253047; font-size: 20px; }
 .recovery-history-heading > span { flex: 0 0 auto; color: var(--muted); font-size: 11px; font-weight: 720; }
 .recovery-history-description { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.5; }
-.recovery-history-status { margin: 0; padding: 9px 10px; border: 1px solid #cbd7ef; border-radius: 7px; background: #f4f7ff; color: #314b7e; font-size: 11px; line-height: 1.45; }
-.recovery-history-status.is-warning { border-color: #e0be7a; background: #fff8e9; color: #704b0e; }
+.recovery-history-messages { display: grid; gap: 7px; }
+.recovery-history-status, .storage-capacity-advice { margin: 0; padding: 9px 10px; border: 1px solid #cbd7ef; border-radius: 7px; background: #f4f7ff; color: #314b7e; font-size: 11px; line-height: 1.45; }
+.recovery-history-status.is-warning, .storage-capacity-advice { border-color: #e0be7a; background: #fff8e9; color: #704b0e; }
 .recovery-history-status.is-error { border-color: #e4b2b2; background: #fff5f5; color: #812f2f; }
 .recovery-history-list {
   min-height: 0;
@@ -2062,9 +2090,17 @@ body:has(.app-shell:fullscreen.is-obs-capture-enabled) #patterdraw-offline-app-s
 .pdf-insert-actions > span { color: var(--muted); font-size: 10px; line-height: 1.35; }
 .pdf-insert-actions .dialog-cancel { margin: 0; }
 
+.modal-backdrop.math-tools-backdrop {
+  grid-template-rows: minmax(0, 1fr);
+  padding:
+    calc(max(var(--math-tools-top, 0px), var(--safe-area-top)) + 8px)
+    calc(var(--safe-area-right) + 10px)
+    calc(max(var(--math-tools-bottom, 0px), var(--safe-area-bottom)) + 8px)
+    calc(var(--safe-area-left) + 10px);
+}
 .math-tools-dialog {
   width: min(880px, 100%);
-  max-height: calc(100dvh - 40px);
+  max-height: 100%;
   overflow: auto;
   overscroll-behavior: contain;
   padding: 22px;
@@ -2326,7 +2362,22 @@ body:has(.app-shell:fullscreen.is-obs-capture-enabled) #patterdraw-offline-app-s
 .math-interaction-guides line { stroke: #2859c5; stroke-width: 2; stroke-dasharray: 7 5; }
 .math-interaction-guides circle { fill: #fff; stroke: #2859c5; stroke-width: 3; }
 .math-interaction-guides text { fill: #173b87; font: 700 13px Arial, sans-serif; }
-.math-interaction-panel { position: absolute; top: 14px; right: 14px; width: min(330px, calc(100% - 28px)); max-height: calc(100% - 28px); overflow: auto; padding: 16px; border: 1px solid #c6d2e4; border-radius: 10px; background: rgb(255 255 255 / 97%); box-shadow: 0 10px 35px rgb(15 23 42 / 20%); pointer-events: auto; }
+.math-interaction-panel {
+  --panel-top: calc(var(--math-interaction-top, 0px) + 14px);
+  --panel-bottom: calc(var(--math-interaction-bottom, 0px) + 14px);
+  position: absolute;
+  top: var(--panel-top);
+  right: calc(var(--safe-area-right) + 14px);
+  width: min(330px, calc(100% - var(--safe-area-left) - var(--safe-area-right) - 28px));
+  max-height: max(0px, calc(100% - var(--panel-top) - var(--panel-bottom)));
+  overflow: auto;
+  padding: 16px;
+  border: 1px solid #c6d2e4;
+  border-radius: 10px;
+  background: rgb(255 255 255 / 97%);
+  box-shadow: 0 10px 35px rgb(15 23 42 / 20%);
+  pointer-events: auto;
+}
 .math-interaction-panel h3 { margin: 3px 0 6px; font-size: 18px; }
 .math-interaction-panel > p { margin: 0 0 12px; color: var(--muted); font-size: 12px; line-height: 1.45; }
 .math-interaction-options { display: grid; gap: 9px; padding: 10px; border-radius: 8px; background: #f3f6fa; }
@@ -2919,7 +2970,7 @@ body:has(.app-shell:fullscreen.is-obs-capture-enabled) #patterdraw-offline-app-s
 .app-shell[data-theme="dark"] .recovery-history-empty { border-color: #52617a; }
 .app-shell[data-theme="dark"] .recovery-history-empty strong { color: #e7edf7; }
 .app-shell[data-theme="dark"] .recovery-history-status { border-color: #45536b; background: #202b3e; color: #cbd9f4; }
-.app-shell[data-theme="dark"] .recovery-history-status.is-warning { border-color: #80683d; background: #2a251a; color: #efd49a; }
+.app-shell[data-theme="dark"] :is(.recovery-history-status.is-warning, .storage-capacity-advice) { border-color: #80683d; background: #2a251a; color: #efd49a; }
 .app-shell[data-theme="dark"] .recovery-history-status.is-error,
 .app-shell[data-theme="dark"] .recovery-history-confirmation { border-color: #784848; background: #2c1d21; color: #f0b8b8; }
 .app-shell[data-theme="dark"] .recovery-history-confirmation :is(h3, p) { color: #f0b8b8; }
@@ -3691,7 +3742,7 @@ body:has(.app-shell:fullscreen.is-obs-capture-enabled) #patterdraw-offline-app-s
   .pdf-insert-actions :is(.dialog-cancel, .dialog-primary) { min-height: 44px; width: 100%; }
   .equation-dialog { padding: 16px; }
   .slide-rotation-dialog { max-height: calc(100dvh - 20px); padding: 16px; }
-  .math-tools-dialog { max-height: calc(100dvh - 20px); padding: 16px; }
+  .math-tools-dialog { padding: 16px; }
   .geogon-backdrop {
     padding: calc(8px + var(--safe-area-top)) calc(8px + var(--safe-area-right)) calc(8px + var(--safe-area-bottom)) calc(8px + var(--safe-area-left));
   }
@@ -3805,15 +3856,15 @@ body:has(.app-shell:fullscreen.is-obs-capture-enabled) #patterdraw-offline-app-s
    contextual object actions, so the wrapper footer becomes mode navigation
    only. Board mode needs no second footer at all. */
 @media (max-width: 640px), (max-width: 1000px) and (max-height: 500px) {
-  .is-board-mode .editor-region { grid-template-rows: minmax(0, 1fr); }
+  .is-board-mode .editor-region { --editor-footer-height: 0px; }
   .is-board-mode .statusbar { display: none; }
   .is-board-mode .footer-show { display: none; }
   .is-slide-mode .editor-region,
   .is-pdf-mode .editor-region {
-    grid-template-rows: minmax(0, 1fr) calc(40px + var(--safe-area-bottom));
+    --editor-footer-height: calc(40px + var(--safe-area-bottom));
   }
   .is-footer-hidden.is-slide-mode .editor-region,
-  .is-footer-hidden.is-pdf-mode .editor-region { grid-template-rows: minmax(0, 1fr) 0; }
+  .is-footer-hidden.is-pdf-mode .editor-region { --editor-footer-height: 0px; }
   .is-slide-mode .statusbar,
   .is-pdf-mode .statusbar { grid-template-columns: minmax(0, 1fr) auto; }
   .footer-zoom-controls,
@@ -3842,7 +3893,7 @@ body:has(.app-shell:fullscreen.is-obs-capture-enabled) #patterdraw-offline-app-s
 .app-shell.is-bottom-interface :is(.slide-rail, .pdf-page-rail) { grid-row: 1; }
 .app-shell.is-bottom-interface .editor-region {
   grid-row: 1;
-  grid-template-rows: minmax(0, 1fr);
+  --editor-footer-height: 0px;
 }
 .app-shell.is-bottom-interface .editor-host .excalidraw .App-bottom-bar > .Island {
   display: none;

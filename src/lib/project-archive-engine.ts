@@ -1,4 +1,5 @@
 import { Inflate, zipSync } from "fflate";
+import { PROJECT_ARCHIVE_OVERHEAD_BYTES } from "./project-size-limits";
 
 export const MAX_PROJECT_ARCHIVE_ENTRIES = 512;
 
@@ -282,7 +283,7 @@ export function createProjectArchiveSync(
     }
   }
   const archive = zipSync(entries, { level: 6 });
-  if (archive.byteLength > maxBytes) {
+  if (archive.byteLength - maxBytes > PROJECT_ARCHIVE_OVERHEAD_BYTES) {
     throw new Error("The complete project is too large to save safely.");
   }
   return archive;
@@ -293,7 +294,9 @@ export function extractProjectArchiveSync(
   maxBytes: number,
 ): Record<string, Uint8Array> {
   assertMaxBytes(maxBytes);
-  if (bytes.byteLength > maxBytes) throw new Error("Project file is too large.");
+  if (bytes.byteLength - maxBytes > PROJECT_ARCHIVE_OVERHEAD_BYTES) {
+    throw new Error("Project file is too large.");
+  }
   try {
     const centralDirectory = readCentralDirectory(bytes);
     if (!centralDirectory) {

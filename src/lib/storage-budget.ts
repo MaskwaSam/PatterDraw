@@ -6,11 +6,15 @@ export const SCREENSHOT_LIBRARY_KEY = "patterdraw:screenshot-library:v1";
 export const LEGACY_SCREENSHOT_LIBRARY_KEY = "excalidraw-classroom:screenshot-library:v1";
 
 /**
- * Project content has its own 150 MB ceiling. Device-wide reusable libraries
+ * Project content has its own ceiling. Device-wide reusable libraries
  * share this separate allowance so they cannot silently consume an unbounded
  * amount of the same browser storage used by autosave.
  */
-export const MAX_AUXILIARY_STORAGE_BYTES = 64 * 1024 * 1024;
+export const MAX_AUXILIARY_STORAGE_BYTES = 128 * 1024 * 1024;
+
+export function isNearStorageCapacity(usedBytes: number, maxBytes: number): boolean {
+  return usedBytes >= Math.ceil(maxBytes * 0.8);
+}
 
 const textEncoder = new TextEncoder();
 
@@ -73,17 +77,22 @@ export function assertAuxiliaryStoragePhysicalValuesFit(
   if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) {
     throw new Error("The local library size limit is invalid.");
   }
+  const totalBytes = measureAuxiliaryStoragePhysicalValues(values);
+  if (totalBytes > maxBytes) {
+    throw new Error(
+      "The Personal and Screenshot Libraries are full. Delete saved library items or screenshots before adding more.",
+    );
+  }
+  return totalBytes;
+}
+
+export function measureAuxiliaryStoragePhysicalValues(values: readonly unknown[]): number {
   const totalBytes = values.reduce<number>(
     (total, value) => total + estimateStructuredStorageBytes(value),
     0,
   );
   if (!Number.isSafeInteger(totalBytes)) {
     throw new Error("Local library storage is too large.");
-  }
-  if (totalBytes > maxBytes) {
-    throw new Error(
-      "The Personal and Screenshot Libraries are full. Delete saved library items or screenshots before adding more.",
-    );
   }
   return totalBytes;
 }

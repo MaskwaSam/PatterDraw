@@ -1177,6 +1177,80 @@ test("runs the default Timer without an error and keeps ordinary ticks out of fi
   await expect(completion).toHaveCount(0);
 });
 
+test("keeps a dismissed alarm storage warning quiet while retrying and reports a later failure", async ({ page }) => {
+  const dialog = await openWidgetDialog(page, "timer");
+  await dialog.getByRole("button", { name: "Timer", exact: true }).click();
+  await dialog.getByLabel("Timer hours", { exact: true }).fill("0");
+  await dialog.getByLabel("Timer minutes", { exact: true }).fill("0");
+  await dialog.getByLabel("Timer seconds", { exact: true }).fill("4");
+  await addOpenWidget(page, "timer");
+  const overlay = page.getByTestId("classroom-time-overlay");
+  const warning = page.getByRole("alert").filter({
+    hasText: "A completed classroom alarm could not be saved on this device.",
+  });
+  const completion = page.getByRole("alert").filter({ hasText: "Time is up" });
+
+  await page.evaluate((alarmRegistryKey) => {
+    const state = window as Window & { __alarmWriteFailure?: { attempts: number; fail: boolean } };
+    const failure = state.__alarmWriteFailure = { attempts: 0, fail: false };
+    const setItem = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (key, value) {
+      if (this === localStorage && key === alarmRegistryKey && failure.fail) {
+        // Fail the completion write itself. Initial staging/activation and
+        // restoring the pending job during rollback remain writable.
+        const registry = JSON.parse(value) as { jobs: Array<{ deliveryState: string }> };
+        if (registry.jobs.some((job) => job.deliveryState === "delivering")) {
+          failure.attempts += 1;
+          throw new DOMException("Test alarm storage failure", "QuotaExceededError");
+        }
+      }
+      return setItem.call(this, key, value);
+    };
+  }, ALARM_REGISTRY_KEY);
+  const setAlarmWriteFailure = (fail: boolean) => page.evaluate((nextFail) => {
+    const failure = (window as Window & { __alarmWriteFailure?: { fail: boolean } }).__alarmWriteFailure;
+    if (failure) failure.fail = nextFail;
+  }, fail);
+  const failedAttempts = () => page.evaluate(() => (
+    (window as Window & { __alarmWriteFailure?: { attempts: number } }).__alarmWriteFailure?.attempts ?? 0
+  ));
+  const startAndFailAtDeadline = async () => {
+    const attemptsBeforeStart = await failedAttempts();
+    await setAlarmWriteFailure(true);
+    await overlay.getByRole("button", { name: "Start", exact: true }).click();
+    await expect.poll(async () => (await waitForOnlyWidget(page, "timer")).runtime?.status).toBe("running");
+    const deadline = (await waitForOnlyWidget(page, "timer")).runtime?.deadlineMs;
+    if (typeof deadline !== "number") throw new Error("The running Timer has no deadline.");
+    await expect.poll(async () => (
+      await localStorageJson<{ jobs: Array<{ deadlineMs: number; deliveryState: string }> }>(page, ALARM_REGISTRY_KEY)
+    )?.jobs).toContainEqual(expect.objectContaining({ deadlineMs: deadline, deliveryState: "pending" }));
+    await expect.poll(failedAttempts, { timeout: 10_000 }).toBeGreaterThan(attemptsBeforeStart);
+    await expect(warning).toBeVisible({ timeout: 10_000 });
+  };
+  const recoverAlarm = async () => {
+    await setAlarmWriteFailure(false);
+    await expect(completion).toBeVisible({ timeout: 10_000 });
+    await expect.poll(async () => (
+      await localStorageJson<{ jobs: unknown[] }>(page, ALARM_REGISTRY_KEY)
+    )?.jobs.length).toBe(0);
+    await completion.getByRole("button", { name: "Dismiss", exact: true }).click();
+    await expect(warning).toHaveCount(0);
+  };
+
+  await startAndFailAtDeadline();
+  await warning.getByRole("button", { name: "Dismiss", exact: true }).click();
+  const attemptsAtDismissal = await failedAttempts();
+  await page.waitForTimeout(5_200);
+  expect(await failedAttempts()).toBeGreaterThan(attemptsAtDismissal);
+  expect(await warning.count()).toBe(0);
+  await expect(completion).toHaveCount(0);
+
+  await recoverAlarm();
+  await overlay.getByRole("button", { name: "Reset", exact: true }).click();
+  await startAndFailAtDeadline();
+  await recoverAlarm();
+});
+
 test("supports Pomodoro start, pause, minute adjustment, reset, phase skip, and completion", async ({ page }) => {
   const dialog = await openWidgetDialog(page, "pomodoro");
   await dialog.getByLabel("Widget label", { exact: true }).fill("Independent work");

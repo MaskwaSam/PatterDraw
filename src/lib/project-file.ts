@@ -136,6 +136,7 @@ export async function decodeProjectFile(
   });
   assertSafeProject(verifiedProject);
   const loaded = { project: verifiedProject, pdfBytes };
+  assertProjectFitsContentBudget(verifiedProject, pdfBytes, maxUncompressedBytes);
   await assertLoadedProjectRasterSafety(loaded, options);
   return loaded;
 }

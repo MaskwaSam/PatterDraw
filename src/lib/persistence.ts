@@ -11,8 +11,10 @@ import { cachedSha256Hex, sha256Hex } from "./sha256";
 import { recentProjectEntries, recentProjectKeys, type RecentProjectSummary } from "./recent-projects";
 import {
   assertProjectFitsContentBudget,
+  getJsonUtf8ByteLength,
   type ProjectContentSize,
 } from "./project-budget";
+import { MAX_PROJECT_BYTES } from "./project-size-limits";
 
 const PROJECT_KEY = "patterdraw:autosave:project:v1";
 const PDF_KEY_PREFIX = "patterdraw:autosave:pdf:v1:";
@@ -1255,9 +1257,14 @@ async function loadAutosaveAttempt(
     assertSafeProject(project);
     const safeProject = sanitizeProject(project);
     const pdfKeyPrefix = currentProject ? PDF_KEY_PREFIX : LEGACY_PDF_KEY_PREFIX;
+    const documents = Object.entries(safeProject.pdfDocuments);
+    const declaredPdfBytes = documents.reduce((total, [, source]) => total + source.byteLength, 0);
+    if (getJsonUtf8ByteLength(safeProject) + declaredPdfBytes > MAX_PROJECT_BYTES) {
+      throw new Error("The complete project is too large to save safely.");
+    }
 
     const loadedPdfEntries = await Promise.all(
-      Object.entries(safeProject.pdfDocuments).map(async ([id, source]) => {
+      documents.map(async ([id, source]) => {
         throwIfAutosaveAborted(options.signal);
         const bytes = await get<Uint8Array>(`${pdfKeyPrefix}${id}`);
         throwIfAutosaveAborted(options.signal);
@@ -1296,6 +1303,7 @@ async function loadAutosaveAttempt(
         ? storedRevision.writerId
         : null,
     };
+    assertProjectFitsContentBudget(loaded.project, loaded.pdfBytes);
     await assertLoadedProjectRasterSafety(loaded, { signal: options.signal });
     throwIfAutosaveAborted(options.signal);
 

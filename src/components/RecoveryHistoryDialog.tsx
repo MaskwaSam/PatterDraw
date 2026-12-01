@@ -1,11 +1,14 @@
 import {
   useEffect,
   useId,
+  useMemo,
   useRef,
   useState,
   type RefObject,
 } from "react";
 import type { AutosaveHistorySummary } from "../lib/autosave-history";
+import { MAX_AUTOSAVE_HISTORY_BYTES, physicalHistoryBytes } from "../lib/autosave-history-size";
+import { isNearStorageCapacity } from "../lib/storage-budget";
 import { useModalDialog } from "./useModalDialog";
 
 export interface RecoveryHistoryStatus {
@@ -85,6 +88,14 @@ export function RecoveryHistoryDialog({
     confirmationCancelRef.current?.focus();
   }, [pendingDeletion]);
 
+  const nearCapacity = useMemo(() => {
+    if (unreadableHistory) return false;
+    try {
+      return isNearStorageCapacity(physicalHistoryBytes(entries), MAX_AUTOSAVE_HISTORY_BYTES);
+    } catch {
+      return false;
+    }
+  }, [entries, unreadableHistory]);
   const selected = entries.find((entry) => entry.snapshotId === selectedSnapshotId) ?? null;
   const pendingSelected = pendingDeletion?.kind === "selected"
     ? entries.find((entry) => entry.snapshotId === pendingDeletion.snapshotId) ?? null
@@ -122,13 +133,23 @@ export function RecoveryHistoryDialog({
           delete copies when this is a shared device.
         </p>
 
-        {status ? (
-          <p
-            className={`recovery-history-status is-${status.kind}`}
-            role={status.kind === "error" ? "alert" : "status"}
-          >
-            {status.message}
-          </p>
+        {nearCapacity || status ? (
+          <div className="recovery-history-messages">
+            {nearCapacity ? (
+              <p className="storage-capacity-advice" data-testid="recovery-capacity-advice">
+                Recovery history is nearing its 512 MiB limit. The oldest recovery copies rotate as new
+                ones are added. Download a project backup to keep a copy.
+              </p>
+            ) : null}
+            {status ? (
+              <p
+                className={`recovery-history-status is-${status.kind}`}
+                role={status.kind === "error" ? "alert" : "status"}
+              >
+                {status.message}
+              </p>
+            ) : null}
+          </div>
         ) : null}
 
         {entries.length ? (

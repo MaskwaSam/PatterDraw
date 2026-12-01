@@ -1,7 +1,8 @@
-import { useEffect } from "react";
+import { useEffect, type CSSProperties } from "react";
 import type { MathInteractionKind } from "../lib/math-tools/catalogue";
 import type { AngleMeasurementOptions, CompassOptions, MathPoint, TransformationOptions } from "../lib/math-tools/interactive";
 import { isEditableKeyboardTarget } from "../lib/keyboard-targets";
+import { useEditorToolbarBounds } from "./useEditorToolbarBounds";
 
 export interface CapturedMathPoint {
   scene: MathPoint;
@@ -9,6 +10,7 @@ export interface CapturedMathPoint {
 }
 
 interface MathInteractionOverlayProps {
+  editorHost: HTMLElement | null;
   kind: MathInteractionKind;
   points: CapturedMathPoint[];
   compassOptions: CompassOptions;
@@ -24,6 +26,7 @@ interface MathInteractionOverlayProps {
 }
 
 export function MathInteractionOverlay({
+  editorHost,
   kind,
   points,
   compassOptions,
@@ -37,6 +40,7 @@ export function MathInteractionOverlay({
   onReset,
   onTransformationOptionsChange,
 }: MathInteractionOverlayProps) {
+  const bounds = useEditorToolbarBounds(editorHost);
   const requiredPoints = kind === "compass" ? 2 : kind === "angle-measurement" ? 3 : 0;
   const labels = kind === "compass" ? ["Centre", "Radius point"] : kind === "angle-measurement" ? ["Vertex", "First ray", "Second ray"] : [];
 
@@ -53,7 +57,14 @@ export function MathInteractionOverlay({
   }, [onCancel]);
 
   return (
-    <div className="math-interaction-overlay" data-testid={`math-interaction-${kind}`}>
+    <div
+      className="math-interaction-overlay"
+      data-testid={`math-interaction-${kind}`}
+      style={bounds ? {
+        "--math-interaction-top": `${bounds.topInset}px`,
+        "--math-interaction-bottom": `${bounds.bottomInset}px`,
+      } as CSSProperties : undefined}
+    >
       <svg className="math-interaction-guides" aria-hidden="true">
         {points.slice(1).map((point, index) => (
           <line key={`line-${index}`} x1={points[0].viewport.x} y1={points[0].viewport.y} x2={point.viewport.x} y2={point.viewport.y} />

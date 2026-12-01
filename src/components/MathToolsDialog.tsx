@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import {
   MATH_TOOL_CATALOGUE,
   MATH_TOOL_CATEGORIES,
@@ -19,9 +19,11 @@ import {
   readExperimentalFeaturesPreference,
   subscribeToExperimentalFeaturesPreference,
 } from "../lib/experimental-features";
+import { useEditorToolbarBounds } from "./useEditorToolbarBounds";
 import { useModalDialog } from "./useModalDialog";
 
 interface MathToolsDialogProps {
+  editorHost: HTMLElement | null;
   initialConfiguration?: MathToolConfiguration | null;
   onCancel: () => void;
   calculatorOpen: boolean;
@@ -217,6 +219,7 @@ function initialConfigurations(initialConfiguration?: MathToolConfiguration | nu
 }
 
 export function MathToolsDialog({
+  editorHost,
   initialConfiguration,
   onCancel,
   calculatorOpen,
@@ -230,6 +233,7 @@ export function MathToolsDialog({
     onClose: onCancel,
     restoreFocus: false,
   });
+  const bounds = useEditorToolbarBounds(editorHost);
   const [experimentalFeaturesEnabled, setExperimentalFeaturesEnabled] = useState(readExperimentalFeaturesPreference);
   const autofocusGeoGon = useRef(experimentalFeaturesEnabled).current;
   const initialDefinition = initialConfiguration
@@ -302,7 +306,15 @@ export function MathToolsDialog({
     : mathToolsForCategory("instruments").filter((definition) => BASELINE_MATH_TOOL_IDS.has(definition.id));
 
   return (
-    <div className="modal-backdrop" role="presentation" onMouseDown={onCancel}>
+    <div
+      className="modal-backdrop math-tools-backdrop"
+      role="presentation"
+      onMouseDown={onCancel}
+      style={bounds ? {
+        "--math-tools-top": `${bounds.top}px`,
+        "--math-tools-bottom": `${bounds.viewportHeight - bounds.bottom}px`,
+      } as CSSProperties : undefined}
+    >
       <section
         ref={dialogRef}
         className="math-tools-dialog"

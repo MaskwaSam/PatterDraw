@@ -79,10 +79,14 @@ import {
   AuxiliaryStorageConflictError,
   commitAuxiliaryStorage,
   observationForValue,
+  readAuxiliaryStorageUsage,
+  subscribeToAuxiliaryStorageUsage,
 } from "./auxiliary-persistence";
 import {
+  estimateStructuredStorageBytes,
   LEGACY_PERSONAL_LIBRARY_KEY,
   PERSONAL_LIBRARY_KEY,
+  SCREENSHOT_LIBRARY_KEY,
 } from "./storage-budget";
 
 describe("transactional auxiliary persistence", () => {
@@ -121,5 +125,31 @@ describe("transactional auxiliary persistence", () => {
       expected,
     })).rejects.toBeInstanceOf(AuxiliaryStorageConflictError);
     expect(mocks.committed.get(PERSONAL_LIBRARY_KEY)).toEqual([[{ id: "first" }]]);
+  });
+  it("measures canonical and legacy storage and publishes only successful commit sizes", async () => {
+    const legacy = [{ id: "old" }];
+    const library = [{ id: "current" }];
+    const screenshot = { blob: new Blob(["sample capture"], { type: "image/png" }) };
+    mocks.committed.set(LEGACY_PERSONAL_LIBRARY_KEY, legacy);
+    mocks.committed.set(PERSONAL_LIBRARY_KEY, library);
+    mocks.committed.set(SCREENSHOT_LIBRARY_KEY, screenshot);
+    const screenshotBytes = estimateStructuredStorageBytes(screenshot);
+    expect(await readAuxiliaryStorageUsage()).toBe(
+      estimateStructuredStorageBytes(library) + estimateStructuredStorageBytes(legacy) + screenshotBytes,
+    );
+
+    const listener = vi.fn();
+    const unsubscribe = subscribeToAuxiliaryStorageUsage(listener);
+    try {
+      const expected = observationForValue(library, "canonical");
+      await commitAuxiliaryStorage({ collection: "library", value: [], expected });
+      expect(listener).toHaveBeenCalledExactlyOnceWith(screenshotBytes + 2);
+      expect(await readAuxiliaryStorageUsage()).toBe(screenshotBytes + 2);
+      await expect(commitAuxiliaryStorage({ collection: "library", value: [], expected }))
+        .rejects.toBeInstanceOf(AuxiliaryStorageConflictError);
+      expect(listener).toHaveBeenCalledTimes(1);
+    } finally {
+      unsubscribe();
+    }
   });
 });

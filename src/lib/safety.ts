@@ -49,12 +49,13 @@ import {
   MAX_PDF_PAGES,
 } from "./structural-limits";
 
-export const MAX_PROJECT_BYTES = 150 * 1024 * 1024;
+export { MAX_PROJECT_BYTES } from "./project-size-limits";
 export const MAX_PDF_BYTES = 75 * 1024 * 1024;
 export { MAX_PDF_PAGES };
 
 const embeddedImageDataUrl = /^data:image\/(?:png|jpe?g|gif|webp|svg\+xml);base64,([a-z\d+/]*={0,2})$/i;
-const MAX_EMBEDDED_IMAGE_SOURCE_LENGTH = Math.ceil(MAX_PROJECT_BYTES * 4 / 3) + 128;
+/** Bound the image-source check independently of the total project size. */
+const MAX_EMBEDDED_IMAGE_SOURCE_LENGTH = 200 * 1024 * 1024 + 128;
 const LEGACY_DEFAULT_PROJECT_TITLES = new Set([
   "Untitled classroom canvas",
   "Untitled PatterDraw project",

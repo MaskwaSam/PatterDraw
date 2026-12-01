@@ -1,6 +1,7 @@
 import { unzipSync, zipSync } from "fflate";
 import { describe, expect, it } from "vitest";
-import { extractProjectArchiveSync } from "./project-archive-engine";
+import { createProjectArchiveSync, extractProjectArchiveSync } from "./project-archive-engine";
+import { PROJECT_ARCHIVE_OVERHEAD_BYTES } from "./project-size-limits";
 
 function findCentralDirectoryEntry(bytes: Uint8Array): number {
   for (let offset = 0; offset <= bytes.byteLength - 4; offset += 1) {
@@ -151,6 +152,26 @@ function forgeZip64DeflatedOriginalSize(bytes: Uint8Array): Uint8Array {
 }
 
 describe("project archive extraction limits", () => {
+  it("round-trips an exact-size payload whose ZIP container needs extra bytes", () => {
+    const source = "This payload fits exactly.";
+    const payload = new TextEncoder().encode(source);
+    const archive = createProjectArchiveSync({ "project.json": payload }, payload.byteLength);
+
+    expect(archive.byteLength).toBeGreaterThan(payload.byteLength);
+    const extracted = extractProjectArchiveSync(archive, payload.byteLength)["project.json"];
+    expect(new TextDecoder().decode(extracted)).toBe(source);
+    expect(() => extractProjectArchiveSync(archive, payload.byteLength - 1)).toThrow(/expands beyond/);
+    expect(() => createProjectArchiveSync({ "project.json": payload }, payload.byteLength - 1))
+      .toThrow(/too large to save/);
+  });
+
+  it("rejects a ZIP container beyond the transport allowance before reading metadata", () => {
+    const maxBytes = 32;
+    const oversized = new Uint8Array(maxBytes + PROJECT_ARCHIVE_OVERHEAD_BYTES + 1);
+
+    expect(() => extractProjectArchiveSync(oversized, maxBytes)).toThrow("Project file is too large.");
+  });
+
   it("rejects a stored entry whose central original size is forged to zero", () => {
     const payload = new Uint8Array(64 * 1024);
     payload.fill(0x41);

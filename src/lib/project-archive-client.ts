@@ -3,7 +3,7 @@ type ArchiveOperation =
   | { operation: "unzip"; bytes: Uint8Array; maxBytes: number }
   | { operation: "preflight" };
 
-/** Bound worker hangs while leaving headroom for a 150 MiB archive on classroom hardware. */
+/** Bound worker hangs while leaving time for large project archives on classroom hardware. */
 export const PROJECT_ARCHIVE_WORKER_TIMEOUT_MS = 60_000;
 /** A readiness check should fail quickly enough to remain a startup advisory. */
 export const PROJECT_ARCHIVE_PREFLIGHT_TIMEOUT_MS = 5_000;

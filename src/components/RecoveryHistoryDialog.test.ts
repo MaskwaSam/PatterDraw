@@ -2,6 +2,7 @@ import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AutosaveHistorySummary } from "../lib/autosave-history";
+import { MAX_AUTOSAVE_HISTORY_BYTES } from "../lib/autosave-history-size";
 import { RecoveryHistoryDialog } from "./RecoveryHistoryDialog";
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -149,5 +150,29 @@ describe("RecoveryHistoryDialog recovery management", () => {
     expect(callbacks.onClearAll).not.toHaveBeenCalled();
     act(() => button(container, "Delete all recovery data").click());
     expect(callbacks.onClearAll).toHaveBeenCalledOnce();
+  });
+  it("warns at 80% physical usage and counts shared PDF content only once", () => {
+    const warningBytes = Math.ceil(MAX_AUTOSAVE_HISTORY_BYTES * 0.8);
+    const combinedManifestBytes = entries[0].manifestBytes + entries[1].manifestBytes;
+    const copiesUsing = (physicalBytes: number): AutosaveHistorySummary[] => {
+      const pdfBytes = physicalBytes - combinedManifestBytes;
+      const fullPdfBytes = 70 * 1024 * 1024;
+      const pdfReferences = Array.from({ length: 6 }, (_, index) => ({
+        sha256: sha(String(index)),
+        byteLength: index < 5 ? fullPdfBytes : pdfBytes - 5 * fullPdfBytes,
+      }));
+      return entries.slice(0, 2).map((entry) => ({
+        ...entry,
+        logicalBytes: entry.manifestBytes + pdfBytes,
+        pdfReferences,
+      }));
+    };
+
+    const under = mount({ entries: copiesUsing(warningBytes - 1) });
+    expect(under.container.querySelector('[data-testid="recovery-capacity-advice"]')).toBeNull();
+
+    const atLimit = mount({ entries: copiesUsing(warningBytes) });
+    expect(atLimit.container.querySelector('[data-testid="recovery-capacity-advice"]')?.textContent)
+      .toMatch(/oldest recovery copies rotate.+Download a project backup/s);
   });
 });

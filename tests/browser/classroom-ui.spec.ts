@@ -5316,6 +5316,68 @@ test("keeps failed title saves unload-protected and retries before a later reloa
     .toHaveValue("Real page teardown autosave");
 });
 
+test("advises near the active project limit and rearms after shrinking or switching projects", async ({ page }) => {
+  // Scale down the same app limit so real autosave measurement and rendering
+  // can exercise both sides of 80% without hundreds of MiB of browser data.
+  const testLimit = 64 * 1024;
+  await page.route("**/src/lib/project-size-limits.ts*", async (route) => {
+    const response = await route.fetch();
+    const source = await response.text();
+    const body = source.replace(/(const MAX_PROJECT_BYTES\s*=\s*)[^;]+;/, `$1${testLimit};`);
+    expect(body).not.toBe(source);
+    await route.fulfill({ response, body });
+  });
+  await page.reload({ waitUntil: "domcontentloaded" });
+  const title = page.getByRole("textbox", { name: "Project title", exact: true });
+  const saved = page.getByText("Saved locally", { exact: true });
+  const advisory = page.locator(".project-size-advisory");
+  const dismiss = advisory.getByRole("button", { name: "Dismiss project size advisory" });
+  const editor = page.locator(".editor-host");
+  const checkInline = async () => {
+    await expect(advisory.getByRole("status")).toHaveText(
+      "This project is using at least 80% of its 0.0625 MiB limit. Save a backup. Starting a new project may improve performance.",
+    );
+    const editorBounds = await editor.boundingBox();
+    const advisoryBounds = await advisory.boundingBox();
+    expect(editorBounds && advisoryBounds && editorBounds.y + editorBounds.height <= advisoryBounds.y).toBe(true);
+  };
+  const saveTitle = async (text: string) => {
+    await title.fill(text);
+    await expect.poll(async () => (
+      await keyvalValue<{ title: string }>(page, "patterdraw:autosave:project:v1")
+    )?.title === text).toBe(true);
+    await expect(saved).toBeVisible();
+  };
+  const largeTitle = (fraction: number) => "L".repeat(Math.floor(testLimit * fraction));
+  await expect(saved).toBeVisible();
+  await saveTitle(largeTitle(0.75));
+  await expect(advisory).toHaveCount(0);
+  await saveTitle(largeTitle(0.82));
+  await checkInline();
+  await dismiss.press("Enter");
+  await expect(advisory).toHaveCount(0);
+
+  await saveTitle(largeTitle(0.85));
+  await expect(advisory).toHaveCount(0);
+  await saveTitle("Shorter lesson");
+  await saveTitle(largeTitle(0.82));
+  await expect(advisory).toBeVisible();
+  await dismiss.click();
+
+  const recent = await recentProjectsDialog(page);
+  await recent.getByRole("button", { name: "New Project", exact: true }).click();
+  await expect(recent).toBeHidden();
+  await expect(title).toHaveValue("Untitled PatterDraw canvas");
+  await expect(advisory).toHaveCount(0);
+  await saveTitle(largeTitle(0.82));
+  await checkInline();
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await expect(editor.locator(".excalidraw--mobile")).toBeVisible();
+  await checkInline();
+});
+
 test("does not replace an unreadable autosave with a blank project", async ({ page }) => {
   await expect(page.getByText("Saved locally", { exact: true })).toBeVisible();
   const stored = await keyvalValue<Record<string, unknown>>(
@@ -5372,9 +5434,58 @@ test("does not replace an unreadable autosave with a blank project", async ({ pa
     title: "Recoverable classroom work",
   });
 
+  await page.evaluate(() => {
+    const put = IDBObjectStore.prototype.put;
+    const state = window as Window & { __restoreAutosaveWrites?: () => void };
+    state.__restoreAutosaveWrites = () => { IDBObjectStore.prototype.put = put; };
+    IDBObjectStore.prototype.put = function (value, key) {
+      if (key === "patterdraw:autosave:project:v1") {
+        throw new DOMException("Protected autosave test failure", "QuotaExceededError");
+      }
+      return put.call(this, value, key);
+    };
+  });
+  const warning = page.locator(".error-toast").filter({ hasText: "Autosave failed because browser storage is full" });
+  const resume = recoveryNotice.getByRole("button", { name: "Use this board and resume autosave" });
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    page.once("dialog", (dialog) => void dialog.accept());
+    await resume.click();
+    await expect(warning).toBeVisible();
+    await warning.getByRole("button", { name: "Dismiss", exact: true }).click();
+    await expect(warning).toHaveCount(0);
+    await expect(recoveryNotice).toBeVisible();
+  }
+
   page.once("dialog", (dialog) => void dialog.accept());
-  await recoveryNotice.getByRole("button", { name: "Use this board and resume autosave" }).click();
+  await page.getByLabel("Open project file", { exact: true }).setInputFiles({
+    name: "protected-replacement.excalidraw",
+    mimeType: "application/json",
+    buffer: Buffer.from(JSON.stringify({
+      type: "excalidraw",
+      version: 2,
+      source: "local",
+      name: "Protected replacement board",
+      elements: [],
+      appState: {},
+      files: {},
+    })),
+  });
+  await confirmProjectOpenWithoutDownloading(page);
+  await expect(title).toHaveValue("Protected replacement board");
+  await expect(warning).toBeVisible();
+  await expect(recoveryNotice).toBeVisible();
+  expect(await keyvalValue(page, "patterdraw:autosave:project:v1")).toMatchObject({
+    id: "recoverable-autosave",
+    title: "Recoverable classroom work",
+  });
+  await page.evaluate(() => {
+    (window as Window & { __restoreAutosaveWrites?: () => void }).__restoreAutosaveWrites?.();
+  });
+  await title.fill("Temporary recovery board");
+  page.once("dialog", (dialog) => void dialog.accept());
+  await resume.click();
   await expect(recoveryNotice).toBeHidden();
+  await expect(warning).toHaveCount(0);
   await expect(page.getByText("Saved locally", { exact: true })).toBeVisible();
   await expect.poll(async () => (
     await keyvalValue<{ title: string }>(
@@ -5693,14 +5804,22 @@ test("keeps failed autosaves dirty and retries the latest snapshot on a later fl
   const title = page.getByRole("textbox", { name: "Project title" });
   await title.fill("Failed autosave snapshot");
   await expect(page.getByText("Save error", { exact: true })).toBeVisible();
-  const attemptsAfterFailure = await page.evaluate(() => (
+  const saveAttempts = () => page.evaluate(() => (
     window as Window & { __autosaveFailureTest?: { attempts: number } }
   ).__autosaveFailureTest?.attempts || 0);
+  const attemptsAfterFailure = await saveAttempts();
   expect(attemptsAfterFailure).toBeGreaterThan(0);
   await page.waitForTimeout(900);
-  expect(await page.evaluate(() => (
-    window as Window & { __autosaveFailureTest?: { attempts: number } }
-  ).__autosaveFailureTest?.attempts || 0)).toBe(attemptsAfterFailure);
+  expect(await saveAttempts()).toBe(attemptsAfterFailure);
+
+  const warning = page.locator(".error-toast").filter({ hasText: "Autosave failed because browser storage is full" });
+  await warning.getByRole("button", { name: "Dismiss", exact: true }).click();
+  // Pointer-up itself retries the failed write. Wait for that retry to finish
+  // before asserting it did not show the dismissed warning again.
+  await expect.poll(saveAttempts).toBeGreaterThan(attemptsAfterFailure);
+  await expect(page.getByText("Save error", { exact: true })).toBeVisible();
+  await expect(warning).toHaveCount(0);
+  const attemptsAfterDismiss = await saveAttempts();
 
   const beforeUnloadResult = await page.evaluate(() => {
     const event = new Event("beforeunload", { cancelable: true });
@@ -5708,15 +5827,12 @@ test("keeps failed autosaves dirty and retries the latest snapshot on a later fl
     return { defaultPrevented: event.defaultPrevented, dispatchResult };
   });
   expect(beforeUnloadResult).toEqual({ defaultPrevented: true, dispatchResult: false });
-  await expect.poll(() => page.evaluate(() => (
-    window as Window & { __autosaveFailureTest?: { attempts: number } }
-  ).__autosaveFailureTest?.attempts || 0)).toBeGreaterThan(attemptsAfterFailure);
+  await expect.poll(saveAttempts).toBeGreaterThan(attemptsAfterDismiss);
 
   await title.fill("Latest retry snapshot");
   await expect(page.getByText("Save error", { exact: true })).toBeVisible();
-  const attemptsBeforeRetry = await page.evaluate(() => (
-    window as Window & { __autosaveFailureTest?: { attempts: number } }
-  ).__autosaveFailureTest?.attempts || 0);
+  await expect(warning).toHaveCount(0);
+  const attemptsBeforeRetry = await saveAttempts();
   await page.evaluate(() => {
     const state = window as Window & {
       __autosaveFailureTest?: {
@@ -5732,9 +5848,14 @@ test("keeps failed autosaves dirty and retries the latest snapshot on a later fl
   await expect.poll(async () => (
     await keyvalValue<{ title: string }>(page, "patterdraw:autosave:project:v1")
   )?.title).toBe("Latest retry snapshot");
-  expect(await page.evaluate(() => (
-    window as Window & { __autosaveFailureTest?: { attempts: number } }
-  ).__autosaveFailureTest?.attempts || 0)).toBe(attemptsBeforeRetry + 1);
+  expect(await saveAttempts()).toBe(attemptsBeforeRetry + 1);
+
+  await page.evaluate(() => {
+    const state = window as Window & { __autosaveFailureTest?: { failWrites: boolean } };
+    if (state.__autosaveFailureTest) state.__autosaveFailureTest.failWrites = true;
+  });
+  await title.fill("New failure after saving");
+  await expect(warning).toBeVisible();
 });
 
 test("rejects imported relative image sources without issuing a request", async ({ page }) => {
@@ -10089,6 +10210,57 @@ test("inserts and persists a Letter-calibrated protractor from Math tools", asyn
   await expect(page.locator("vite-error-overlay")).toHaveCount(0);
   expect(externalRequests).toEqual([]);
   expect(consoleErrors).toEqual([]);
+});
+
+test("keeps the Math tools dialog clear of the drawing toolbar", async ({ page }) => {
+  const toolbar = page.locator(".shapes-section, .App-top-bar .App-toolbar-container");
+  const dialog = page.getByRole("dialog", { name: "Math tools", exact: true });
+  const openTools = async () => {
+    await page.locator(".App-toolbar__extra-tools-trigger").click();
+    await page.getByTestId("toolbar-math-tools").click();
+    await expect(dialog).toBeVisible();
+  };
+  const gap = async (toolbarAtBottom: boolean) => {
+    const toolBounds = await toolbar.boundingBox();
+    const dialogBounds = await dialog.boundingBox();
+    if (!toolBounds || !dialogBounds) return -1;
+    return toolbarAtBottom
+      ? toolBounds.y - (dialogBounds.y + dialogBounds.height)
+      : dialogBounds.y - (toolBounds.y + toolBounds.height);
+  };
+
+  await page.setViewportSize({ width: 1100, height: 460 });
+  await openTools();
+  await dialog.getByRole("switch", { name: "Experimental features" }).check();
+  await expect.poll(() => gap(false), { timeout: 3000 }).toBeGreaterThanOrEqual(0);
+  await dialog.press("Escape");
+
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const settings = page.getByRole("dialog", { name: "Settings", exact: true });
+  await settings.getByRole("switch", { name: "Bottom interface", exact: true }).click();
+  await settings.press("Escape");
+  await openTools();
+  await expect.poll(() => gap(true), { timeout: 3000 }).toBeGreaterThanOrEqual(0);
+  await page.setViewportSize({ width: 1100, height: 420 });
+  await expect.poll(() => gap(true), { timeout: 3000 }).toBeGreaterThanOrEqual(0);
+
+  await dialog.press("Escape");
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await settings.getByRole("switch", { name: "Bottom interface", exact: true }).click();
+  await settings.press("Escape");
+  await page.setViewportSize({ width: 390, height: 520 });
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await expect(page.locator(".excalidraw--mobile")).toBeVisible({ timeout: 10000 });
+  await expect(page.getByTestId("scene-hydration-input-guard")).toHaveCount(0);
+  await openTools();
+  await expect.poll(() => gap(false), { timeout: 3000 }).toBeGreaterThanOrEqual(0);
+  const mobileFooter = page.locator(".App-bottom-bar footer.App-toolbar");
+  await expect.poll(async () => {
+    const footer = await mobileFooter.boundingBox();
+    const popup = await dialog.boundingBox();
+    return footer && popup ? footer.y - (popup.y + popup.height) : -1;
+  }, { timeout: 3000 }).toBeGreaterThanOrEqual(0);
+  await expect(dialog.getByRole("button", { name: "Close math tools" })).toBeVisible();
 });
 
 test("configures, inserts, and persists the static advanced math-tool release", async ({ page }) => {

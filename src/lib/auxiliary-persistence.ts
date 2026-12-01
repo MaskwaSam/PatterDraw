@@ -3,6 +3,7 @@ import {
   assertAuxiliaryStoragePhysicalValuesFit,
   LEGACY_PERSONAL_LIBRARY_KEY,
   LEGACY_SCREENSHOT_LIBRARY_KEY,
+  measureAuxiliaryStoragePhysicalValues,
   PERSONAL_LIBRARY_KEY,
   SCREENSHOT_LIBRARY_KEY,
 } from "./storage-budget";
@@ -84,6 +85,17 @@ export class AuxiliaryStorageConflictError extends Error {
 }
 
 let mutationQueue: Promise<void> = Promise.resolve();
+const storageUsageListeners = new Set<(bytes: number) => void>();
+
+export function subscribeToAuxiliaryStorageUsage(listener: (bytes: number) => void): () => void {
+  storageUsageListeners.add(listener);
+  return () => { storageUsageListeners.delete(listener); };
+}
+
+export async function readAuxiliaryStorageUsage(): Promise<number> {
+  const snapshot = await readAuxiliaryStorage();
+  return measureAuxiliaryStoragePhysicalValues(Object.values(snapshot));
+}
 
 /** Serialize auxiliary writes made by one JavaScript context. */
 export function enqueueAuxiliaryMutation<T>(operation: () => Promise<T>): Promise<T> {
@@ -253,21 +265,21 @@ function writeFallback(key: string, value: unknown): Promise<void> {
   throw new Error("IndexedDB storage is unavailable.");
 }
 
-async function commitFallback(options: CommitAuxiliaryStorageOptions): Promise<AuxiliaryObservation> {
+interface AuxiliaryStorageCommit {
+  observation: AuxiliaryObservation;
+  physicalBytes: number;
+}
+
+async function commitFallback(options: CommitAuxiliaryStorageOptions): Promise<AuxiliaryStorageCommit> {
   const snapshot = await readSnapshotFallback();
   if (!observationMatches(snapshot, options)) {
     throw new AuxiliaryStorageConflictError(options.collection);
   }
   const finalSnapshot = replacementSnapshot(snapshot, options);
-  assertAuxiliaryStoragePhysicalValuesFit([
-    finalSnapshot.library,
-    finalSnapshot.legacyLibrary,
-    finalSnapshot.screenshots,
-    finalSnapshot.legacyScreenshots,
-  ]);
+  const physicalBytes = assertAuxiliaryStoragePhysicalValuesFit(Object.values(finalSnapshot));
   await writeFallback(canonicalKey(options.collection), options.value);
   await deleteFallback(legacyKey(options.collection));
-  return observationForValue(options.value, "canonical");
+  return { observation: observationForValue(options.value, "canonical"), physicalBytes };
 }
 
 /**
@@ -278,23 +290,32 @@ async function commitFallback(options: CommitAuxiliaryStorageOptions): Promise<A
 export async function commitAuxiliaryStorage(
   options: CommitAuxiliaryStorageOptions,
 ): Promise<AuxiliaryObservation> {
-  return withCrossContextLock(async () => {
+  const result = await withCrossContextLock(async () => {
     if (!auxiliaryStore) return commitFallback(options);
     return auxiliaryStore(
       "readwrite",
       (store) => commitAuxiliaryStorageTransaction(store, options),
     );
   });
+  for (const listener of storageUsageListeners) {
+    try {
+      listener(result.physicalBytes);
+    } catch {
+      // Displaying an advisory cannot change the outcome of a durable write.
+    }
+  }
+  return result.observation;
 }
 
-export function commitAuxiliaryStorageTransaction(
+function commitAuxiliaryStorageTransaction(
   store: IDBObjectStore,
   options: CommitAuxiliaryStorageOptions,
-): Promise<AuxiliaryObservation> {
-  return new Promise<AuxiliaryObservation>((resolve, reject) => {
+): Promise<AuxiliaryStorageCommit> {
+  return new Promise((resolve, reject) => {
     const transaction = store.transaction;
     let settled = false;
     let conflict = false;
+    let physicalBytes = 0;
     let snapshot: AuxiliaryStorageSnapshot | undefined;
     let readyCount = 0;
     const values = new Array<unknown>(4);
@@ -321,12 +342,7 @@ export function commitAuxiliaryStorageTransaction(
       }
       const finalSnapshot = replacementSnapshot(snapshot, options);
       try {
-        assertAuxiliaryStoragePhysicalValuesFit([
-          finalSnapshot.library,
-          finalSnapshot.legacyLibrary,
-          finalSnapshot.screenshots,
-          finalSnapshot.legacyScreenshots,
-        ]);
+        physicalBytes = assertAuxiliaryStoragePhysicalValuesFit(Object.values(finalSnapshot));
         store.put(options.value, canonicalKey(options.collection));
         store.delete(legacyKey(options.collection));
       } catch (error) {
@@ -338,7 +354,7 @@ export function commitAuxiliaryStorageTransaction(
       if (conflict) rejectOnce(new AuxiliaryStorageConflictError(options.collection));
       else if (!settled) {
         settled = true;
-        resolve(observationForValue(options.value, "canonical"));
+        resolve({ observation: observationForValue(options.value, "canonical"), physicalBytes });
       }
     };
     transaction.onerror = () => rejectOnce(transaction.error);

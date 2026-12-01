@@ -73,4 +73,14 @@ describe("project content budget", () => {
       current.totalBytes + 31,
     )).toThrow(/complete project is too large/);
   });
+
+  it("admits a 256 MiB total and rejects the next byte by default", () => {
+    const project = createBlankProject();
+    const current = getProjectContentSize(project, {});
+    const availableBytes = 256 * 1024 * 1024 - current.totalBytes;
+
+    expect(() => assertProjectCanAcceptAdditionalBytes(project, {}, availableBytes)).not.toThrow();
+    expect(() => assertProjectCanAcceptAdditionalBytes(project, {}, availableBytes + 1))
+      .toThrow(/complete project is too large/);
+  });
 });

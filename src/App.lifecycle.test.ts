@@ -102,6 +102,7 @@ const {
   importClassroomTimeCalendarTransfer,
   materializeProjectClassroomTimeWidgets,
   materializeClassroomTimeSceneForDisplay,
+  nativeExcalidrawProject,
   canonicalizePdfBackgroundForPersistence,
   pauseClassroomTimeElementsWithoutMatchingAlarmJob,
   pauseUnauthorizedClassroomTimeWidgetsInProject,
@@ -2850,10 +2851,17 @@ describe("startup autosave load fencing", () => {
 });
 
 describe("project file allocation boundary", () => {
+  it("checks the converted native Excalidraw project against the content limit", () => {
+    const source = JSON.stringify({ type: "excalidraw", name: "Native scene", elements: [] });
+
+    expect(nativeExcalidrawProject(source).title).toBe("Native scene");
+    expect(() => nativeExcalidrawProject(source, 128)).toThrow(/complete project is too large/);
+  });
+
   it("rejects an oversized project before arrayBuffer is called", async () => {
     const arrayBuffer = vi.fn(async () => new ArrayBuffer(0));
     const oversizedFile = {
-      size: Number.MAX_SAFE_INTEGER,
+      size: 257 * 1024 * 1024 + 1,
       arrayBuffer,
     } as unknown as Blob;
 
@@ -2863,9 +2871,12 @@ describe("project file allocation boundary", () => {
     expect(arrayBuffer).not.toHaveBeenCalled();
   });
 
-  it("returns bytes for a project within the limit", async () => {
+  it("reads project files at the ZIP transport limit", async () => {
     const source = Uint8Array.from([80, 65, 84, 84, 69, 82]);
-    const file = new Blob([source]);
+    const file = {
+      size: 257 * 1024 * 1024,
+      arrayBuffer: async () => source.buffer,
+    } as unknown as Blob;
 
     await expect(readBoundedProjectFileBytes(file)).resolves.toEqual(source);
   });

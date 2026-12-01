@@ -30,6 +30,18 @@ function summary(
 }
 
 describe("autosave recovery history planning", () => {
+  it("retains two 200 MiB lessons and prunes the oldest when a third arrives", () => {
+    const bytes = 200 * 1024 * 1024;
+    const first = summary("snapshot1", "alpha", bytes);
+    const second = summary("snapshot2", "beta", bytes);
+    const third = summary("snapshot3", "gamma", bytes);
+    const twoLessons = planAutosaveHistoryCommit([first], second);
+    expect(twoLessons.physicalBytes).toBe(2 * bytes);
+    const threeLessons = planAutosaveHistoryCommit(twoLessons.entries, third);
+    expect(threeLessons.entries).toEqual([third, second]);
+    expect(threeLessons.droppedSnapshotIds).toEqual([first.snapshotId]);
+  });
+
   it("keeps only the newest bounded snapshots for each project", () => {
     const incoming = summary("snapshot4", "alpha", 100);
     const plan = planAutosaveHistoryCommit([

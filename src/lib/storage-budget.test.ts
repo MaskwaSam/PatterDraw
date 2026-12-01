@@ -6,6 +6,15 @@ import {
 } from "./storage-budget";
 
 describe("shared auxiliary storage budget", () => {
+  it("allows 126 MiB of captures and rejects the next 3 MiB capture", () => {
+    const blob = new Blob([new Uint8Array(3 * 1024 * 1024)], { type: "image/png" });
+    const captures = Array.from({ length: 42 }, (_, id) => ({ id, blob }));
+    const library = [{ id: "ruler" }];
+    expect(assertAuxiliaryStorageValuesFit(library, captures)).toBeGreaterThan(126 * 1024 * 1024);
+    expect(() => assertAuxiliaryStorageValuesFit(library, [...captures, { id: 42, blob }]))
+      .toThrow(/Libraries are full/);
+  });
+
   it("counts Blob payload bytes as well as structured metadata", () => {
     const blob = new Blob(["1234567890"], { type: "image/png" });
     expect(estimateStructuredStorageBytes({ version: 1, items: [{ blob }] })).toBeGreaterThan(10);

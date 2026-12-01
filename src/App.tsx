@@ -58,6 +58,7 @@ import {
 import { KeyboardShortcutsDialog } from "./components/KeyboardShortcutsDialog";
 import { StrokeWidthExtensions } from "./components/StrokeWidthExtensions";
 import { MathToolsMenuExtension } from "./components/MathToolsMenuExtension";
+import { LibraryCapacityAdvice } from "./components/LibraryCapacityAdvice";
 import { MathToolsDialog } from "./components/MathToolsDialog";
 import type { CalculatorScreenDragSession } from "./components/calculator-screen-drag";
 const CalculatorPanel = lazy(() => import("./components/CalculatorPanel"));
@@ -300,6 +301,7 @@ import {
   getProjectContentSize,
   getJsonUtf8ByteLength,
 } from "./lib/project-budget";
+import { MAX_PROJECT_ARCHIVE_BYTES } from "./lib/project-size-limits";
 import {
   MAX_NATIVE_SCENE_BLOB_BYTES,
   assertImportBlobBytes,
@@ -1032,7 +1034,7 @@ export function startupLoadGenerationIsCurrent(
  * not move the potentially very large allocation ahead of the import limit.
  */
 export async function readBoundedProjectFileBytes(file: Blob): Promise<Uint8Array> {
-  assertImportBlobBytes(file, MAX_PROJECT_BYTES, "Project file");
+  assertImportBlobBytes(file, MAX_PROJECT_ARCHIVE_BYTES, "Project file");
   return new Uint8Array(await file.arrayBuffer());
 }
 type ProjectFindShortcutBridge = {
@@ -3097,8 +3099,8 @@ export function createPendingSceneProjectUpdate(
   };
 }
 
-function nativeExcalidrawProject(text: string): ClassroomProject {
-  const data = parseBoundedImportJson<Record<string, unknown>>(text, "scene");
+export function nativeExcalidrawProject(text: string, maxBytes = MAX_PROJECT_BYTES): ClassroomProject {
+  const data = parseBoundedImportJson<Record<string, unknown>>(text, "scene", maxBytes);
   const project = createBlankProject();
   const sceneId = project.activeSceneId;
   project.scenes[sceneId] = sanitizeScene({
@@ -3119,7 +3121,9 @@ function nativeExcalidrawProject(text: string): ClassroomProject {
     project.scenes[sceneId].elements as unknown as ExcalidrawElement[],
     [],
   );
-  return sanitizeProject(project);
+  const sanitized = sanitizeProject(project);
+  assertProjectFitsContentBudget(sanitized, {}, maxBytes);
+  return sanitized;
 }
 
 export default function App() {
@@ -3151,6 +3155,24 @@ export default function App() {
   const [pdfUndoToast, setPdfUndoToast] = useState<PdfUndoToast | null>(null);
   const [classroomTimeConfirmationToast, setClassroomTimeConfirmationToast] = useState<ClassroomTimeConfirmationToast | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [classroomAlarmStorageWarning, setClassroomAlarmStorageWarning] = useState<"visible" | "dismissed" | null>(null);
+  const [autosaveWarning, setAutosaveWarning] = useState<{ message: string; dismissed: boolean } | null>(null);
+  const [projectSizeAdvisory, setProjectSizeAdvisory] = useState<{ projectId: string; dismissed: boolean } | null>(null);
+  const recordActiveProjectContentSize = useCallback((projectId: string, totalBytes: number, resetDismissal = false) => {
+    setProjectSizeAdvisory((current) => {
+      if (totalBytes < MAX_PROJECT_BYTES * 0.8) return null;
+      if (!resetDismissal && current?.projectId === projectId) return current;
+      return { projectId, dismissed: false };
+    });
+  }, []);
+  const reportAutosaveFailure = useCallback((error: unknown, { reannounce = false } = {}) => {
+    const message = autosaveFailureMessage(error);
+    // Background retries, including the pointer-up on Dismiss, keep the
+    // acknowledgement. A failed explicit save attempt needs fresh feedback.
+    setAutosaveWarning((current) => !reannounce && current?.message === message
+      ? current
+      : { message, dismissed: false });
+  }, []);
   const [autosaveRecoveryDetail, setAutosaveRecoveryDetail] = useState<string | null>(null);
   const [autosaveRecoveryKind, setAutosaveRecoveryKind] = useState<AutosaveRecoveryKind | null>(null);
   const libraryItemIdsRef = useRef(new Set<string>());
@@ -4409,6 +4431,9 @@ export default function App() {
       { prepared: true },
     ).then((contentSize) => {
       autosaveContentBytesRef.current = contentSize.totalBytes;
+      if (autosaveQueueRef.current === queuedSave && projectRef.current?.id === snapshot.project.id) {
+        recordActiveProjectContentSize(snapshot.project.id, contentSize.totalBytes);
+      }
     }).finally(() => {
       autosaveLastDurationMsRef.current = Math.max(
         0,
@@ -4420,6 +4445,7 @@ export default function App() {
       () => {
         if (autosaveQueueRef.current !== queuedSave) return;
         autosaveSavingRef.current = false;
+        setAutosaveWarning(null);
         // Excalidraw can emit the initial scene update while this save is in
         // flight. queueScenePersistence marks the status as saving but waits
         // briefly before committing the scene, so checking only
@@ -4474,13 +4500,14 @@ export default function App() {
           autosaveSuspensionGenerationRef.current = null;
           setAutosaveRecoveryKind("conflict");
           setAutosaveRecoveryDetail(error.message);
+          setAutosaveWarning(null);
           setErrorMessage(null);
         } else {
-          setErrorMessage(autosaveFailureMessage(error));
+          reportAutosaveFailure(error);
         }
       },
     );
-  }, []);
+  }, [recordActiveProjectContentSize, reportAutosaveFailure]);
 
   const persistPdfCandidateBeforePublication = useCallback(async (
     candidateProject: ClassroomProject,
@@ -4606,6 +4633,7 @@ export default function App() {
     // The immediately following React publication is already durable and
     // must not enqueue an identical full-project write.
     skipNextAutosaveEffectRef.current = true;
+    setAutosaveWarning(null);
     setSaveStatus("saved");
     // IndexedDB commit is the irreversible boundary. Cancellation before it
     // aborts saveAutosave and never reaches this callback. Once commit
@@ -4614,8 +4642,9 @@ export default function App() {
     // would leave durable storage ahead of the live editor. A newer intent
     // remains ordered after this revision and may replace it normally.
     options.publish();
+    recordActiveProjectContentSize(candidateProject.id, contentSize.totalBytes);
     return contentSize;
-  }, [flushAutosave]);
+  }, [flushAutosave, recordActiveProjectContentSize]);
 
   const pausePublishedClassroomAlarmIdentities = useCallback((
     identities: readonly ClassroomAlarmIdentity[],
@@ -5077,6 +5106,7 @@ export default function App() {
             loaded.project,
             loaded.pdfBytes,
           ).totalBytes;
+          recordActiveProjectContentSize(startupProject.id, autosaveContentBytesRef.current, true);
           autosaveExitFlushSnapshotRef.current = null;
           autosaveCoveredSnapshotRef.current = null;
           autosaveDirtyRef.current = false;
@@ -5149,6 +5179,7 @@ export default function App() {
     };
   }, [
     activatePublishedClassroomAlarmReceipts,
+    recordActiveProjectContentSize,
     rollbackPreparedClassroomAlarmReceipts,
     trackPreparedClassroomAlarmReceipts,
   ]);
@@ -6750,9 +6781,10 @@ export default function App() {
       if (isCurrentOperation() && !isAbortLikeError(error)) {
         if (error instanceof AutosaveConflictError) {
           replacementConflict = error;
+          setAutosaveWarning(null);
           setErrorMessage(null);
         } else {
-          setErrorMessage(autosaveFailureMessage(error));
+          reportAutosaveFailure(error, { reannounce: true });
         }
       }
     }
@@ -6787,6 +6819,7 @@ export default function App() {
       autosaveCoveredSnapshotRef.current = null;
       autosaveNeedsUnloadWarningRef.current = true;
     } else {
+      setAutosaveWarning(null);
       autosaveNeedsUnloadWarningRef.current = false;
     }
     pendingScenePersistenceRef.current = null;
@@ -6809,6 +6842,7 @@ export default function App() {
     // source of truth. The outgoing cancellation belongs to the successful
     // replacement and must not be restored by a later async cleanup path.
     outgoingCancellationReceipt = null;
+    recordActiveProjectContentSize(startupProject.id, replacementSaved ? autosaveContentBytesRef.current : 0, true);
     activeSceneIdRef.current = startupProject.activeSceneId;
     autosaveSnapshotRef.current = {
       project: startupProject,
@@ -6885,6 +6919,8 @@ export default function App() {
     flushAutosave,
     isCurrentFileOpenOperation,
     pausePublishedClassroomAlarmIdentities,
+    recordActiveProjectContentSize,
+    reportAutosaveFailure,
     restoreAbandonedOpenClassroomAlarms,
     rollbackPreparedClassroomAlarmReceipts,
     trackPreparedClassroomAlarmReceipts,
@@ -6951,9 +6987,9 @@ export default function App() {
     setBusyMessage(`Opening ${file.name}…`);
     try {
       const lowerName = file.name.toLowerCase();
-      const knownNonPdfFile = lowerName.endsWith(".patterdraw")
-        || lowerName.endsWith(".canvasclassroom")
-        || lowerName.endsWith(".excalidraw")
+      const isProjectArchive = lowerName.endsWith(".patterdraw")
+        || lowerName.endsWith(".canvasclassroom");
+      const knownNonPdfFile = isProjectArchive || lowerName.endsWith(".excalidraw")
         || file.type === "application/vnd.excalidraw+json";
       let isPdfFile = file.type === "application/pdf" || lowerName.endsWith(".pdf");
       if (!isPdfFile && !knownNonPdfFile) {
@@ -6971,7 +7007,8 @@ export default function App() {
             : `Open ${file.name} and replace the protected unreadable autosave? Download the temporary board first if you want a separate backup.`,
         )
       ) return;
-      if (!isPdfFile && file.size > MAX_PROJECT_BYTES) {
+      const maxFileBytes = isProjectArchive ? MAX_PROJECT_ARCHIVE_BYTES : MAX_NATIVE_SCENE_BLOB_BYTES;
+      if (!isPdfFile && file.size > maxFileBytes) {
         throw new Error("The selected project is too large to open safely.");
       }
       if (isPdfFile) {
@@ -7159,10 +7196,7 @@ export default function App() {
           }
           throw error;
         }
-      } else if (
-        lowerName.endsWith(".patterdraw")
-        || lowerName.endsWith(".canvasclassroom")
-      ) {
+      } else if (isProjectArchive) {
         if (keepOutgoingInRecents && !replaceProtectedAutosave
           && projectRef.current && projectNeedsSwitchProtection(projectRef.current)) {
           const projectId = projectRef.current.id;
@@ -8149,6 +8183,9 @@ export default function App() {
       });
       autosaveQueueRef.current = replacementSave;
       await replacementSave;
+      if (projectRef.current?.id === snapshot.project.id) {
+        recordActiveProjectContentSize(snapshot.project.id, autosaveContentBytesRef.current);
+      }
       const latestSnapshot = autosaveSnapshotRef.current;
       const newerSnapshotPending = latestSnapshot?.project !== snapshot.project
         || latestSnapshot?.pdfBytes !== snapshot.pdfBytes;
@@ -8166,6 +8203,7 @@ export default function App() {
       autosaveSuspensionGenerationRef.current = null;
       setAutosaveRecoveryKind(null);
       setAutosaveRecoveryDetail(null);
+      setAutosaveWarning(null);
       setErrorMessage(null);
       setSaveStatus(newerSnapshotPending ? "saving" : "saved");
     } catch (error) {
@@ -8177,13 +8215,13 @@ export default function App() {
       autosaveDirtyRef.current = true;
       autosaveNeedsUnloadWarningRef.current = true;
       setSaveStatus("error");
-      setErrorMessage(autosaveFailureMessage(error));
+      reportAutosaveFailure(error, { reannounce: true });
     } finally {
       autosaveSavingRef.current = false;
       setBusyMessage(null);
     }
     if (followupNeeded) flushAutosave(true);
-  }, [autosaveRecoveryDetail, autosaveRecoveryKind, commitCurrentLiveScenePersistence, flushAutosave]);
+  }, [autosaveRecoveryDetail, autosaveRecoveryKind, commitCurrentLiveScenePersistence, flushAutosave, recordActiveProjectContentSize, reportAutosaveFailure]);
 
   const executePdfExport = useCallback(async (
     currentProject: ClassroomProject,
@@ -9553,7 +9591,13 @@ export default function App() {
       if (
         alarmResult.persistenceStatus === "rolled-back"
         || alarmResult.persistenceStatus === "conflicted"
-      ) setErrorMessage("A completed classroom alarm could not be saved on this device.");
+      ) {
+        setClassroomAlarmStorageWarning((current) => current ?? "visible");
+      } else if (alarmResult.persistenceStatus === "persisted") {
+        // Only a successful write ends the incident. A skipped claim or an
+        // idle tick leaves the acknowledgement in place.
+        setClassroomAlarmStorageWarning(null);
+      }
       if (alarmResult.deliveryResult === "audio-blocked") {
         const deliveredIds = new Set(alarmResult.jobs.map((job) => job.id));
         const blockedJobs = readClassroomAlarmRegistry().jobs.filter((job) => (
@@ -10060,7 +10104,7 @@ export default function App() {
 
   const captureMathInteractionPoint = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
     if (!mathInteraction || !api || event.button !== 0) return;
-    if (event.target instanceof Element && event.target.closest(".math-interaction-panel")) return;
+    if (!(event.target instanceof HTMLCanvasElement && event.target.matches(".excalidraw__canvas.interactive"))) return;
     if (mathInteraction.kind === "transformation") return;
     const requiredPoints = mathInteraction.kind === "compass" ? 2 : 3;
     if (mathInteraction.points.length >= requiredPoints) return;
@@ -14561,6 +14605,7 @@ export default function App() {
     <DefaultSidebar>
       {featurePreferences.library ? (
         <>
+          {isLibraryOpen ? <LibraryCapacityAdvice /> : null}
           <DefaultSidebar.TabTriggers>
             <Sidebar.TabTrigger
               tab={SCREENSHOT_SIDEBAR_TAB}
@@ -14614,6 +14659,7 @@ export default function App() {
     featurePreferences.library,
     featurePreferences.projectFind,
     insertScreenshot,
+    isLibraryOpen,
     isScreenshotBusy,
     isScreenshotLibraryLoading,
     openCurrentCanvasSearch,
@@ -14719,6 +14765,10 @@ export default function App() {
       || (!localReadinessDismissed && (archiveReadinessWarning || storageReadinessWarning))
     ),
   );
+  const visibleAutosaveWarning = autosaveWarning?.dismissed ? null : autosaveWarning?.message;
+  const visibleErrorMessage = errorMessage ?? visibleAutosaveWarning ?? (classroomAlarmStorageWarning === "visible"
+    ? "A completed classroom alarm could not be saved on this device."
+    : null);
 
   return (
     <div
@@ -15169,6 +15219,7 @@ export default function App() {
           ) : null}
           {!featurePreferences.obsCaptureArea && mathInteraction && (
             <MathInteractionOverlay
+              editorHost={editorHostRef.current}
               kind={mathInteraction.kind}
               points={mathInteraction.points}
               compassOptions={mathInteraction.compassOptions}
@@ -15184,6 +15235,17 @@ export default function App() {
             />
           )}
         </div>
+        {!presentation && !isCleanFullscreen && !(isFullscreen && featurePreferences.obsCaptureArea)
+          && projectSizeAdvisory?.projectId === project.id && !projectSizeAdvisory.dismissed ? (
+          <div className="project-size-advisory">
+            <span role="status">This project is using at least 80% of its {MAX_PROJECT_BYTES / (1024 * 1024)} MiB limit. Save a backup. Starting a new project may improve performance.</span>
+            <button type="button" aria-label="Dismiss project size advisory" onClick={() => {
+              setProjectSizeAdvisory((current) => current && current === projectSizeAdvisory
+                ? { ...current, dismissed: true }
+                : current);
+            }}>Dismiss</button>
+          </div>
+        ) : null}
         {!presentation && !featurePreferences.bottomInterface && isFooterVisible
           ? renderWorkspaceStatusControls("footer")
           : null}
@@ -15437,6 +15499,7 @@ export default function App() {
       )}
       {featurePreferences.mathTools && isMathToolsOpen ? (
         <MathToolsDialog
+          editorHost={editorHostRef.current}
           initialConfiguration={mathToolEdit?.initialConfiguration}
           onCancel={closeMathTools}
           calculatorOpen={isCalculatorOpen}
@@ -15456,6 +15519,7 @@ export default function App() {
       {calculatorLoaded ? (
         <Suspense fallback={null}>
           <CalculatorPanel
+            editorHost={editorHostRef.current}
             onBeginScreenDrag={beginCalculatorScreenDrag}
             visible={isCalculatorOpen && featurePreferences.mathTools && !presentation && !featurePreferences.obsCaptureArea}
             onReturnFocus={() => editorHostRef.current?.querySelector<HTMLElement>(".excalidraw")?.focus()}
@@ -15499,8 +15563,21 @@ export default function App() {
           ) : null}
         </div>
       )}
-      {errorMessage && (
-        <div className="error-toast" role="alert"><span>{errorMessage}</span><button type="button" onClick={() => setErrorMessage(null)}>Dismiss</button></div>
+      {visibleErrorMessage && (
+        <div className="error-toast" role="alert">
+          <span>{visibleErrorMessage}</span>
+          <button type="button" onClick={() => {
+            if (errorMessage) {
+              setErrorMessage(null);
+            } else if (visibleAutosaveWarning) {
+              setAutosaveWarning((current) => current === autosaveWarning && current
+                ? { ...current, dismissed: true }
+                : current);
+            } else {
+              setClassroomAlarmStorageWarning((current) => current === "visible" ? "dismissed" : current);
+            }
+          }}>Dismiss</button>
+        </div>
       )}
       {(classroomTimeConfirmationToast || pdfUndoToast || classroomTimeAlarmNotice) && (
         <div className="app-toast-stack" style={{ pointerEvents: "none" }}>

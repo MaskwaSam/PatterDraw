@@ -5,13 +5,16 @@ import type {
   PdfDocumentId,
 } from "../types";
 import { createLocalId } from "./id";
+import { MAX_AUTOSAVE_HISTORY_BYTES, physicalHistoryBytes } from "./autosave-history-size";
 import { assertProjectFitsContentBudget } from "./project-budget";
 import {
   assertLoadedProjectRasterSafety,
   assertSafeProject,
   assertSanitizedProject,
+  MAX_PDF_BYTES,
   sanitizeProject,
 } from "./safety";
+import { MAX_PROJECT_BYTES } from "./project-size-limits";
 import { sha256Hex } from "./sha256";
 
 const HISTORY_SCHEMA_VERSION = 1 as const;
@@ -22,8 +25,7 @@ const HISTORY_PDF_PREFIX = "pdf:v1:";
 const HISTORY_DATABASE_NAME = "patterdraw-autosave-history-v1";
 const HISTORY_STORE_NAME = "history";
 
-/** Bounded recovery pool; very large boards should use a downloaded archive. */
-export const MAX_AUTOSAVE_HISTORY_BYTES = 160 * 1024 * 1024;
+export { MAX_AUTOSAVE_HISTORY_BYTES } from "./autosave-history-size";
 export const MAX_AUTOSAVE_HISTORY_SNAPSHOTS = 6;
 export const MAX_AUTOSAVE_HISTORY_SNAPSHOTS_PER_PROJECT = 2;
 const HISTORY_METADATA_RESERVE_BYTES = 1024 * 1024;
@@ -222,23 +224,6 @@ function normalizedLimits(limits: AutosaveHistoryLimits = {}): Required<Autosave
     throw new Error("The recovery-history limits are invalid.");
   }
   return normalized;
-}
-
-function physicalHistoryBytes(entries: readonly AutosaveHistorySummary[]): number {
-  let bytes = entries.reduce((total, entry) => total + entry.manifestBytes, 0);
-  const pdfLengths = new Map<string, number>();
-  for (const entry of entries) {
-    for (const reference of entry.pdfReferences) {
-      const existing = pdfLengths.get(reference.sha256);
-      if (existing !== undefined && existing !== reference.byteLength) {
-        throw new Error("Recovery history contains conflicting PDF content metadata.");
-      }
-      pdfLengths.set(reference.sha256, reference.byteLength);
-    }
-  }
-  for (const byteLength of pdfLengths.values()) bytes += byteLength;
-  if (!Number.isSafeInteger(bytes)) throw new Error("Recovery history is too large.");
-  return bytes;
 }
 
 export function encodeAutosaveHistoryProjectManifest(
@@ -787,6 +772,40 @@ export async function clearAutosaveHistorySnapshots(
   );
 }
 
+function recoveryPdfLengths(record: AutosaveHistorySnapshotRecord): Map<string, number> {
+  const { summary, manifest, pdfRefsByDocumentId } = record;
+  if (manifest.byteLength !== summary.manifestBytes) {
+    throw new Error("The selected recovery copy has an inconsistent manifest size.");
+  }
+  if (summary.logicalBytes > MAX_PROJECT_BYTES || summary.manifestBytes > summary.logicalBytes) {
+    throw new Error("The selected recovery copy exceeds the project size limit.");
+  }
+  const lengths = new Map<string, number>();
+  for (const { sha256, byteLength } of summary.pdfReferences) {
+    if (byteLength > MAX_PDF_BYTES || lengths.has(sha256)) {
+      throw new Error("The selected recovery copy has invalid PDF metadata.");
+    }
+    lengths.set(sha256, byteLength);
+  }
+  const referenced = new Set<string>();
+  let minimumLogicalBytes = manifest.byteLength;
+  for (const sha256 of Object.values(pdfRefsByDocumentId)) {
+    const byteLength = lengths.get(sha256);
+    if (byteLength === undefined) {
+      throw new Error("The selected recovery copy has inconsistent PDF references.");
+    }
+    minimumLogicalBytes += byteLength;
+    if (minimumLogicalBytes > summary.logicalBytes) {
+      throw new Error("The selected recovery copy has an inconsistent content size.");
+    }
+    referenced.add(sha256);
+  }
+  if (referenced.size !== lengths.size) {
+    throw new Error("The selected recovery copy has inconsistent PDF references.");
+  }
+  return lengths;
+}
+
 function readSnapshotTransaction(
   store: IDBObjectStore,
   snapshotId: string,
@@ -821,10 +840,6 @@ function readSnapshotTransaction(
         fail(new Error("The selected recovery copy is incomplete."));
         return;
       }
-      if (JSON.stringify(record.summary) !== JSON.stringify(listedSummary)) {
-        fail(new Error("The selected recovery copy does not match its history index."));
-        return;
-      }
       settled = true;
       signal?.removeEventListener("abort", onAbort);
       resolve({ record, pdfBytes });
@@ -843,6 +858,7 @@ function readSnapshotTransaction(
     const request = store.get(snapshotKey(snapshotId));
     request.onerror = () => fail(request.error ?? new Error("Recovery history could not be read."));
     request.onsuccess = () => {
+      if (settled) return;
       try {
         throwIfHistoryAborted(signal);
         const candidate = request.result as Partial<AutosaveHistorySnapshotRecord> | undefined;
@@ -866,6 +882,7 @@ function readSnapshotTransaction(
           || !manifest
           || typeof candidate.pdfRefsByDocumentId !== "object"
           || candidate.pdfRefsByDocumentId === null
+          || Array.isArray(candidate.pdfRefsByDocumentId)
         ) {
           throw new Error("The selected recovery copy is damaged.");
         }
@@ -873,10 +890,14 @@ function readSnapshotTransaction(
           ...(candidate as AutosaveHistorySnapshotRecord),
           manifest,
         };
-        const uniqueHashes = [...new Set(Object.values(record.pdfRefsByDocumentId))];
-        pendingPdfs = uniqueHashes.length;
-        for (const sha256 of uniqueHashes) {
-          if (!isSha256(sha256)) throw new Error("The selected recovery copy has invalid PDF metadata.");
+        const lengths = recoveryPdfLengths(record);
+        // Requests in this transaction complete in order, so the index read
+        // above is available before the record can trigger reads of PDF blobs.
+        if (JSON.stringify(record.summary) !== JSON.stringify(listedSummary)) {
+          throw new Error("The selected recovery copy does not match its history index.");
+        }
+        pendingPdfs = lengths.size;
+        for (const [sha256, byteLength] of lengths) {
           const pdfRequest = store.get(pdfKey(sha256));
           pdfRequest.onerror = () => fail(pdfRequest.error ?? new Error("Recovery PDF data could not be read."));
           pdfRequest.onsuccess = () => {
@@ -890,6 +911,10 @@ function readSnapshotTransaction(
                   : undefined;
             if (!bytes) {
               fail(new Error("The selected recovery copy is missing PDF data."));
+              return;
+            }
+            if (bytes.byteLength !== byteLength) {
+              fail(new Error("The selected recovery copy has an inconsistent PDF size."));
               return;
             }
             pdfBytes[sha256] = bytes;
@@ -918,9 +943,6 @@ export async function loadAutosaveHistorySnapshot(
     (store) => readSnapshotTransaction(store, snapshotId, options.signal),
   );
   throwIfHistoryAborted(options.signal);
-  if (record.manifest.byteLength !== record.summary.manifestBytes) {
-    throw new Error("The selected recovery copy has an inconsistent manifest size.");
-  }
   const manifestSha256 = await sha256Hex(record.manifest);
   if (manifestSha256 !== record.summary.manifestSha256) {
     throw new Error("The selected recovery copy failed its manifest integrity check.");

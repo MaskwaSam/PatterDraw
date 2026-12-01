@@ -374,3 +374,66 @@ test("touch resizes and drags a captured screen without clipboard access", async
   await expect.poll(async () => (await savedElements(page)).map((element) => element.type)).toEqual(["image"]);
   await session.detach();
 });
+
+test("calculator movement and viewport changes leave drawing toolbars clear", async ({ page }) => {
+  await page.setViewportSize({ width: 1100, height: 580 });
+  await showCalculator(page);
+  const move = panel(page).getByRole("button", { name: "Move calculator", exact: true });
+  const shapes = page.locator(".editor-host .shapes-section");
+  const gap = async (toolbarAtBottom: boolean) => {
+    const [calculatorBox, shapesBox] = await Promise.all([panel(page).boundingBox(), shapes.boundingBox()]);
+    if (!calculatorBox || !shapesBox) return -1;
+    return toolbarAtBottom
+      ? shapesBox.y - calculatorBox.y - calculatorBox.height
+      : calculatorBox.y - shapesBox.y - shapesBox.height;
+  };
+
+  await move.focus();
+  for (let i = 0; i < 8; i++) await move.press("Shift+ArrowUp");
+  await expect.poll(() => gap(false)).toBeGreaterThanOrEqual(4);
+
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const settings = page.getByRole("dialog", { name: "Settings", exact: true });
+  await settings.getByRole("switch", { name: "Bottom interface", exact: true }).check();
+  await settings.press("Escape");
+  await move.focus();
+  for (let i = 0; i < 12; i++) await move.press("Shift+ArrowDown");
+  await expect.poll(() => gap(true)).toBeGreaterThanOrEqual(4);
+  await page.setViewportSize({ width: 1000, height: 360 });
+  await expect.poll(() => gap(true)).toBeGreaterThanOrEqual(4);
+  await calc(page).focus();
+  await page.keyboard.type("8+5");
+  await page.keyboard.press("Enter");
+  await expect(screen(page)).toContainText("13");
+});
+
+test("calculator drag respects both native mobile toolbar limits", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 440 });
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await expect(page.locator(".editor-host .excalidraw--mobile")).toBeVisible();
+  await expect(page.getByTestId("scene-hydration-input-guard")).toHaveCount(0);
+  await showCalculator(page);
+  const topToolbar = page.locator(".App-top-bar .App-toolbar-container");
+  const bottomToolbar = page.locator(".App-bottom-bar footer.App-toolbar");
+  await expect(topToolbar).toBeVisible();
+  await expect(bottomToolbar).toBeVisible();
+  const move = panel(page).getByRole("button", { name: "Move calculator", exact: true });
+  const dragHeaderTo = async (y: number) => {
+    const header = (await move.boundingBox())!;
+    const x = header.x + header.width / 2;
+    await page.mouse.move(x, header.y + header.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(x, y, { steps: 6 });
+    await page.mouse.up();
+  };
+
+  await dragHeaderTo(1);
+  const top = (await topToolbar.boundingBox())!;
+  expect((await panel(page).boundingBox())!.y - top.y - top.height).toBeGreaterThanOrEqual(4);
+  await dragHeaderTo(439);
+  const bottom = (await bottomToolbar.boundingBox())!;
+  const calculator = (await panel(page).boundingBox())!;
+  expect(bottom.y - calculator.y - calculator.height).toBeGreaterThanOrEqual(4);
+  for (const key of ["7", "add", "8", "enter"]) await calc(page).locator(`[data-k="${key}"]`).click();
+  await expect(screen(page)).toContainText("15");
+});
