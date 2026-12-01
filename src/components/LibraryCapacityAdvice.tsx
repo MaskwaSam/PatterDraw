@@ -5,18 +5,33 @@ import { isNearStorageCapacity, MAX_AUXILIARY_STORAGE_BYTES } from "../lib/stora
 export function LibraryCapacityAdvice() {
   const [usedBytes, setUsedBytes] = useState<number | null>(null);
   useEffect(() => {
-    let initialReadPending = true;
+    let generation = 0;
+    let refreshFrame = 0;
+    const refresh = () => {
+      if (document.visibilityState === "hidden") return;
+      const read = ++generation;
+      void readAuxiliaryStorageUsage().then((bytes) => {
+        if (read === generation) setUsedBytes(bytes);
+      }).catch(() => {
+        // Keep the last known usage when a refresh fails.
+      });
+    };
+    const scheduleRefresh = () => {
+      cancelAnimationFrame(refreshFrame);
+      refreshFrame = requestAnimationFrame(refresh);
+    };
     const unsubscribe = subscribeToAuxiliaryStorageUsage((bytes) => {
-      initialReadPending = false;
+      generation++;
       setUsedBytes(bytes);
     });
-    void readAuxiliaryStorageUsage().then((bytes) => {
-      if (initialReadPending) setUsedBytes(bytes);
-    }).catch(() => {
-      // An unavailable measurement should not affect either library.
-    });
+    refresh();
+    window.addEventListener("focus", scheduleRefresh);
+    document.addEventListener("visibilitychange", scheduleRefresh);
     return () => {
-      initialReadPending = false;
+      generation++;
+      window.removeEventListener("focus", scheduleRefresh);
+      document.removeEventListener("visibilitychange", scheduleRefresh);
+      cancelAnimationFrame(refreshFrame);
       unsubscribe();
     };
   }, []);

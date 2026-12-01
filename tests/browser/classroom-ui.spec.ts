@@ -5352,9 +5352,25 @@ test("advises near the active project limit and rearms after shrinking or switch
   await expect(saved).toBeVisible();
   await saveTitle(largeTitle(0.75));
   await expect(advisory).toHaveCount(0);
-  await saveTitle(largeTitle(0.82));
+  await page.evaluate(() => {
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (value, key) {
+      if (key === "patterdraw:autosave:project:v1") {
+        throw new DOMException("Quota test", "QuotaExceededError");
+      }
+      return put.call(this, value, key);
+    };
+    window.addEventListener("test-restore-storage", () => {
+      IDBObjectStore.prototype.put = put;
+    }, { once: true });
+  });
+  await title.fill(largeTitle(0.82));
+  await expect(page.getByText("Save error", { exact: true })).toBeVisible();
   await checkInline();
+  expect((await keyvalValue<{ title: string }>(page, "patterdraw:autosave:project:v1"))?.title)
+    .toBe(largeTitle(0.75));
   await dismiss.press("Enter");
+  await page.evaluate(() => window.dispatchEvent(new Event("test-restore-storage")));
   await expect(advisory).toHaveCount(0);
 
   await saveTitle(largeTitle(0.85));

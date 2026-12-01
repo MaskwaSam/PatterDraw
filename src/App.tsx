@@ -4356,7 +4356,9 @@ export default function App() {
   ), [commitLiveScenePersistence]);
   const queueScenePersistence = useCallback((pending: PendingScenePersistence) => {
     pendingScenePersistenceRef.current = pending;
-    if (!autosaveSuspendedRef.current) setSaveStatus("saving");
+    // A resize can produce an editor notification with no document changes.
+    // Keep the last write error visible until an actual edit or retry starts.
+    if (!autosaveSuspendedRef.current) setSaveStatus((current) => current === "error" ? current : "saving");
     if (scenePersistenceTimerRef.current !== null) {
       window.clearTimeout(scenePersistenceTimerRef.current);
     }
@@ -4365,6 +4367,13 @@ export default function App() {
       SCENE_PERSISTENCE_DELAY_MS,
     );
   }, [commitPendingScenePersistence]);
+  const recordMeasuredAutosave = useCallback((snapshot: LoadedClassroomProject, bytes: number) => {
+    if (projectRef.current?.id === snapshot.project.id
+      && autosaveSnapshotsMatch(autosaveSnapshotRef.current, snapshot.project, snapshot.pdfBytes)) {
+      recordActiveProjectContentSize(snapshot.project.id, bytes);
+    }
+  }, [recordActiveProjectContentSize]);
+
   const flushAutosave = useCallback((urgent = false, queueBehindActive = false) => {
     if (autosaveSuspendedRef.current) return;
     if (urgent) autosaveUrgentRef.current = true;
@@ -4428,12 +4437,12 @@ export default function App() {
     const queuedSave = saveAutosave(
       snapshot.project,
       snapshot.pdfBytes,
-      { prepared: true },
+      {
+        prepared: true,
+        onContentMeasured: (bytes) => recordMeasuredAutosave(snapshot, bytes),
+      },
     ).then((contentSize) => {
       autosaveContentBytesRef.current = contentSize.totalBytes;
-      if (autosaveQueueRef.current === queuedSave && projectRef.current?.id === snapshot.project.id) {
-        recordActiveProjectContentSize(snapshot.project.id, contentSize.totalBytes);
-      }
     }).finally(() => {
       autosaveLastDurationMsRef.current = Math.max(
         0,
@@ -4507,7 +4516,7 @@ export default function App() {
         }
       },
     );
-  }, [recordActiveProjectContentSize, reportAutosaveFailure]);
+  }, [recordMeasuredAutosave, reportAutosaveFailure]);
 
   const persistPdfCandidateBeforePublication = useCallback(async (
     candidateProject: ClassroomProject,
@@ -5040,7 +5049,7 @@ export default function App() {
             if (featurePreferencesRef.current.pdf && recent.project.scenes[recent.project.activeSceneId]?.pdfPage) {
               resumePdf = true;
             }
-            await saveAutosave(recent.project, recent.pdfBytes, {
+            const savedRecent = await saveAutosave(recent.project, recent.pdfBytes, {
               prepared: true,
               replacePdfBlobs: true,
               consumeRecent: recent.summary,
@@ -5051,6 +5060,7 @@ export default function App() {
             if (!isCurrentStartupLoad()) return;
             loaded = {
               ...loaded,
+              totalContentBytes: savedRecent.totalBytes,
               project: recent.project,
               pdfBytes: recent.pdfBytes,
             };
@@ -5102,10 +5112,7 @@ export default function App() {
           // startup projection may contain unsaved timer/active-scene changes,
           // so admission checks compare candidates against the loaded payload
           // rather than mistaking those live changes for already stored data.
-          autosaveContentBytesRef.current = getProjectContentSize(
-            loaded.project,
-            loaded.pdfBytes,
-          ).totalBytes;
+          autosaveContentBytesRef.current = loaded.totalContentBytes;
           recordActiveProjectContentSize(startupProject.id, autosaveContentBytesRef.current, true);
           autosaveExitFlushSnapshotRef.current = null;
           autosaveCoveredSnapshotRef.current = null;
@@ -6741,6 +6748,7 @@ export default function App() {
     autosaveSavingRef.current = false;
     autosaveCoveredSnapshotRef.current = null;
     let replacementSaved = false;
+    let measuredReplacementBytes = 0;
     let replacementConflict: AutosaveConflictError | null = null;
     autosaveSavingRef.current = true;
     autosaveCoveredSnapshotRef.current = {
@@ -6752,6 +6760,7 @@ export default function App() {
       loaded.pdfBytes,
       {
         prepared: true,
+        onContentMeasured: (bytes) => { measuredReplacementBytes = bytes; },
         forceOverwrite: forceOverwriteProtectedCopy,
         replacePdfBlobs: true,
         signal: operation?.signal,
@@ -6842,7 +6851,7 @@ export default function App() {
     // source of truth. The outgoing cancellation belongs to the successful
     // replacement and must not be restored by a later async cleanup path.
     outgoingCancellationReceipt = null;
-    recordActiveProjectContentSize(startupProject.id, replacementSaved ? autosaveContentBytesRef.current : 0, true);
+    recordActiveProjectContentSize(startupProject.id, measuredReplacementBytes, true);
     activeSceneIdRef.current = startupProject.activeSceneId;
     autosaveSnapshotRef.current = {
       project: startupProject,
@@ -8177,15 +8186,15 @@ export default function App() {
       const replacementSave = saveAutosave(
         snapshot.project,
         snapshot.pdfBytes,
-        { forceOverwrite: true, prepared: true, replacePdfBlobs: true },
+        {
+          forceOverwrite: true, prepared: true, replacePdfBlobs: true,
+          onContentMeasured: (bytes) => recordMeasuredAutosave(snapshot, bytes),
+        },
       ).then((contentSize) => {
         autosaveContentBytesRef.current = contentSize.totalBytes;
       });
       autosaveQueueRef.current = replacementSave;
       await replacementSave;
-      if (projectRef.current?.id === snapshot.project.id) {
-        recordActiveProjectContentSize(snapshot.project.id, autosaveContentBytesRef.current);
-      }
       const latestSnapshot = autosaveSnapshotRef.current;
       const newerSnapshotPending = latestSnapshot?.project !== snapshot.project
         || latestSnapshot?.pdfBytes !== snapshot.pdfBytes;
@@ -8221,7 +8230,7 @@ export default function App() {
       setBusyMessage(null);
     }
     if (followupNeeded) flushAutosave(true);
-  }, [autosaveRecoveryDetail, autosaveRecoveryKind, commitCurrentLiveScenePersistence, flushAutosave, recordActiveProjectContentSize, reportAutosaveFailure]);
+  }, [autosaveRecoveryDetail, autosaveRecoveryKind, commitCurrentLiveScenePersistence, flushAutosave, recordMeasuredAutosave, reportAutosaveFailure]);
 
   const executePdfExport = useCallback(async (
     currentProject: ClassroomProject,

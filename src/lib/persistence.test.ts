@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import * as projectBudget from "./project-budget";
 import { createBlankProject, type ClassroomProject } from "../types";
 
 const { createStoreMock, delManyMock, getMock, keysMock, setManyMock } = vi.hoisted(() => ({
@@ -1350,6 +1351,31 @@ describe("PatterDraw autosave persistence", () => {
 
     expect(setManyMock).toHaveBeenCalledOnce();
     expect(delManyMock).toHaveBeenCalledWith(["patterdraw:autosave:pdf:v1:stale"]);
+  });
+
+  it.each([false, true])("reuses the measured restore size unless the PDF is missing its hash (%s)", async (missingHash) => {
+    const project = createBlankProject();
+    const bytes = validPdfBytes();
+    project.pdfDocuments.pdf = {
+      id: "pdf", name: "lesson.pdf", mimeType: "application/pdf", byteLength: bytes.byteLength,
+      pageCount: 1, archivePath: "documents/pdf.pdf",
+      ...(missingHash ? {} : { sha256: VALID_PDF_SHA256 }),
+    };
+    getMock.mockResolvedValueOnce(project).mockResolvedValueOnce(bytes);
+    const preflight = vi.spyOn(projectBudget, "getJsonUtf8ByteLength");
+    const remeasure = vi.spyOn(projectBudget, "assertProjectFitsContentBudget");
+    try {
+      const loaded = await loadAutosave();
+      expect(loaded).not.toBeNull();
+      expect(preflight).toHaveBeenCalledTimes(1);
+      expect(remeasure).toHaveBeenCalledTimes(missingHash ? 1 : 0);
+      expect(loaded!.totalContentBytes).toBe(
+        new TextEncoder().encode(JSON.stringify(loaded!.project, null, 2)).length + bytes.byteLength,
+      );
+    } finally {
+      preflight.mockRestore();
+      remeasure.mockRestore();
+    }
   });
 
   it("loads a legacy Canvas Classroom autosave", async () => {

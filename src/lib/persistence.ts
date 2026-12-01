@@ -60,6 +60,7 @@ export interface AutosaveRevisionRecord {
 }
 
 export interface LoadedAutosaveProject extends LoadedClassroomProject {
+  totalContentBytes: number;
   /** Opaque sidecar revision used as the optimistic-concurrency token. */
   autosaveRevision: string | null;
   /** Hash of the exact manifest represented by autosaveRevision. */
@@ -69,6 +70,8 @@ export interface LoadedAutosaveProject extends LoadedClassroomProject {
 }
 
 export interface SaveAutosaveOptions {
+  /** Reports validated size before the write, including when storage is full. */
+  onContentMeasured?: (totalBytes: number) => void;
   prepared?: boolean;
   /** Cancel an obsolete preflight before any autosave write is queued. */
   signal?: AbortSignal;
@@ -1139,6 +1142,7 @@ export async function saveAutosave(
   );
   throwIfAutosaveAborted(options.signal);
   const contentSize = assertProjectFitsContentBudget(verifiedProject, pdfBytes);
+  options.onContentMeasured?.(contentSize.totalBytes);
   throwIfAutosaveAborted(options.signal);
   let commitResult: AutosaveCommitResult | undefined;
 
@@ -1259,7 +1263,8 @@ async function loadAutosaveAttempt(
     const pdfKeyPrefix = currentProject ? PDF_KEY_PREFIX : LEGACY_PDF_KEY_PREFIX;
     const documents = Object.entries(safeProject.pdfDocuments);
     const declaredPdfBytes = documents.reduce((total, [, source]) => total + source.byteLength, 0);
-    if (getJsonUtf8ByteLength(safeProject) + declaredPdfBytes > MAX_PROJECT_BYTES) {
+    const declaredTotalBytes = getJsonUtf8ByteLength(safeProject) + declaredPdfBytes;
+    if (declaredTotalBytes > MAX_PROJECT_BYTES) {
       throw new Error("The complete project is too large to save safely.");
     }
 
@@ -1290,9 +1295,16 @@ async function loadAutosaveAttempt(
     };
     assertSafeProject(verifiedProject);
     const pdfEntries = loadedPdfEntries.map(({ bytes, id }) => [id, bytes] as const);
+    const verifiedPdfBytes = Object.fromEntries(pdfEntries);
+    // Verified PDF lengths equal their declarations. Only legacy manifests
+    // that gain a hash can change size during verification.
+    const totalContentBytes = documents.some(([, source]) => !source.sha256)
+      ? assertProjectFitsContentBudget(verifiedProject, verifiedPdfBytes).totalBytes
+      : declaredTotalBytes;
     const loaded: LoadedAutosaveProject = {
+      totalContentBytes,
       project: verifiedProject,
-      pdfBytes: Object.fromEntries(pdfEntries),
+      pdfBytes: verifiedPdfBytes,
       autosaveRevision: isAutosaveRevisionRecord(storedRevision)
         ? storedRevision.revision
         : (currentProject ? "legacy" : null),
@@ -1303,7 +1315,6 @@ async function loadAutosaveAttempt(
         ? storedRevision.writerId
         : null,
     };
-    assertProjectFitsContentBudget(loaded.project, loaded.pdfBytes);
     await assertLoadedProjectRasterSafety(loaded, { signal: options.signal });
     throwIfAutosaveAborted(options.signal);
 

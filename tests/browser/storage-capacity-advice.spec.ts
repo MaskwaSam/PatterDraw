@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-test("shared library capacity advice follows both tabs and updates after removing a capture", async ({ page }) => {
+test("shared library capacity advice follows both tabs and updates after removing a capture", async ({ page, context }) => {
   await page.goto("./");
   await expect(page.locator(".editor-host .excalidraw")).toBeVisible();
   await page.evaluate(async () => {
@@ -46,9 +46,19 @@ test("shared library capacity advice follows both tabs and updates after removin
   const screenshots = page.getByRole("region", { name: "Screenshot Library", exact: true });
   await expect(screenshots).toBeVisible();
   await expect(advice).toBeVisible();
+  const other = await context.newPage();
+  await other.goto("./");
+  await other.getByRole("button", { name: "Library", exact: true }).click();
+  const otherAdvice = other.getByTestId("library-capacity-advice");
+  await expect(otherAdvice).toBeVisible();
+  await page.bringToFront();
   await screenshots.getByRole("button", { name: /^Delete screenshot captured/ }).click();
   await expect(screenshots).toContainText("No screenshots yet");
   await expect(advice).toHaveCount(0);
+  await other.bringToFront();
+  // Headless Chromium can keep both pages visible without dispatching a native focus event.
+  await other.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(otherAdvice).toHaveCount(0);
 });
 
 test("recovery history can show byte-capacity advice using only its index", async ({ page }) => {
