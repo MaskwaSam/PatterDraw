@@ -358,11 +358,14 @@ test("Math panel preserves a graph's flip and rotation in board, resized and inl
   image.angle = angle;
   await setAutosavedProject(page, project);
   await page.reload({ waitUntil: "domcontentloaded" });
-  const editor = page.locator(".editor-host .excalidraw");
-  await expect(editor).toBeVisible({ timeout: PRODUCTION_EDITOR_MOUNT_TIMEOUT });
+  // The editor can mount before the "Opening canvas" guard appears. Wait
+  // for the saved scene to finish opening, then select the graph at the
+  // centre of this board with a real pointer action.
+  const canvas = page.locator(".editor-host canvas.excalidraw__canvas.interactive");
+  await expect(canvas).toBeVisible({ timeout: PRODUCTION_EDITOR_MOUNT_TIMEOUT });
+  await expect(page.getByText("Saved locally", { exact: true })).toBeVisible({ timeout: PRODUCTION_EDITOR_MOUNT_TIMEOUT });
   await expect(page.getByTestId("scene-hydration-input-guard")).toHaveCount(0);
-  await editor.focus();
-  await page.keyboard.press("ControlOrMeta+a");
+  await canvas.click();
   await math.click();
   await expect(panel.getByRole("button", { name: "Update", exact: true })).toBeVisible();
   await panel.getByLabel("Function y =").fill("3x + 1");
