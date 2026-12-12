@@ -123,14 +123,13 @@ async function acknowledgeLocalReadinessAdvisory(
 }
 
 async function addText(page: import("@playwright/test").Page, text: string): Promise<void> {
+  // Autosave can be ready while the board or PDF page is still opening.
+  // Wait for the editor to accept input, then click the visible tool once.
+  await expect(page.getByTestId("scene-hydration-input-guard")).toHaveCount(0, {
+    timeout: PRODUCTION_EDITOR_MOUNT_TIMEOUT,
+  });
   const textTool = page.getByTestId("toolbar-text");
-  await textTool.click({ force: true });
-  if (!await textTool.isChecked()) {
-    // The compact mobile toolbar can close in the same turn as a synthetic
-    // tool click. The documented keyboard shortcut reaches the same editor
-    // command without bypassing application state.
-    await page.keyboard.press("t");
-  }
+  await page.locator("label").filter({ has: textTool }).click();
   await expect(textTool).toBeChecked();
   const canvas = page.locator(".editor-host canvas.excalidraw__canvas.interactive");
   await expect(canvas).toBeVisible();
