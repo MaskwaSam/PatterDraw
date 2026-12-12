@@ -9,7 +9,9 @@ import {
   inspectLocalProjectRasterUsage,
   getLocalImageRasterBudget,
   MAX_LOCAL_IMAGE_PIXELS,
+  MAX_LOCAL_IMAGE_CACHE_CHARS,
   MAX_LOCAL_SVG_COMPLEXITY,
+  parseLocalImageDataUrl,
   hasExcalidrawPngSceneMetadata,
   isWrapperOwnedImageDrop,
   remainingLocalProjectRasterCapacity,
@@ -94,6 +96,7 @@ function webp(): string {
 describe("offline persisted image safety", () => {
   afterEach(() => {
     clearLocalImageSafetyCache();
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 
@@ -323,11 +326,93 @@ describe("offline persisted image safety", () => {
     )).toThrow(/too large/i);
   });
 
+  it("only reuses the exact validated data on a file whose contents can change", () => {
+    const file = { dataURL: png(1, 1) };
+    const original = parseLocalImageDataUrl(file.dataURL, file);
+    expect(original).not.toBeNull();
+    expect(Object.isFrozen(original)).toBe(true);
+    expect(parseLocalImageDataUrl(file.dataURL, file)).toBe(original);
+    file.dataURL = file.dataURL.slice(0, -1) + "!";
+    expect(parseLocalImageDataUrl(file.dataURL, file)).toBeNull();
+    file.dataURL = gif();
+    expect(parseLocalImageDataUrl(file.dataURL, file)?.mimeType).toBe("image/gif");
+    clearLocalImageSafetyCache();
+    expect(parseLocalImageDataUrl(png(1, 1), file)).not.toBe(original);
+  });
+
+  it("reuses fully inspected large PNGs by content and reapplies the current budget", async () => {
+    // jsdom does not expose SubtleCrypto.
+    const { webcrypto } = await vi.importActual<{ webcrypto: Crypto }>("node:crypto");
+    vi.stubGlobal("crypto", webcrypto);
+    const bitmap = vi.fn(async () => ({ width: 3_000, height: 1, close: vi.fn() }));
+    vi.stubGlobal("createImageBitmap", bitmap);
+    // Larger than the whole URL cache. A different final byte must invalidate
+    // an otherwise identical page, including when its header is unchanged.
+    const prefix = png(3_000, 1) + "////" + "A".repeat(MAX_LOCAL_IMAGE_CACHE_CHARS);
+    const value = prefix + "AAAA";
+    const info = await inspectLocalImageDataUrl(value);
+    info.width = 1;
+    const next = await inspectLocalImageDataUrl(value);
+    expect(next.width).toBe(3_000);
+    next.width = 1;
+    const rasterBudget = { maxEdge: 2_048, maxPixelsPerPage: 4_000_000, maxPixelsPerDocument: 16_000_000 };
+    await expect(inspectLocalImageDataUrl(value, { rasterBudget })).rejects.toThrow(/decode safely/i);
+    expect(bitmap).toHaveBeenCalledTimes(1);
+    const changed = prefix + "AAAB";
+    bitmap.mockRejectedValueOnce(new Error("Invalid bitmap"));
+    await expect(inspectLocalImageDataUrl(changed)).rejects.toThrow(/Invalid bitmap/);
+    await expect(inspectLocalImageDataUrl(changed)).resolves.toMatchObject({ width: 3_000 });
+    expect(bitmap).toHaveBeenCalledTimes(3);
+    clearLocalImageSafetyCache();
+    await inspectLocalImageDataUrl(value);
+    expect(bitmap).toHaveBeenCalledTimes(4);
+  });
+
   it("honors abort before decoding", async () => {
     const controller = new AbortController();
     controller.abort();
     await expect(inspectLocalImageDataUrl(`data:image/png;base64,${PNG_1X1}`, controller.signal))
       .rejects.toMatchObject({ name: "AbortError" });
+  });
+
+  it("decodes each page PNG only once and validates the entire payload before using the native decoder", async () => {
+    const original = Object.getOwnPropertyDescriptor(Uint8Array, "fromBase64");
+    const decode = vi.fn((payload: string) => Uint8Array.from(atob(payload), (c) => c.charCodeAt(0)));
+    Object.defineProperty(Uint8Array, "fromBase64", { configurable: true, value: decode });
+    try {
+      const prefix = "data:image/png;base64,";
+      for (const payload of ["AB-C", "AB_C", "A BC", "A=B=", "A===", "ABCD=", "AB\nC", "AéBC"]) {
+        await expect(inspectLocalImageDataUrl(prefix + payload)).rejects.toThrow(/unsafe local data/);
+      }
+      expect(decode).not.toHaveBeenCalled();
+      await expect(inspectLocalImageDataUrl(prefix + PNG_1X1)).resolves.toMatchObject({ width: 1, height: 1 });
+      expect(decode).toHaveBeenCalledExactlyOnceWith(PNG_1X1);
+      await expect(inspectLocalImageDataUrl(dataUrl("image/png", pngTextChunk(
+        "application/vnd.excalidraw+json", "disallowed",
+      )))).rejects.toThrow(/embedded scene data/);
+    } finally {
+      if (original) Object.defineProperty(Uint8Array, "fromBase64", original);
+      else Reflect.deleteProperty(Uint8Array, "fromBase64");
+    }
+  });
+
+  it("validates PNG metadata across chunk boundaries without a native base64 decoder", async () => {
+    const original = Object.getOwnPropertyDescriptor(Uint8Array, "fromBase64");
+    Object.defineProperty(Uint8Array, "fromBase64", { configurable: true, value: undefined });
+    try {
+      const first = pngTextChunk("Description", "x".repeat(20_000));
+      const last = pngTextChunk("application/vnd.excalidraw+json", "disallowed").slice(33);
+      const bytes = new Uint8Array(first.length + last.length);
+      bytes.set(first);
+      bytes.set(last, first.length);
+      await expect(inspectLocalImageDataUrl(dataUrl("image/png", bytes))).rejects.toThrow(/embedded scene data/);
+      await expect(inspectLocalImageDataUrl(dataUrl("image/png", first))).resolves.toMatchObject({
+        width: 1, height: 1, encodedBytes: first.length,
+      });
+    } finally {
+      if (original) Object.defineProperty(Uint8Array, "fromBase64", original);
+      else Reflect.deleteProperty(Uint8Array, "fromBase64");
+    }
   });
 
   it("closes a bitmap that resolves after abort", async () => {

@@ -10,6 +10,14 @@ export interface ProjectContentSize {
 type JsonContainer = Record<PropertyKey, unknown> | readonly unknown[];
 
 function jsonStringUtf8ByteLength(value: string): number {
+  // Printable ASCII without quotes or backslashes needs only its JSON
+  // delimiters. Keep the exact escaping and Unicode rules for all other text.
+  if (
+    value.length >= 1024
+    && !value.includes('"')
+    && !value.includes("\\")
+    && !/[^\x20-\x7e]/.test(value)
+  ) return value.length + 2;
   let bytes = 2;
   for (let index = 0; index < value.length; index += 1) {
     const code = value.charCodeAt(index);

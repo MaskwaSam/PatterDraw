@@ -11,6 +11,9 @@ describe("project content budget", () => {
   it("measures formatted JSON exactly without building a complete encoded copy", () => {
     const samples: unknown[] = [
       createBlankProject(),
+      { pages: ["A+/=".repeat(8000), ...['"', "\\", "\n", "\u0000", "é", "🐺", "\ud800"].map(
+        (suffix) => "x".repeat(4096) + suffix,
+      )] },
       { text: "plain", escaped: "\"\\\n\t", emoji: "🐺", loneSurrogate: "\ud800" },
       { nested: [{ value: 1 }, undefined, Number.POSITIVE_INFINITY], omitted: undefined },
       [],

@@ -13,6 +13,7 @@ import {
   assertSceneStructure,
   assertStructuredData,
   parseBoundedImportJson,
+  utf8ByteLength,
 } from "./structural-limits";
 import { createBlankProject } from "../types";
 
@@ -23,6 +24,13 @@ function nestedObject(depth: number): Record<string, unknown> {
 }
 
 describe("untrusted structured import limits", () => {
+  it("counts long ASCII image data and mixed Unicode exactly", () => {
+    for (const suffix of ["", "é", "🐺", "\ud800", "\u0000", "\u007f", "\u0080"]) {
+      const text = "data:image/png;base64," + "AB+/".repeat(4096) + suffix;
+      expect(utf8ByteLength(text)).toBe(new TextEncoder().encode(text).byteLength);
+    }
+  });
+
   it("accepts a near-limit JSON-like graph and reports bounded counters", () => {
     const value = {
       title: "near-valid",

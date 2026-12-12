@@ -187,6 +187,10 @@ describe("student safety", () => {
 
   it("accepts only embedded base64 image data for persisted files", () => {
     expect(isSafeLocalImageSource("data:image/png;base64,AA==")).toBe(true);
+    expect(isSafeLocalImageSource("  DATA:IMAGE/JPG;BASE64,ab+9  ")).toBe(true);
+    for (const payload of ["", "A", "=AAA", "AA=A", "A===", "A-A=", "AAAA B==", "AAAA\nB==", "AéBC"]) {
+      expect(isSafeLocalImageSource("data:image/png;base64," + payload)).toBe(false);
+    }
     expect(isSafeLocalImageSource("data:image/svg+xml;base64,PHN2Zy8+")).toBe(true);
     expect(isSafeLocalImageSource("design/editor-concept.png?offline-probe=1")).toBe(false);
     expect(isSafeLocalImageSource("?offline-probe=1")).toBe(false);

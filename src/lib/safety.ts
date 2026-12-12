@@ -8,6 +8,7 @@ import {
 import {
   canonicalizeCanvasEncodedGifDataUrl,
   inspectLocalProjectRasterUsage,
+  parseLocalImageDataUrl,
 } from "./image-safety";
 import { sanitizeClassroomMathToolMetadata } from "./math-tools/types";
 import {
@@ -53,7 +54,6 @@ export { MAX_PROJECT_BYTES } from "./project-size-limits";
 export const MAX_PDF_BYTES = 75 * 1024 * 1024;
 export { MAX_PDF_PAGES };
 
-const embeddedImageDataUrl = /^data:image\/(?:png|jpe?g|gif|webp|svg\+xml);base64,([a-z\d+/]*={0,2})$/i;
 /** Bound the image-source check independently of the total project size. */
 const MAX_EMBEDDED_IMAGE_SOURCE_LENGTH = 200 * 1024 * 1024 + 128;
 const LEGACY_DEFAULT_PROJECT_TITLES = new Set([
@@ -107,12 +107,12 @@ export function countProjectClassroomTimeWidgets(
   return count;
 }
 
-export function isSafeLocalImageSource(value: unknown): value is string {
+export function isSafeLocalImageSource(value: unknown, file?: SerializedScene["files"][string]): value is string {
   if (typeof value !== "string") return false;
   const candidate = value.trim();
   if (!candidate || candidate.length > MAX_EMBEDDED_IMAGE_SOURCE_LENGTH) return false;
-  const match = embeddedImageDataUrl.exec(candidate);
-  return !!match && match[1].length > 0 && match[1].length % 4 === 0;
+  const embeddedImageDataUrl = parseLocalImageDataUrl(candidate, file);
+  return embeddedImageDataUrl !== null;
 }
 
 function clone<T>(value: T): T {
@@ -158,8 +158,8 @@ export function canonicalizePersistedWrapperTool(appState: Record<string, unknow
 function sanitizeSceneAfterStructureCheck(scene: SerializedScene): SerializedScene {
   const safe = clone(scene);
   safe.files = Object.fromEntries(Object.entries(safe.files).flatMap(([id, file]) => {
-    if (!file || typeof file !== "object" || !isSafeLocalImageSource(file.dataURL)) return [];
-    const dataURL = canonicalizeCanvasEncodedGifDataUrl(file.dataURL);
+    if (!file || typeof file !== "object" || !isSafeLocalImageSource(file.dataURL, file)) return [];
+    const dataURL = canonicalizeCanvasEncodedGifDataUrl(file.dataURL, file);
     return [[id, dataURL === file.dataURL ? file : {
       ...file,
       dataURL,
@@ -478,7 +478,7 @@ function assertProject(project: ClassroomProject, requireSanitized: boolean): vo
           !file
           || typeof file !== "object"
           || file.id !== fileId
-          || !isSafeLocalImageSource(file.dataURL)
+          || !isSafeLocalImageSource(file.dataURL, file)
         ) {
           throw new Error("A project image has missing or unsafe local data.");
         }
@@ -661,7 +661,7 @@ function assertProject(project: ClassroomProject, requireSanitized: boolean): vo
       const backgroundFile = Object.hasOwn(scene.files, pdfBackground.fileId)
         ? scene.files[pdfBackground.fileId]
         : undefined;
-      if (!backgroundFile || !isSafeLocalImageSource(backgroundFile.dataURL)) {
+      if (!backgroundFile || !isSafeLocalImageSource(backgroundFile.dataURL, backgroundFile)) {
         throw new Error("A PDF page background has missing or unsafe local image data.");
       }
     }

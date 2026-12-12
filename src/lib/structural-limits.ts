@@ -133,6 +133,9 @@ function labelFor(options: StructuralValidationOptions): string {
 
 /** Return the actual UTF-8 byte length without allocating an encoded copy. */
 export function utf8ByteLength(value: string): number {
+  // PDF backgrounds are long ASCII data URLs. Count those without walking
+  // every character in JS on every structural validation.
+  if (value.length >= 1024 && !/[^\x00-\x7f]/.test(value)) return value.length;
   let bytes = 0;
   for (let index = 0; index < value.length; index += 1) {
     const code = value.charCodeAt(index);

@@ -7,7 +7,7 @@ import {
   type PdfRasterBudget,
 } from "./pdf/raster-limits";
 import { sha256Hex } from "./sha256";
-import type { ClassroomProject } from "../types";
+import type { ClassroomProject, SerializedScene } from "../types";
 
 /**
  * A persisted image is decoded by the browser when Excalidraw hydrates a
@@ -246,11 +246,12 @@ function assertPositiveDimensions(
   }
 }
 
+/** parseLocalImageDataUrl already checked the full alphabet, padding and length. */
 function base64Bytes(
   value: string,
   requestedMaxBytes = Number.POSITIVE_INFINITY,
   signal?: AbortSignal,
-): Uint8Array {
+): Uint8Array<ArrayBuffer> {
   if (value.length > MAX_LOCAL_IMAGE_ENCODED_BYTES * 4 / 3 + 8) {
     throw new Error("A persisted image is too large to decode safely.");
   }
@@ -268,31 +269,34 @@ function base64Bytes(
       throw new Error("A persisted image is too large to decode safely.");
     }
   }
-  const output = new Uint8Array(Math.min(outputLength, requestedMaxBytes));
-  // Avoid relying on Node's Buffer. This module also runs in the static
-  // browser bundle and only accepts the standard (non-URL) base64 alphabet.
-  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  let accumulator = 0;
-  let bits = 0;
+  throwIfAborted(signal);
+  const length = Math.min(outputLength, requestedMaxBytes);
+  // Header-only readers need at most one extra base64 quartet.
+  const input = length === outputLength ? value : value.slice(0, Math.ceil(length / 3) * 4);
+  const native = (Uint8Array as typeof Uint8Array & {
+    fromBase64?: (base64: string) => Uint8Array<ArrayBuffer>;
+  }).fromBase64;
+  if (native) {
+    const bytes = native(input);
+    throwIfAborted(signal);
+    if (bytes.length < length || (length === outputLength && bytes.length !== length)) {
+      throw new Error("A persisted image has invalid local data.");
+    }
+    return bytes.subarray(0, length);
+  }
+  // Older browsers decode aligned chunks without holding a second large
+  // binary string. Keep the same cancellation checkpoints as the JS reader.
+  const output = new Uint8Array(length);
   let offset = 0;
-  for (let index = 0; index < value.length; index += 1) {
-    if (index % BASE64_ABORT_CHECK_INTERVAL === 0) throwIfAborted(signal);
-    const char = value[index];
-    if (char === "=") break;
-    const digit = alphabet.indexOf(char);
-    if (digit < 0) throw new Error("A persisted image has invalid local data.");
-    accumulator = (accumulator << 6) | digit;
-    bits += 6;
-    if (bits >= 8) {
-      bits -= 8;
-      if (offset < output.length) output[offset] = (accumulator >>> bits) & 0xff;
-      offset += 1;
+  for (let index = 0; index < input.length; index += BASE64_ABORT_CHECK_INTERVAL) {
+    throwIfAborted(signal);
+    const chunk = atob(input.slice(index, index + BASE64_ABORT_CHECK_INTERVAL));
+    for (let i = 0; i < chunk.length && offset < length; i += 1) {
+      output[offset++] = chunk.charCodeAt(i);
     }
   }
   throwIfAborted(signal);
-  if (output.length === outputLength && offset !== output.length) {
-    throw new Error("A persisted image has invalid local data.");
-  }
+  if (offset !== length) throw new Error("A persisted image has invalid local data.");
   return output;
 }
 
@@ -555,16 +559,37 @@ function parseImageBytes(
   return parseSvg(bytes, encodedBytes, budget, signal);
 }
 
-function parseDataUrl(value: string): { normalized: string; mimeType: LocalImageRasterInfo["mimeType"]; payload: string } {
+type SceneImageFile = SerializedScene["files"][string];
+
+interface ParsedLocalImage {
+  readonly normalized: string;
+  readonly mimeType: LocalImageRasterInfo["mimeType"];
+  readonly payload: string;
+}
+
+// A page passes through several checks before it reaches the canvas. Keep its
+// parse only while that file is reachable, and never trust a file ID or a
+// mutable file object as proof that the underlying content is unchanged.
+let parsedLocalImages = new WeakMap<SceneImageFile, ParsedLocalImage>();
+
+export function parseLocalImageDataUrl(value: string, file?: SceneImageFile): ParsedLocalImage | null {
   const normalized = value.trim();
-  const match = /^data:(image\/(?:png|jpe?g|gif|webp|svg\+xml));base64,([a-z\d+/]*={0,2})$/i.exec(normalized);
-  if (!match || !match[2] || match[2].length % 4 !== 0) {
-    throw new Error("A persisted image has missing or unsafe local data.");
-  }
+  const previous = file && parsedLocalImages.get(file);
+  if (previous?.normalized === normalized) return previous;
+  const match = /^data:(image\/(?:png|jpe?g|gif|webp|svg\+xml));base64,/i.exec(normalized);
+  if (!match) return null;
+  const payload = normalized.slice(match[0].length);
+  if (!payload || payload.length % 4 !== 0) return null;
+  const padding = payload.endsWith("==") ? 2 : payload.endsWith("=") ? 1 : 0;
+  // Search for any forbidden character. This also rejects misplaced padding
+  // and whitespace that native decoders would otherwise silently ignore.
+  if (/[^A-Za-z0-9+/]/.test(payload.slice(0, payload.length - padding))) return null;
   const mimeType = match[1].toLowerCase() === "image/jpg"
     ? "image/jpeg"
     : match[1].toLowerCase() as LocalImageRasterInfo["mimeType"];
-  return { normalized, mimeType, payload: match[2] };
+  const parsed = Object.freeze({ normalized, mimeType, payload });
+  if (file) parsedLocalImages.set(file, parsed);
+  return parsed;
 }
 
 /**
@@ -573,13 +598,9 @@ function parseDataUrl(value: string): { normalized: string; mimeType: LocalImage
  * known local encoder mismatch before persistence so the file can be safely
  * preflighted and reopened. Genuine GIF data remains untouched.
  */
-export function canonicalizeCanvasEncodedGifDataUrl(value: string): string {
-  let parsed;
-  try {
-    parsed = parseDataUrl(value);
-  } catch {
-    return value;
-  }
+export function canonicalizeCanvasEncodedGifDataUrl(value: string, file?: SceneImageFile): string {
+  const parsed = parseLocalImageDataUrl(value, file);
+  if (!parsed) return value;
   if (parsed.mimeType !== "image/gif") return parsed.normalized;
   const header = base64Bytes(parsed.payload, PNG_SIGNATURE.length);
   const isPng = header.length === PNG_SIGNATURE.length
@@ -597,6 +618,7 @@ let localImageCacheChars = 0;
 
 /** Test/support hook; production callers rely on bounded LRU eviction. */
 export function clearLocalImageSafetyCache(): void {
+  parsedLocalImages = new WeakMap();
   localImageCache.clear();
   localImageCacheChars = 0;
 }
@@ -607,7 +629,7 @@ function cachedImageInfo(value: string, budget: Readonly<LocalImageRasterBudget>
   localImageCache.delete(value);
   localImageCache.set(value, entry);
   assertLocalImageRasterInfoWithinBudget(entry.info, budget);
-  return entry.info;
+  return { ...entry.info };
 }
 
 function cacheImageInfo(value: string, info: LocalImageRasterInfo): void {
@@ -619,7 +641,7 @@ function cacheImageInfo(value: string, info: LocalImageRasterInfo): void {
     localImageCacheChars -= previous.chars;
     localImageCache.delete(value);
   }
-  localImageCache.set(value, { info, chars: value.length });
+  localImageCache.set(value, { info: { ...info }, chars: value.length });
   localImageCacheChars += value.length;
   while (
     localImageCache.size > MAX_LOCAL_IMAGE_CACHE_ENTRIES
@@ -662,7 +684,7 @@ function inspectionOptions(
   if (signalOrOptions && "aborted" in signalOrOptions) {
     return { signal: signalOrOptions as AbortSignal, rasterBudget };
   }
-  return { ...(signalOrOptions as LocalImageInspectionOptions | undefined), rasterBudget };
+  return { ...signalOrOptions, rasterBudget: rasterBudget ?? signalOrOptions?.rasterBudget };
 }
 
 /**
@@ -675,16 +697,20 @@ export async function inspectLocalImageDataUrl(
   signalOrOptions?: AbortSignal | LocalImageInspectionOptions,
   rasterBudgetOverride?: Readonly<PdfRasterBudget>,
 ): Promise<LocalImageRasterInfo> {
-  const options = inspectionOptions(signalOrOptions, rasterBudgetOverride);
+  return inspectImageData(value, inspectionOptions(signalOrOptions, rasterBudgetOverride));
+}
+
+async function inspectImageData(
+  value: string,
+  options: LocalImageInspectionOptions,
+  file?: SceneImageFile,
+): Promise<LocalImageRasterInfo> {
   const signal = options.signal;
   const budget = getLocalImageRasterBudget(options.rasterBudget);
   throwIfAborted(signal);
-  const { normalized, mimeType, payload } = parseDataUrl(value);
-  const cached = cachedImageInfo(normalized, budget);
-  if (cached) {
-    throwIfAborted(signal);
-    return cached;
-  }
+  const parsed = parseLocalImageDataUrl(value, file);
+  if (!parsed) throw new Error("A persisted image has missing or unsafe local data.");
+  const { normalized, mimeType, payload } = parsed;
   const encodedBytes = Math.floor(payload.length * 3 / 4)
     - (payload.endsWith("==") ? 2 : payload.endsWith("=") ? 1 : 0);
   if (!Number.isSafeInteger(encodedBytes) || encodedBytes <= 0 || encodedBytes > budget.maxEncodedBytesPerImage) {
@@ -696,13 +722,26 @@ export async function inspectLocalImageDataUrl(
   if (mimeType === "image/svg+xml" && encodedBytes > budget.maxSvgComplexityPerImage) {
     throw new Error("A persisted SVG is too complex to render safely.");
   }
-  const headerBytes = mimeType === "image/svg+xml"
-    ? base64Bytes(payload, budget.maxEncodedBytesPerImage, signal)
-    : base64Bytes(payload, Math.min(MAX_LOCAL_IMAGE_HEADER_BYTES, budget.maxEncodedBytesPerImage), signal);
-  const completePngBytes = mimeType === "image/png"
+  // Scanned PDF backgrounds quickly fill the URL cache. Keep a SHA-256 of
+  // every byte of large PNGs instead, so reopening a class can reuse a
+  // completed inspection without retaining the PDF's raster data. Current
+  // per-image and per-project budgets still apply to every use.
+  const pageBytes = mimeType === "image/png" && encodedBytes >= 64 * 1024 && globalThis.crypto?.subtle
     ? base64Bytes(payload, budget.maxEncodedBytesPerImage, signal)
     : undefined;
-  if (completePngBytes && hasExcalidrawPngSceneMetadata(completePngBytes)) {
+  const cacheKey = pageBytes ? "png:" + await sha256Hex(pageBytes) : normalized;
+  throwIfAborted(signal);
+  const cached = cachedImageInfo(cacheKey, budget);
+  if (cached) return cached;
+  // A PDF page PNG needs a full metadata scan. Decode it only once, keeping
+  // the existing header limit for dimensions and the original bytes for Blob.
+  const completeBytes = pageBytes ?? (mimeType === "image/png" || mimeType === "image/svg+xml" || encodedBytes <= MAX_LOCAL_IMAGE_HEADER_BYTES
+    ? base64Bytes(payload, budget.maxEncodedBytesPerImage, signal)
+    : undefined);
+  const headerBytes = completeBytes
+    ? mimeType === "image/svg+xml" ? completeBytes : completeBytes.subarray(0, MAX_LOCAL_IMAGE_HEADER_BYTES)
+    : base64Bytes(payload, MAX_LOCAL_IMAGE_HEADER_BYTES, signal);
+  if (mimeType === "image/png" && completeBytes && hasExcalidrawPngSceneMetadata(completeBytes)) {
     throw new Error("The local PNG contains unsupported embedded scene data.");
   }
   if (
@@ -718,12 +757,8 @@ export async function inspectLocalImageDataUrl(
   // Raster decoders stay local: Blob bytes are never passed to fetch or a
   // network URL. SVGs are checked for external references before returning.
   if (mimeType !== "image/svg+xml" && typeof globalThis.createImageBitmap === "function") {
-    const bytes = completePngBytes ?? base64Bytes(payload, budget.maxEncodedBytesPerImage, signal);
-    const blobBytes = bytes.buffer.slice(
-      bytes.byteOffset,
-      bytes.byteOffset + bytes.byteLength,
-    ) as ArrayBuffer;
-    const bitmapPromise = globalThis.createImageBitmap(new Blob([blobBytes], { type: mimeType }));
+    const bytes = completeBytes ?? base64Bytes(payload, budget.maxEncodedBytesPerImage, signal);
+    const bitmapPromise = globalThis.createImageBitmap(new Blob([bytes], { type: mimeType }));
     let racedBitmap: ImageBitmap;
     let onAbort: (() => void) | undefined;
     try {
@@ -753,7 +788,7 @@ export async function inspectLocalImageDataUrl(
     }
   }
   throwIfAborted(signal);
-  cacheImageInfo(normalized, info);
+  cacheImageInfo(cacheKey, info);
   return info;
 }
 
@@ -1045,7 +1080,7 @@ export async function inspectLocalProjectRasterUsage(
       }
       let info = inspectedImages.get(file.dataURL);
       if (!info) {
-        info = await inspectLocalImageDataUrl(file.dataURL, options);
+        info = await inspectImageData(file.dataURL, options, file);
         inspectedImages.set(file.dataURL, info);
       }
       totals = assertLocalProjectRasterBudget(info, totals, rasterBudget);
