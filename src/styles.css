@@ -275,6 +275,7 @@ button { color: inherit; }
   font-weight: 750;
   font-size: 16px;
 }
+.topbar:not(.bottom-interface-bar) .brand-mark { flex-shrink: 0; }
 
 .project-identity { min-width: 0; flex: 1 1 auto; display: grid; align-content: center; }
 .document-title {
@@ -3695,9 +3696,16 @@ body:has(.app-shell:fullscreen.is-obs-capture-enabled) #patterdraw-offline-app-s
 .app-shell[data-theme="dark"] .project-find-result-scope-slide { background: #243d70; color: #b5c9ff; }
 .app-shell[data-theme="dark"] .project-find-result-scope-pdf { background: #5b3024; color: #ffc1ad; }
 
-/* Reserve intrinsic space for the new board action instead of letting the
-   file controls overlap the workspace tabs at laptop widths. */
-@media (min-width: 861px) and (max-width: 1240px) {
+/* Wider system fonts need room at both transitions to labelled controls.
+   Keep the title, workspace tabs and file actions inside the header inset. */
+@media (min-width: 836px) and (max-width: 1320px) {
+  .topbar { column-gap: 8px; }
+  .workspace-toggle { padding-inline: 6px; }
+  .file-actions > .topbar-action,
+  .topbar-menu > .topbar-menu-trigger,
+  .export-split > button:first-child { padding-inline: 8px; }
+}
+@media (860px < width <= 1240px) {
   .app-shell:not(.is-bottom-interface) .file-actions > .topbar-action,
   .app-shell:not(.is-bottom-interface) .topbar-menu > .topbar-menu-trigger,
   .app-shell:not(.is-bottom-interface) .export-split > button:first-child {

@@ -358,17 +358,22 @@ test("clears the main board safely in the packaged app", async ({ page }, testIn
 });
 
 test("keeps the clear-board action separate from workspace tabs at desktop widths", async ({ page }) => {
-  for (const width of [1440, 1280, 1201, 1200, 1101, 1100, 1024, 861]) {
+  for (const width of [1440, 1280, 1241, 1240, 1201, 1200, 1101, 1100, 1024, 921, 920, 900, 880, 861, 860, 836]) {
     await page.setViewportSize({ width, height: 900 });
-    const bounds = await page.evaluate(() => (
-      [".topbar-document", ".workspace-tabs", ".file-actions"].map((selector) => {
+    const { bounds, inset, mark } = await page.evaluate(() => {
+      const bounds = [".topbar-document", ".workspace-tabs", ".file-actions"].map((selector) => {
         const rect = document.querySelector(selector)!.getBoundingClientRect();
         return { left: rect.left, right: rect.right };
-      })
-    ));
+      });
+      const inset = parseFloat(getComputedStyle(document.querySelector(".topbar")!).paddingRight);
+      const { width, height } = document.querySelector(".brand-mark")!.getBoundingClientRect();
+      return { bounds, inset, mark: { width, height } };
+    });
     expect(bounds[0].right, `document/tabs overlap at ${width}`).toBeLessThanOrEqual(bounds[1].left);
     expect(bounds[1].right, `tabs/actions overlap at ${width}`).toBeLessThanOrEqual(bounds[2].left);
-    expect(bounds[2].right).toBeLessThanOrEqual(width);
+    // Preserve the intended inset even with wider system font metrics.
+    expect(bounds[2].right, `file controls at ${width}px`).toBeLessThanOrEqual(width - inset);
+    expect(mark.width, `brand mark at ${width}px`).toBe(mark.height);
     await expect(page.getByRole("button", { name: "Clear board", exact: true })).toBeVisible();
   }
 });
