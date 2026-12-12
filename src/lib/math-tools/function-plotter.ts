@@ -1,13 +1,15 @@
 import { escapeMathSvgText, mathSvgToDataUrl } from "./svg";
 import type { FunctionPlotMathToolMetadata, MathToolAsset } from "./types";
 
-type Evaluator = (x: number) => number;
+type Fraction = { numerator: bigint; denominator: bigint };
+type Evaluator = ((x: number) => number) & { exact?: Fraction };
 type Token = { type: "identifier" | "number" | "operator" | "paren"; value: string };
 
 const MAX_EXPRESSION_LENGTH = 160;
 const MAX_TOKENS = 200;
 const FUNCTIONS: Record<string, (value: number) => number> = {
   abs: Math.abs,
+  cbrt: Math.cbrt,
   cos: Math.cos,
   exp: Math.exp,
   ln: Math.log,
@@ -54,6 +56,54 @@ function tokenize(source: string): Token[] {
   return explicit;
 }
 
+// Track exact constants only while parsing. A rounded double cannot tell
+// 1/3 (a real root of a negative base) from the decimal 0.3333333333333333.
+// Limit each component to a finite Number conversion, including after arithmetic.
+const MAX_FRACTION_PART = 10n ** 308n;
+
+function reduce(n: bigint, d: bigint): Fraction | undefined {
+  if (d === 0n) return undefined;
+  if (d < 0n) { n = -n; d = -d; }
+  let a = n < 0n ? -n : n;
+  let b = d;
+  while (b) [a, b] = [b, a % b];
+  n /= a;
+  d /= a;
+  if (n > MAX_FRACTION_PART || n < -MAX_FRACTION_PART || d > MAX_FRACTION_PART) return undefined;
+  return { numerator: n, denominator: d };
+}
+
+function literalFraction(token: string): Fraction | undefined {
+  const [mantissa, exponent = "0"] = token.split(/e/i);
+  const [whole, decimals = ""] = mantissa.split(".");
+  const scale = decimals.length - Number(exponent);
+  // Check the shift before doing any BigInt exponentiation on user input.
+  if (Math.abs(scale) > 308) return undefined;
+  const digits = BigInt(whole + decimals);
+  return scale >= 0 ? reduce(digits, 10n ** BigInt(scale)) : reduce(digits * 10n ** BigInt(-scale), 1n);
+}
+
+function combineFractions(left: Fraction | undefined, operator: string, right: Fraction | undefined) {
+  if (!left || !right) return undefined;
+  const { numerator: a, denominator: b } = left;
+  const { numerator: c, denominator: d } = right;
+  switch (operator) {
+    case "+": return reduce(a * d + b * c, b * d);
+    case "-": return reduce(a * d - b * c, b * d);
+    case "*": return reduce(a * c, b * d);
+    case "/": return reduce(a * d, b * c);
+    case "^": {
+      // Integer powers preserve rationality. Bound both the exponent and
+      // the size of the result before raising either BigInt component.
+      const power = c < 0n ? -c : c;
+      if (d !== 1n || power > 1023n) return undefined;
+      const largestPart = Math.max(Math.abs(Number(a)), Number(b));
+      if (!Number.isFinite(largestPart ** Number(power))) return undefined;
+      return c < 0n ? reduce(b ** power, a ** power) : reduce(a ** power, b ** power);
+    }
+  }
+}
+
 class Parser {
   private index = 0;
   constructor(private readonly tokens: Token[]) {}
@@ -71,6 +121,7 @@ class Parser {
       const right = this.term();
       const previous = left;
       left = operator === "+" ? (x) => previous(x) + right(x) : (x) => previous(x) - right(x);
+      left.exact = combineFractions(previous.exact, operator, right.exact);
     }
     return left;
   }
@@ -82,6 +133,7 @@ class Parser {
       const right = this.unary();
       const previous = left;
       left = operator === "*" ? (x) => previous(x) * right(x) : (x) => previous(x) / right(x);
+      left.exact = combineFractions(previous.exact, operator, right.exact);
     }
     return left;
   }
@@ -91,14 +143,25 @@ class Parser {
     if (!this.matchOperator("^")) return left;
     // Powers bind before the leading sign, but the exponent can itself be signed.
     const right = this.unary();
-    return (x) => left(x) ** right(x);
+    if (!right.exact) return (x) => left(x) ** right(x);
+    const { numerator, denominator } = right.exact;
+    const exponent = Number(numerator) / Number(denominator);
+    const sign = denominator % 2n === 0n ? Number.NaN : numerator % 2n === 0n ? 1 : -1;
+    const result: Evaluator = (x) => {
+      const base = left(x);
+      return base < 0 ? sign * ((-base) ** exponent) : base ** exponent;
+    };
+    result.exact = combineFractions(left.exact, "^", right.exact);
+    return result;
   }
 
   private unary(): Evaluator {
     if (this.matchOperator("+")) return this.unary();
     if (this.matchOperator("-")) {
       const value = this.unary();
-      return (x) => -value(x);
+      const negate: Evaluator = (x) => -value(x);
+      if (value.exact) negate.exact = { ...value.exact, numerator: -value.exact.numerator };
+      return negate;
     }
     return this.power();
   }
@@ -110,7 +173,9 @@ class Parser {
       this.index += 1;
       const value = Number(token.value);
       if (!Number.isFinite(value)) throw new Error("Function contains an invalid number.");
-      return () => value;
+      const constant: Evaluator = () => value;
+      constant.exact = literalFraction(token.value);
+      return constant;
     }
     if (token.type === "identifier") {
       this.index += 1;
@@ -225,13 +290,39 @@ function curvePath(
   // Check an irrational fraction of each interval as well.
   const probeFraction = (3 - Math.sqrt(5)) / 2;
   const point = (x: number, y: number) => `${xFor(x).toFixed(2)} ${yFor(y).toFixed(2)}`;
-  const segment = (x0: number, y0: number, x1: number, y1: number, depth: number) => {
-    if (--budget < 0) throw new Error("Too much detail in this window. Try a smaller x range.");
+  const segment = (x0: number, y0: number, x1: number, y1: number, depth: number, search = false) => {
+    if (!search && --budget < 0) throw new Error("Too much detail in this window. Try a smaller x range.");
     const midX = (x0 + x1) / 2;
     const midY = evaluate(midX);
     const probeY = evaluate(x0 + (x1 - x0) * probeFraction);
-    if (Math.min(y0, probeY, midY, y1) > yMax || Math.max(y0, probeY, midY, y1) < yMin
-      || ![y0, probeY, midY, y1].some(Number.isFinite)) {
+    const above = Math.min(y0, probeY, midY, y1) > yMax;
+    const below = Math.max(y0, probeY, midY, y1) < yMin;
+    if (above || below || ![y0, probeY, midY, y1].some(Number.isFinite)) {
+      // For a smooth turn, the parabola through the endpoints and midpoint
+      // suggests where to look, even when the visible part is sub-pixel.
+      // Only a real function sample may bring the interval back into view.
+      const bend = (y0 - midY) + (y1 - midY);
+      if (depth < 48 && ((above && bend > 0) || (below && bend < 0))) {
+        const fraction = 0.5 + (y0 - y1) / (4 * bend);
+        const turnX = x0 + fraction * (x1 - x0);
+        if (x0 < turnX && turnX < x1) {
+          const turnY = evaluate(turnX);
+          if (Number.isFinite(turnY) && (above ? turnY <= yMax : turnY >= yMin)) {
+            segment(x0, y0, turnX, turnY, depth + 1);
+            segment(turnX, turnY, x1, y1, depth + 1);
+            return;
+          }
+        }
+      }
+      // A narrow extremum can enter and leave the window between two
+      // off-screen samples. Search to 1/4 of a base interval before pruning.
+      // These two levels add at most 6 visits per base interval, separate
+      // from the refinement budget that existing graphs already depend on.
+      if (depth < 2) {
+        segment(x0, y0, midX, midY, depth + 1, true);
+        segment(midX, midY, x1, y1, depth + 1, true);
+        return;
+      }
       previousEnd = "";
       return;
     }
@@ -283,7 +374,7 @@ function curvePath(
     x = nextX;
     y = nextY;
   }
-  if (!path.length) throw new Error("That function has no visible finite values in the selected window.");
+  if (!path.length) throw new Error("Found no visible curve. Check the domain or try a narrower x range.");
   return path.join(" ");
 }
 

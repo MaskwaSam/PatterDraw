@@ -108,6 +108,19 @@ describe("static math tools", () => {
     expect(() => validateCartesianPlaneConfiguration({ ...DEFAULT_CARTESIAN_PLANE, majorStep: 0 })).toThrow(/greater than zero/);
   });
 
+  it("enlarges the margins for axis titles without moving the grid under existing annotations", () => {
+    const offsets = (xLabel: string, yLabel: string) => {
+      const { asset } = createCartesianPlaneAsset({ ...DEFAULT_CARTESIAN_PLANE, xMin: -2, xMax: 8, xLabel, yLabel });
+      const svg = svgDocument(asset.svg);
+      const grid = Array.from(svg.querySelectorAll('[data-grid-axis="x"]'),
+        (line) => Number(line.getAttribute("x1")) - asset.width / 2);
+      const frame = svg.querySelector("rect")!;
+      expect(Number(frame.getAttribute("x")) * 2 + Number(frame.getAttribute("width"))).toBeCloseTo(asset.width);
+      return grid;
+    };
+    expect(offsets("Time (s)", "Distance (m)")).toEqual(offsets("x", "y"));
+  });
+
   it("formats bounded number lines as integers, decimals, and fractions", () => {
     const integer = createNumberLineAsset(DEFAULT_NUMBER_LINE);
     const fraction = createNumberLineAsset({ ...DEFAULT_NUMBER_LINE, minimum: -1, maximum: 1, majorStep: 0.5, labelFormat: "fraction" });

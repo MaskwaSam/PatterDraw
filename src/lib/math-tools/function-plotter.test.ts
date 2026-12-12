@@ -53,6 +53,76 @@ describe("safe local function plotter", () => {
     expect(compileFunctionExpression(formatGraphExpression(expression)).expression).toBe(expression);
   });
 
+  it.each([
+    ["x^(1/3)", -8, -2],
+    ["(-8)^(2/6)", 0, -2],
+    ["(-8)^(2/3)", 0, 4],
+    ["(-8)^(-1/3)", 0, -0.5],
+    ["(-8)^(1/-3)", 0, -0.5],
+    ["(-8)^(1/6+1/6)", 0, -2],
+    ["x^(3^-1)", -8, -2],
+    ["x^(1/3)^2", -512, -2],
+    ["x^((-3)^-1)", -8, -0.5],
+    ["(-32)^0.2", 0, -2],
+    ["(-32)^(2e-1)", 0, -2],
+    ["cbrt(x)", -27, -3],
+    ["(-2)^x", 2, 4],
+  ] as const)("uses the real branch of %s and retains it on reopening", (source, x, expected) => {
+    const { evaluator, expression } = compileFunctionExpression(source);
+    expect(evaluator(x)).toBeCloseTo(expected, 12);
+    expect(compileFunctionExpression(formatGraphExpression(expression)).evaluator(x)).toBeCloseTo(expected, 12);
+  });
+
+  it("never guesses an odd denominator from a rounded exponent or an undefined fraction", () => {
+    for (const exponent of ["1/2", "2/4", "0.3333333333333333", "x", "0/0"]) {
+      expect(compileFunctionExpression(`(-8)^(${exponent})`).evaluator(1 / 3), exponent).toBeNaN();
+    }
+    expect(() => createFunctionPlotAsset({ ...DEFAULT_FUNCTION_PLOT, expression: "(-8)^(1/2)" })).toThrow(/no visible/);
+    expect(compileFunctionExpression("1e-9999999").evaluator(0)).toBe(0);
+    expect(compileFunctionExpression("x^(2^1e30)").evaluator(2)).toBe(Infinity);
+    expect(compileFunctionExpression("0^-1").evaluator(0)).toBe(Infinity);
+  });
+
+  it("draws both halves of the cube root continuously through the origin", () => {
+    const plot = createFunctionPlotAsset({ ...DEFAULT_FUNCTION_PLOT, expression: "x^(1/3)" });
+    const svg = new DOMParser().parseFromString(plot.asset.svg, "image/svg+xml");
+    const d = svg.querySelector('[data-part="function"]')!.getAttribute("d")!;
+    expect(d.match(/M /g)).toHaveLength(1);
+    for (const point of ["96.00 308.00", "272.00 264.00", "448.00 220.00"]) expect(d).toContain(point);
+  });
+
+  it("samples the turning point of a very thin curve without drawing an estimated value", () => {
+    const narrow = "1e10*(x-0.040123)^2";
+    const { asset } = createFunctionPlotAsset({ ...DEFAULT_FUNCTION_PLOT, expression: narrow + "-1" });
+    const path = new DOMParser().parseFromString(asset.svg, "image/svg+xml").querySelector('[data-part="function"]')!.getAttribute("d")!;
+    expect(path.match(/M /g)).toHaveLength(1);
+    expect(path).toContain("272.88 286.00");
+    expect(() => createFunctionPlotAsset({ ...DEFAULT_FUNCTION_PLOT, expression: narrow + "+11" })).toThrow(/no visible/);
+  });
+
+  it.each([0.04, 0.04375, -7.45625])("finds narrow minima and maxima between samples at x = %s", (centre) => {
+    for (const sign of [1, -1]) {
+      const expression = `${sign}*(1000000*(x-(${centre}))^2-1)`;
+      const { asset } = createFunctionPlotAsset({ ...DEFAULT_FUNCTION_PLOT, expression });
+      const svg = new DOMParser().parseFromString(asset.svg, "image/svg+xml");
+      const d = svg.querySelector('[data-part="function"]')!.getAttribute("d")!;
+      expect(d.match(/M /g)).toHaveLength(1);
+      const ys = d.split(" ").filter((_, index) => index % 3 === 2).map(Number);
+      expect(ys[0]).toBe(sign === 1 ? 44 : 484);
+      expect(ys.at(-1)).toBe(ys[0]);
+      expect(sign === 1 ? Math.max(...ys) : Math.min(...ys)).toBeCloseTo(264 + sign * 22, 0);
+    }
+  });
+
+  it.each([
+    ["sqrt(sin(12*x))", 39],
+    ["20*tan(9*x)", 57],
+  ] as const)("retains the full refinement budget for existing plots of %s", (expression, branches) => {
+    const { asset } = createFunctionPlotAsset({ ...DEFAULT_FUNCTION_PLOT, expression });
+    const path = new DOMParser().parseFromString(asset.svg, "image/svg+xml").querySelector('[data-part="function"]')!.getAttribute("d")!;
+    expect(path.match(/M /g)).toHaveLength(branches);
+  });
+
   it("draws a numbered, equal-scale classroom parabola with independently hideable guides", () => {
     const window = { ...DEFAULT_FUNCTION_PLOT, expression: "−x² + 4", xMin: -4, xMax: 4, yMin: -2, yMax: 6 };
     const plot = createFunctionPlotAsset(window);

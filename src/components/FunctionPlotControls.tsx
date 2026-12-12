@@ -57,7 +57,7 @@ export function FunctionPlotControls({ config, onChange }: { config: Plot; onCha
           ))}
         </div>
         <p>Use x, π or pi, e, + − × ÷, powers like x^2, and parentheses. Write 2x or 2*x.</p>
-        <p>sin, cos and tan use radians. Try abs(x), sqrt(x), ln(x), log(x) for base 10, or exp(x).</p>
+        <p>For cube roots use cbrt(x) or x^(1/3). Try abs(x), sqrt(x), ln(x), log(x) for base 10, or exp(x). sin, cos and tan use radians.</p>
       </details>
     </>
   );

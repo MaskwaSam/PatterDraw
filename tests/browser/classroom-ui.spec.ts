@@ -12824,6 +12824,63 @@ test("inserts ordered pages from multiple PDFs atomically and deduplicates ident
   }>(page, "patterdraw:autosave:project:v1"))?.pdfDocuments || {})).toHaveLength(3);
 });
 
+for (const kind of ["rectangle", "graph"] as const) {
+  test(`PDF clear Undo restores a ${kind} after deleting its duplicate`, async ({ page }) => {
+    await openTestPdf(page);
+    const count = page.locator(".pdf-annotation-count");
+    const math = page.getByTestId("topbar-math");
+    const panel = page.getByRole("dialog", { name: "Math tools", exact: true });
+    if (kind === "graph") {
+      // Isolate the insertion path from the automatic page-image swap.
+      await page.getByRole("button", { name: "Settings", exact: true }).click();
+      await page.getByRole("switch", { name: "Sharper active PDF page", exact: true }).uncheck();
+      await page.keyboard.press("Escape");
+      await math.click();
+      await panel.getByTestId("math-quick-function-plotter").click();
+      await panel.getByRole("button", { name: "Insert", exact: true }).click();
+    } else {
+      await drawPdfRectangleAnnotation(page, { x: 342, y: 261 }, { x: 424, y: 341 });
+      const box = (await page.locator(".editor-host").boundingBox())!;
+      await page.mouse.click(box.x + 384, box.y + 261);
+    }
+    await expect(count).toHaveText("1");
+    await page.locator(".editor-host .excalidraw").focus();
+    await page.keyboard.press("ControlOrMeta+d");
+    await expect(count).toHaveText("2");
+    await page.keyboard.press("Backspace");
+    await expect(count).toHaveText("1");
+    await expect.poll(() => autosavedPdfAnnotationCounts(page)).toEqual([1]);
+    const original = kind === "graph" ? await autosavedMathToolSnapshot(page, "function-plot") : null;
+    const clear = await openPdfAnnotationClearDialog(page, 1);
+    await clear.getByRole("button", { name: "Clear 1 annotation", exact: true }).click();
+    const undo = page.locator(".pdf-annotation-clear-toast").getByRole("button", { name: "Undo" });
+    await expect(undo).toBeVisible();
+    await expect(count).toHaveCount(0);
+    await expect(page.getByTestId("scene-hydration-input-guard")).toHaveCount(0);
+    if (kind === "graph") {
+      await math.click();
+      await panel.getByTestId("math-quick-ruler").click();
+      await expect(count).toHaveText("1");
+    } else {
+      // Let the normal high-resolution PDF background repaint before Undo.
+      await expect.poll(() => autosavedPdfAnnotationCounts(page)).toEqual([0]);
+    }
+    await undo.click();
+    const expected = kind === "graph" ? 2 : 1;
+    await expect(count).toHaveText(String(expected), { timeout: 8_000 });
+    await expect(undo).toHaveCount(0);
+    await expect.poll(() => autosavedPdfAnnotationCounts(page)).toEqual([expected]);
+    await page.reload();
+    await page.getByRole("button", { name: "PDF", exact: true }).click();
+    await expect(count).toHaveText(String(expected));
+    if (kind === "graph") {
+      expect(original).toMatchObject({ localSafeSvg: true });
+      expect(await autosavedMathToolSnapshot(page, "function-plot")).toEqual(original);
+      expect(await autosavedMathToolSnapshot(page, "ruler")).toMatchObject({ localSafeSvg: true });
+    }
+  });
+}
+
 test("clears one inserted PDF source while preserving a duplicate source and restores it with Undo", async ({ page }) => {
   test.setTimeout(120_000);
   const mainBytes = await labelledPdfBytes(["MAIN_NATIVE_PAGE_1", "MAIN_NATIVE_PAGE_2"]);

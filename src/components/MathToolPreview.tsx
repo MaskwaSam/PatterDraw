@@ -61,25 +61,36 @@ export function MathToolPreview({ tool, title, area, updating, viewport, preview
     </div>
   ) : <img src={tool.asset.dataUrl} alt={`${title} preview`} draggable={false} />;
 
+  // Updating keeps the existing image's scale, rotation and reflections,
+  // even if the draft must move away from the panel or fit inside it.
+  const naturalWidth = target ? target.width * width / target.naturalWidth : width * viewport.zoom;
+  const naturalHeight = target ? target.height * height / target.naturalHeight : height * viewport.zoom;
+  const transform = target ? `rotate(${target.angle}rad) scale(${target.flipX}, ${target.flipY})` : "";
+  const cos = Math.abs(Math.cos(target?.angle ?? 0));
+  const sin = Math.abs(Math.sin(target?.angle ?? 0));
+  const boxWidth = naturalWidth * cos + naturalHeight * sin;
+  const boxHeight = naturalHeight * cos + naturalWidth * sin;
   if (!area) {
     return (
       <div className="math-inline-preview" data-testid="math-tool-inline-preview">
-        <div style={{ width: `min(100%, ${100 * width / height}cqh)`, aspectRatio: `${width} / ${height}` }}>{content}</div>
+        <div style={{
+          width: `min(${100 * naturalWidth / boxWidth}%, ${100 * naturalWidth / boxHeight}cqh)`,
+          aspectRatio: `${naturalWidth} / ${naturalHeight}`,
+          transform,
+        }}>{content}</div>
       </div>
     );
   }
-  const naturalWidth = target ? target.width * width / target.naturalWidth : width * viewport.zoom;
-  const naturalHeight = target ? target.height * height / target.naturalHeight : height * viewport.zoom;
   const canPlace = !updating && !batch && tool.metadata.calibration === "logical-units";
-  const fitsTarget = target && target.x - naturalWidth / 2 >= area.left - 1
-    && target.x + naturalWidth / 2 <= area.left + area.width + 1
-    && target.y - naturalHeight / 2 >= area.top - 1
-    && target.y + naturalHeight / 2 <= area.top + area.height + 1;
+  const fitsTarget = target && target.x - boxWidth / 2 >= area.left - 1
+    && target.x + boxWidth / 2 <= area.left + area.width + 1
+    && target.y - boxHeight / 2 >= area.top - 1
+    && target.y + boxHeight / 2 <= area.top + area.height + 1;
   const availableWidth = !fitsTarget && !batch && tool.metadata.calibration === "logical-units" && tool.metadata.kind !== "number-line"
     ? Math.max(260, area.width * 0.59) : area.width;
-  const fit = Math.min(1, availableWidth / naturalWidth, area.height / naturalHeight);
-  const w = naturalWidth * fit;
-  const h = naturalHeight * fit;
+  const fit = Math.min(1, availableWidth / boxWidth, area.height / boxHeight);
+  const w = boxWidth * fit;
+  const h = boxHeight * fit;
   const centre = (x: number, y: number) => ({
     x: clamp(x, area.left + w / 2, area.left + area.width - w / 2),
     y: clamp(y, area.top + h / 2, area.top + area.height - h / 2),
@@ -88,7 +99,6 @@ export function MathToolPreview({ tool, title, area, updating, viewport, preview
   const { x, y } = centre(preferred.x, preferred.y);
   // Conceal the original under the temporary draft, including on resize
   // when its old position would show through beside the panel.
-  const transform = target ? ` rotate(${target.angle}rad) scale(${target.flipX}, ${target.flipY})` : "";
   return (
     <>
       {target ? (
@@ -97,7 +107,7 @@ export function MathToolPreview({ tool, title, area, updating, viewport, preview
         }}>
           <div style={{
             left: target.x - area.left + 16, top: target.y - area.top + 16, width: target.width, height: target.height,
-            transform: `translate(-50%, -50%)${transform}`,
+            transform: `translate(-50%, -50%) ${transform}`,
           }} />
         </div>
       ) : null}
@@ -107,8 +117,8 @@ export function MathToolPreview({ tool, title, area, updating, viewport, preview
         data-testid="math-tool-board-preview"
         data-placement={canPlace ? "movable" : "preview"}
         style={{
-          left: x, top: y, width: w, height: h,
-          transform: `translate(-50%, -50%)${fitsTarget ? transform : ""}`,
+          left: x, top: y, width: naturalWidth * fit, height: naturalHeight * fit,
+          transform: `translate(-50%, -50%) ${transform}`,
         }}
         tabIndex={canPlace ? 0 : undefined}
         role={canPlace ? "group" : undefined}

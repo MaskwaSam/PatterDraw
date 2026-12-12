@@ -51,11 +51,17 @@ Choose **Math** in the main toolbar or **More tools → Math tools**. The panel 
 
 1. Choose **Function plotter → Examples and notation → Parabola** to try `−x² + 4`. Adjust the function, viewing window, grid, axes and numbers while watching the preview. On a narrow screen the preview appears inside the panel.
 2. Drag the graph to position it, or focus its preview and use the arrow keys. Shift moves in larger steps. Choose **Insert** to put the graph on the current board, slide or PDF page.
-3. Select a single graph and choose **Math** again to change it. **Update** keeps its centre and can be undone. **Cancel** or Escape leaves the saved drawing alone. Choose **All tools** to start a separate example.
+3. Select a single graph and choose **Math** again to change it. The preview keeps the graph's rotation and flips, even on a phone. **Update** keeps its centre and can be undone. **Cancel** or Escape leaves the saved drawing alone. Choose **All tools** to start a separate example.
 
 You can also reopen a coordinate plane, number line, grid, unit circle or set square this way. Unlock the image and remove any crop before editing it. Manipulative kits insert separate pieces so students can rearrange them. On a number line, enter a fraction such as `1/3` directly as an endpoint or the major step.
 
-The plotter accepts `2x`, `x^2`, `x²`, `π`, parentheses and the functions listed under **Examples and notation**. Trigonometry uses radians. Use `ln` for natural logs and `log` for base 10. Powers come before a leading minus, so `−x²` and `(−x)²` give different graphs. Plots are sampled drawings. Narrow the window to inspect fast oscillations or a discontinuity. Previously saved graph images keep their original appearance until you choose **Update**, which uses the current plotting rules.
+The plotter accepts `2x`, `x^2`, `x²`, `π`, parentheses and the functions listed under **Examples and notation**. Trigonometry uses radians. Use `ln` for natural logs and `log` for base 10. Powers come before a leading minus, so `−x²` and `(−x)²` give different graphs.
+
+For real cube roots, use `cbrt(x)` or `x^(1/3)`. Both pass through (−8, −2), (0, 0) and (8, 2). For other fractional powers, enter the exact fraction. For example, `x^(2/3)` equals 4 at −8. Rounding a fraction to a decimal can change its domain.
+
+Plots are sampled drawings. Narrow the window to inspect very thin features, fast oscillations or a discontinuity. Previously saved graph images keep their original appearance until you choose **Update**, which uses the current plotting rules.
+
+On a PDF, **Clear annotations** leaves the original document intact. The **Undo** button stays available for ten seconds. It restores the cleared work and keeps any new annotations you add in the meantime.
 
 ## Record a lesson with OBS
 

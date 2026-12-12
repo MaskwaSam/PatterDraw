@@ -335,6 +335,97 @@ test("Math panel updates one saved graph across packaged browsers and a narrow v
   await expect.poll(figures).toMatchObject(expected);
 });
 
+test("Math panel preserves a graph's flip and rotation in board, resized and inline previews", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const math = page.getByTestId("topbar-math");
+  const panel = page.getByRole("dialog", { name: "Math tools", exact: true });
+  const graph = async () => {
+    const project = await autosavedProject(page);
+    return project?.scenes[project.activeSceneId].elements.find((el) => el.type === "image" && !el.isDeleted);
+  };
+  await math.click();
+  await panel.getByTestId("math-quick-function-plotter").click();
+  await panel.getByRole("button", { name: "Insert", exact: true }).click();
+  await expect.poll(graph).toMatchObject({ scale: [1, 1] });
+  await page.locator(".editor-host .excalidraw").focus();
+  await page.keyboard.press("Shift+v");
+  await expect.poll(graph).toMatchObject({ scale: [1, -1] });
+  // Exercise a saved angle without depending on tiny rotation handles or
+  // platform-specific snapping in the drawing editor.
+  const project = (await autosavedProject(page))!;
+  const image = project.scenes[project.activeSceneId].elements.find((el) => el.type === "image" && !el.isDeleted)!;
+  const angle = Math.PI / 6;
+  image.angle = angle;
+  await setAutosavedProject(page, project);
+  await page.reload({ waitUntil: "domcontentloaded" });
+  const editor = page.locator(".editor-host .excalidraw");
+  await expect(editor).toBeVisible({ timeout: PRODUCTION_EDITOR_MOUNT_TIMEOUT });
+  await expect(page.getByTestId("scene-hydration-input-guard")).toHaveCount(0);
+  await editor.focus();
+  await page.keyboard.press("ControlOrMeta+a");
+  await math.click();
+  await expect(panel.getByRole("button", { name: "Update", exact: true })).toBeVisible();
+  await panel.getByLabel("Function y =").fill("3x + 1");
+  for (const width of [1280, 1000, 375]) {
+    await page.setViewportSize({ width, height: 800 });
+    const preview = width === 375
+      ? panel.getByTestId("math-tool-inline-preview").locator(":scope > div")
+      : panel.getByTestId("math-tool-board-preview");
+    await expect(preview).toBeVisible();
+    await expect.poll(() => preview.evaluate((node, radians) => {
+      const matrix = new DOMMatrixReadOnly(getComputedStyle(node).transform);
+      const box = node.getBoundingClientRect();
+      const host = node.closest(".math-inline-preview")?.getBoundingClientRect();
+      const bounds = host ?? document.querySelector(".editor-host")!.getBoundingClientRect();
+      const right = host?.right ?? document.querySelector(".math-tools-dialog")!.getBoundingClientRect().left;
+      return Math.abs(matrix.b - Math.sin(radians)) < 0.001 && Math.abs(matrix.d + Math.cos(radians)) < 0.001
+        && box.left >= bounds.left - 1 && box.right <= right + 1
+        && box.top >= bounds.top - 1 && box.bottom <= bounds.bottom + 1;
+    }, angle)).toBe(true);
+  }
+  await panel.getByRole("button", { name: "Update", exact: true }).click();
+  await expect.poll(graph).toMatchObject({ id: image.id, angle, scale: [1, -1], customData: { classroomMathTool: { expression: "3*x+1" } } });
+});
+
+test("Math panel keeps custom Cartesian axis labels inside the saved image", async ({ page }) => {
+  const math = page.getByTestId("topbar-math");
+  const panel = page.getByRole("dialog", { name: "Math tools", exact: true });
+  await math.click();
+  await panel.getByTestId("math-quick-cartesian-plane").click();
+  const checkLabels = async (x: string, y: string) => {
+    const labels = await panel.locator('img[alt$=" preview"]').evaluate(async (image: HTMLImageElement) => {
+      await image.decode();
+      const source = new TextDecoder().decode(Uint8Array.from(atob(image.src.split(",")[1]), (c) => c.charCodeAt(0)));
+      const svg = document.importNode(new DOMParser().parseFromString(source, "image/svg+xml").documentElement, true) as unknown as SVGSVGElement;
+      svg.style.cssText = "position:absolute;left:-5000px";
+      document.body.append(svg);
+      try {
+        await document.fonts.ready;
+        const { width, height } = svg.viewBox.baseVal;
+        return Array.from(svg.querySelectorAll<SVGTextElement>('[data-part="axis-labels"] text'), (label) => {
+          const box = label.getBBox();
+          return { text: label.textContent, fits: box.width > 0 && box.x >= 0 && box.y >= 0
+            && box.x + box.width <= width && box.y + box.height <= height };
+        });
+      } finally { svg.remove(); }
+    });
+    expect(labels).toEqual([{ text: x, fits: true }, { text: y, fits: true }]);
+  };
+  await panel.getByLabel("x-axis label").fill("Time (s)");
+  await panel.getByLabel("y-axis label").fill("Distance (m)");
+  await checkLabels("Time (s)", "Distance (m)");
+  await panel.getByRole("button", { name: "Insert", exact: true }).click();
+  await expect.poll(async () => liveElements(await autosavedProject(page))).toHaveLength(1);
+  await math.click();
+  await checkLabels("Time (s)", "Distance (m)");
+  await panel.getByLabel("x maximum").fill("0");
+  await panel.getByLabel("y maximum").fill("0");
+  await checkLabels("Time (s)", "Distance (m)");
+  await panel.getByLabel("x minimum").fill("-0.1");
+  await panel.getByLabel("x-axis label").fill("WWWWWWWWWWWW");
+  await checkLabels("WWWWWWWWWWWW", "Distance (m)");
+});
+
 test("clears the main board safely in the packaged app", async ({ page }, testInfo) => {
   await addText(page, "Keep this lesson recoverable");
   await expect.poll(async () => liveElements(await autosavedProject(page)).some((element) => (

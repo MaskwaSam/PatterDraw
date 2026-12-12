@@ -6417,7 +6417,7 @@ export default function App() {
       window.cancelAnimationFrame(slideDetachmentFrameRef.current);
       slideDetachmentFrameRef.current = window.requestAnimationFrame(() => {
         if (switchingSceneRef.current || activeSceneIdRef.current !== sceneId) return;
-        const liveElements = api.getSceneElements();
+        const liveElements = api.getSceneElementsIncludingDeleted();
         const liveScene = currentSceneRef.current?.id === sceneId
           ? currentSceneRef.current
           : null;
@@ -8657,7 +8657,7 @@ export default function App() {
         retireActiveDarkPdfDisplayFile();
         darkPdfPreviewCacheRef.current.clear();
         darkPdfDisplayFileIdsRef.current.clear();
-        const liveElements = api.getSceneElements();
+        const liveElements = api.getSceneElementsIncludingDeleted();
         const lightElements = canonicalizePdfBackground(
           scene,
           liveElements as unknown as readonly Record<string, unknown>[],
@@ -10328,7 +10328,7 @@ export default function App() {
           },
         });
         api.updateScene({
-          elements: api.getSceneElements().map((element) => element.id === target.id ? updated : element),
+          elements: api.getSceneElementsIncludingDeleted().map((element) => element.id === target.id ? updated : element),
           appState: { selectedElementIds: { [target.id]: true } },
           captureUpdate: CaptureUpdateAction.IMMEDIATELY,
         });
@@ -10400,7 +10400,7 @@ export default function App() {
       api.addFiles(files);
       api.setActiveTool({ type: "selection" });
       api.updateScene({
-        elements: [...api.getSceneElements(), ...insertedElements],
+        elements: [...api.getSceneElementsIncludingDeleted(), ...insertedElements],
         appState: { selectedElementIds: Object.fromEntries(insertedElements.map((element) => [element.id, true])) },
         captureUpdate: CaptureUpdateAction.IMMEDIATELY,
       });
@@ -10494,7 +10494,7 @@ export default function App() {
       const pieceById = new Map(selectedPieces.map((piece) => [piece.id, piece]));
       api.addFiles(files);
       api.updateScene({
-        elements: api.getSceneElements().map((element) => {
+        elements: api.getSceneElementsIncludingDeleted().map((element) => {
           const piece = pieceById.get(element.id);
           if (!piece || element.type !== "image") return element;
           return newElementWith(element, {
@@ -10574,7 +10574,7 @@ export default function App() {
           } as ExcalidrawElement;
         });
         api.updateScene({
-          elements: [...api.getSceneElements(), ...transformed],
+          elements: [...api.getSceneElementsIncludingDeleted(), ...transformed],
           appState: { selectedElementIds: Object.fromEntries(transformed.map((element) => [element.id, true])) },
           captureUpdate: CaptureUpdateAction.IMMEDIATELY,
         });
@@ -10612,7 +10612,7 @@ export default function App() {
         const elements = convertToExcalidrawElements(nativeShapes, { regenerateIds: false });
         api.setActiveTool({ type: "selection" });
         api.updateScene({
-          elements: [...api.getSceneElements(), ...elements],
+          elements: [...api.getSceneElementsIncludingDeleted(), ...elements],
           appState: { selectedElementIds: Object.fromEntries(elements.map((element) => [element.id, true])) },
           captureUpdate: CaptureUpdateAction.IMMEDIATELY,
         });
@@ -10641,9 +10641,9 @@ export default function App() {
         created: Date.now(),
       };
       api.addFiles([file]);
-      const elements = api.getSceneElements();
+      const elements = api.getSceneElementsIncludingDeleted();
       const target = equationEditor?.targetId
-        ? elements.find((element) => element.id === equationEditor.targetId)
+        ? elements.find((element) => !element.isDeleted && element.id === equationEditor.targetId)
         : undefined;
       const customData = {
         ...(target?.customData || {}),
@@ -10727,10 +10727,10 @@ export default function App() {
   const insertMermaid = useCallback((rendered: RenderedMermaid) => {
     if (!api || !rendered.elements.length) return;
     try {
-      const existing = api.getSceneElements();
+      const existing = api.getSceneElementsIncludingDeleted();
       const targetDiagramId = mermaidEditor?.targetDiagramId;
       const targetElements = targetDiagramId
-        ? existing.filter((element) => mermaidDataForElement(element)?.diagramId === targetDiagramId)
+        ? existing.filter((element) => !element.isDeleted && mermaidDataForElement(element)?.diagramId === targetDiagramId)
         : [];
       const diagramId = targetDiagramId || createLocalId();
       const [sourceMinX, sourceMinY, sourceMaxX, sourceMaxY] = getCommonBounds(rendered.elements);
@@ -11627,7 +11627,7 @@ export default function App() {
           tool: presentationRef.current?.tool || null,
         })
       ) return;
-      const elements = api.getSceneElements();
+      const elements = api.getSceneElementsIncludingDeleted();
       const promoted = promoteNewPresentationInk(elements, stroke.elementIds);
       if (promoted === elements) return;
       api.updateScene({
@@ -11669,7 +11669,9 @@ export default function App() {
     )) return;
     const generation = ++darkPdfPreviewGenerationRef.current;
     const hydrationGeneration = sceneHydrationGenerationRef.current;
-    const liveElements = api.getSceneElements();
+    // Swapping the display raster replaces the entire scene. Deleted records
+    // still own files and are checked by an active PDF annotation Undo.
+    const liveElements = api.getSceneElementsIncludingDeleted();
     const darkTreatment = editorTheme === "dark" && pdfPreferences.darkPdfPreview;
     const sharpen = pdfPreferences.sharperActivePdfPage;
     // Always return to the immutable canonical background before starting a
@@ -11720,7 +11722,7 @@ export default function App() {
       darkPdfPreviewErrorsRef.current.delete(scene.id);
       darkPdfDisplayFileIdsRef.current.clear();
       darkPdfDisplayFileIdsRef.current.set(scene.id, file.id);
-      const currentElements = api.getSceneElements();
+      const currentElements = api.getSceneElementsIncludingDeleted();
       const darkElements = canonicalizePdfBackground(
         scene,
         currentElements as unknown as readonly Record<string, unknown>[],
@@ -11755,7 +11757,7 @@ export default function App() {
       ) return;
       darkPdfDisplayFileIdsRef.current.clear();
       retireActiveDarkPdfDisplayFile();
-      const currentElements = api.getSceneElements();
+      const currentElements = api.getSceneElementsIncludingDeleted();
       const lightElements = canonicalizePdfBackground(
         scene,
         currentElements as unknown as readonly Record<string, unknown>[],
@@ -12079,7 +12081,7 @@ export default function App() {
       api.addFiles([file]);
       api.setActiveTool({ type: "selection" });
       api.updateScene({
-        elements: [...api.getSceneElements(), image],
+        elements: [...api.getSceneElementsIncludingDeleted(), image],
         appState: { selectedElementIds: { [image.id]: true } },
         captureUpdate: CaptureUpdateAction.IMMEDIATELY,
       });

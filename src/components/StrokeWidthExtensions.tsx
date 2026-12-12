@@ -43,7 +43,7 @@ export function StrokeWidthExtensions({ api, editorHost, strokeWidth }: StrokeWi
   const selectWidth = (width: number) => {
     const appState = api.getAppState();
     const selectedElementIds = appState.selectedElementIds;
-    const elements = api.getSceneElements().map((element) => selectedElementIds[element.id]
+    const elements = api.getSceneElementsIncludingDeleted().map((element) => !element.isDeleted && selectedElementIds[element.id]
       ? newElementWith(element, {
           strokeWidth: width as ExcalidrawElement["strokeWidth"],
         })

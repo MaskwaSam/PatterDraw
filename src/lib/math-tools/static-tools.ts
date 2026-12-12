@@ -160,6 +160,16 @@ function gridValues(minimum: number, maximum: number, step: number): number[] {
   return Array.from({ length: last - first + 1 }, (_, index) => Number(((first + index) * step).toFixed(10)));
 }
 
+// Conservative advances for the 16px bold labels, including narrow spaces
+// and a full em for wide letters. Keep generation independent of DOM fonts.
+function axisLabelWidth(text: string): number {
+  return Array.from(text).reduce((sum, char) => {
+    if (/[ il.,()]/.test(char)) return sum + 6;
+    if (/[a-z0-9]/.test(char) && char !== "m" && char !== "w") return sum + 11;
+    return sum + 16;
+  }, 0);
+}
+
 export function createCartesianPlaneAsset(input: CartesianPlaneConfiguration): { asset: MathToolAsset; metadata: Omit<CartesianPlaneMathToolMetadata, "category" | "kind" | "naturalHeight" | "naturalWidth" | "schemaVersion"> } {
   const config = validateCartesianPlaneConfiguration(input);
   const xSpan = config.xMax - config.xMin;
@@ -168,10 +178,17 @@ export function createCartesianPlaneAsset(input: CartesianPlaneConfiguration): {
   // minimum step of 0.01 caps this at 4200 points per unit.
   const scenePointsPerUnit = Math.min(Math.max(36, 42 / config.majorStep), 620 / Math.max(xSpan, ySpan));
   const padding = 42;
-  const width = xSpan * scenePointsPerUnit + padding * 2;
+  // Grow both sides equally. Editing a title must leave every grid point
+  // under the same pen stroke when the image is resized about its centre.
+  const gridWidth = xSpan * scenePointsPerUnit;
+  const yTitleWidth = axisLabelWidth(config.yLabel);
+  const side = Math.max(padding, 24 + axisLabelWidth(config.xLabel), (yTitleWidth + 16 - gridWidth) / 2);
+  const width = gridWidth + side * 2;
   const height = ySpan * scenePointsPerUnit + padding * 2;
-  const xFor = (value: number) => padding + (value - config.xMin) * scenePointsPerUnit;
+  const xFor = (value: number) => side + (value - config.xMin) * scenePointsPerUnit;
   const yFor = (value: number) => padding + (config.yMax - value) * scenePointsPerUnit;
+  const axisX = config.xMin <= 0 && config.xMax >= 0 ? xFor(0) : side;
+  const axisY = config.yMin <= 0 && config.yMax >= 0 ? yFor(0) : height - padding;
   const minorStep = config.majorStep / config.minorDivisions;
   const minorLines: string[] = [];
   const majorLines: string[] = [];
@@ -182,12 +199,12 @@ export function createCartesianPlaneAsset(input: CartesianPlaneConfiguration): {
     }
     for (const value of gridValues(config.yMin, config.yMax, minorStep)) {
       const target = Math.abs(value / config.majorStep - Math.round(value / config.majorStep)) < 1e-7 ? majorLines : minorLines;
-      target.push(`<line data-grid-axis="y" data-value="${compact(value)}" x1="${padding}" y1="${compact(yFor(value))}" x2="${compact(width - padding)}" y2="${compact(yFor(value))}"/>`);
+      target.push(`<line data-grid-axis="y" data-value="${compact(value)}" x1="${compact(side)}" y1="${compact(yFor(value))}" x2="${compact(width - side)}" y2="${compact(yFor(value))}"/>`);
     }
   }
   const labels: string[] = [];
   if (config.showNumbers) {
-    const labelY = config.yMin <= 0 && config.yMax >= 0 ? yFor(0) + 18 : height - padding + 18;
+    const labelY = axisY + 18;
     const spacing = config.majorStep * scenePointsPerUnit;
     const xTicks = gridValues(config.xMin, config.xMax, config.majorStep);
     const xStride = Math.ceil(Math.max(1, ...xTicks.map((value) => (compact(value).length * 6.5 + 6) / spacing)));
@@ -195,7 +212,7 @@ export function createCartesianPlaneAsset(input: CartesianPlaneConfiguration): {
     for (const value of xTicks) {
       if (value !== 0 && Math.round(value / config.majorStep) % xStride === 0) labels.push(`<text data-number-axis="x" data-value="${compact(value)}" x="${compact(xFor(value))}" y="${compact(labelY)}" text-anchor="middle">${compact(value)}</text>`);
     }
-    const labelX = config.xMin <= 0 && config.xMax >= 0 ? xFor(0) - 8 : padding - 8;
+    const labelX = axisX - 8;
     for (const value of gridValues(config.yMin, config.yMax, config.majorStep)) {
       if (value !== 0 && Math.round(value / config.majorStep) % yStride === 0) labels.push(`<text data-number-axis="y" data-value="${compact(value)}" x="${compact(labelX)}" y="${compact(yFor(value) + 4)}" text-anchor="end">${compact(value)}</text>`);
     }
@@ -204,8 +221,8 @@ export function createCartesianPlaneAsset(input: CartesianPlaneConfiguration): {
   if (config.showAxes) {
     if (config.yMin <= 0 && config.yMax >= 0) {
       const y = yFor(0);
-      axes.push(`<line data-axis="x" x1="${padding - 8}" y1="${compact(y)}" x2="${compact(width - padding + 8)}" y2="${compact(y)}"/>`);
-      axes.push(`<polyline data-axis-arrow="x-negative" points="${padding},${compact(y - 5)} ${padding - 8},${compact(y)} ${padding},${compact(y + 5)}"/><polyline data-axis-arrow="x-positive" points="${compact(width - padding)},${compact(y - 5)} ${compact(width - padding + 8)},${compact(y)} ${compact(width - padding)},${compact(y + 5)}"/>`);
+      axes.push(`<line data-axis="x" x1="${compact(side - 8)}" y1="${compact(y)}" x2="${compact(width - side + 8)}" y2="${compact(y)}"/>`);
+      axes.push(`<polyline data-axis-arrow="x-negative" points="${compact(side)},${compact(y - 5)} ${compact(side - 8)},${compact(y)} ${compact(side)},${compact(y + 5)}"/><polyline data-axis-arrow="x-positive" points="${compact(width - side)},${compact(y - 5)} ${compact(width - side + 8)},${compact(y)} ${compact(width - side)},${compact(y + 5)}"/>`);
     }
     if (config.xMin <= 0 && config.xMax >= 0) {
       const x = xFor(0);
@@ -226,13 +243,15 @@ export function createCartesianPlaneAsset(input: CartesianPlaneConfiguration): {
   }
   const svg = [
     `<svg xmlns="http://www.w3.org/2000/svg" width="${compact(width)}" height="${compact(height)}" viewBox="0 0 ${compact(width)} ${compact(height)}" role="img" aria-label="Cartesian plane from ${config.xMin} to ${config.xMax} and ${config.yMin} to ${config.yMax}">`,
-    `<rect x="${padding}" y="${padding}" width="${compact(width - padding * 2)}" height="${compact(height - padding * 2)}" fill="#fff" stroke="#64748b"/>`,
+    `<rect x="${compact(side)}" y="${padding}" width="${compact(gridWidth)}" height="${compact(height - padding * 2)}" fill="#fff" stroke="#64748b"/>`,
     `<g data-part="minor-grid" stroke="#dbe5f0" stroke-width="0.7">${minorLines.join("")}</g>`,
     `<g data-part="major-grid" stroke="#a9bdd3" stroke-width="1">${majorLines.join("")}</g>`,
     `<g data-part="axes" stroke="#172033" stroke-width="2" stroke-linecap="round">${axes.join("")}</g>`,
     `<g data-part="number-labels" fill="#172033" font-family="${FONT}" font-size="11">${labels.join("")}</g>`,
     `<g data-part="quadrant-labels" fill="#64748b" font-family="${FONT}" font-size="14" font-weight="700">${quadrantLabels.join("")}</g>`,
-    `<g data-part="axis-labels" fill="#172033" font-family="${FONT}" font-size="16" font-weight="700"><text x="${compact(width - 22)}" y="${compact(config.yMin <= 0 && config.yMax >= 0 ? yFor(0) - 8 : height - 16)}">${escapeMathSvgText(config.xLabel)}</text><text x="${compact(config.xMin <= 0 && config.xMax >= 0 ? xFor(0) + 10 : 18)}" y="24">${escapeMathSvgText(config.yLabel)}</text></g>`,
+    `<g data-part="axis-labels" fill="#172033" font-family="${FONT}" font-size="16" font-weight="700">`,
+    `<text x="${compact(width - side + 16)}" y="${compact(axisY + 5)}">${escapeMathSvgText(config.xLabel)}</text>`,
+    `<text x="${compact(Math.min(axisX + 10, width - yTitleWidth - 8))}" y="24">${escapeMathSvgText(config.yLabel)}</text></g>`,
     `</svg>`,
   ].join("");
   return { asset: asset(svg, width, height), metadata: { calibration: "logical-units", configurationVersion: 1, ...config, scenePointsPerUnit } };
