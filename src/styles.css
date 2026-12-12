@@ -1712,6 +1712,21 @@ button { color: inherit; }
 body:has(.app-shell.is-clean-fullscreen) :is(.Modal, .context-menu, .dropdown-menu) {
   display: none !important;
 }
+/* The offline installer mounts its notice on body with inline positioning.
+   Keep it opposite the toolbar and out of the Math panel's action row. */
+body:has(.app-shell.is-bottom-interface:not(.is-nav-hidden)) #patterdraw-offline-app-shell-status {
+  top: max(16px, var(--safe-area-top));
+  bottom: auto !important;
+}
+@media (max-width: 640px) {
+  /* A phone can keep the drawing tools at the top even when the app
+     toolbar is docked. Leave 12px above its two 50px rows. */
+  body:has(.app-shell.is-bottom-interface:not(.is-nav-hidden) .editor-host .excalidraw--mobile) #patterdraw-offline-app-shell-status {
+    top: auto;
+    bottom: calc(112px + var(--safe-area-bottom)) !important;
+  }
+}
+body:has(.math-tools-dialog) #patterdraw-offline-app-shell-status,
 body:has(.app-shell.is-clean-fullscreen) #patterdraw-offline-app-shell-status,
 body:has(.app-shell.is-presenting) #patterdraw-offline-app-shell-status,
 body:has(.app-shell:fullscreen.is-obs-capture-enabled) #patterdraw-offline-app-shell-status {
@@ -2107,32 +2122,95 @@ body:has(.app-shell:fullscreen.is-obs-capture-enabled) #patterdraw-offline-app-s
 .pdf-insert-actions > span { color: var(--muted); font-size: 10px; line-height: 1.35; }
 .pdf-insert-actions .dialog-cancel { margin: 0; }
 
+.file-actions .topbar-math[aria-expanded="true"] { border-color: #a9c3ff; background: var(--accent-soft); color: var(--accent); }
 .modal-backdrop.math-tools-backdrop {
-  grid-template-rows: minmax(0, 1fr);
-  padding:
-    calc(max(var(--math-tools-top, 0px), var(--safe-area-top)) + 8px)
-    calc(var(--safe-area-right) + 10px)
-    calc(max(var(--math-tools-bottom, 0px), var(--safe-area-bottom)) + 8px)
-    calc(var(--safe-area-left) + 10px);
+  --math-line: #dae2ef;
+  --math-mild: #f7f9fd;
+  --math-ink: #172640;
+  --math-accent: #214fc5;
+  --math-highlight: #e4edff;
+  display: block;
+  padding: 0;
+  background: transparent;
+}
+.app-shell[data-theme="dark"] .math-tools-backdrop {
+  --math-line: #384762;
+  --math-mild: #192438;
+  --math-ink: #eef3ff;
+  --math-accent: #b2caff;
+  --math-highlight: #263e6c;
 }
 .math-tools-dialog {
-  width: min(880px, 100%);
-  max-height: 100%;
+  position: absolute;
+  top: max(var(--math-tools-top, 0px), var(--safe-area-top));
+  bottom: max(var(--math-tools-bottom, 0px), var(--safe-area-bottom));
+  right: 0;
+  width: min(100%, var(--math-panel-width, 360px));
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding-right: var(--safe-area-right);
+  border: 1px solid var(--math-line);
+  border-right: 0;
+  background: var(--panel);
+  color: var(--math-ink);
+  box-shadow: -5px 0 18px rgb(30 52 94 / 5%);
+  overscroll-behavior: contain;
+}
+/* The modal draft replaces the image selection UI until it is dismissed.
+   Keep the actual drawing canvas and both toolbar locations intact. */
+.app-shell:has(.math-tools-dialog) .editor-host .excalidraw :is(
+  .selected-shape-actions, .HintViewer, .Toast, .excalidraw__canvas.interactive
+) { visibility: hidden; }
+.app-shell:has(.math-tools-dialog) .editor-host .selected-shape-actions { opacity: 0; }
+.math-panel-heading, .math-tool-config-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.math-panel-heading { min-height: 52px; padding: 6px 13px 6px 18px; }
+.math-panel-heading h2 { display: flex; gap: 10px; align-items: center; margin: 0; font-size: 16px; letter-spacing: -.025em; }
+.math-panel-heading svg { width: 21px; height: 21px; }
+.math-panel-heading .dialog-close { flex: none; line-height: 1; }
+.math-quick-tools {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 3px;
+  padding: 8px 12px;
+  background: var(--math-mild);
+  border-block: 1px solid var(--math-line);
+}
+.math-quick-tools button {
+  display: grid;
+  place-items: center;
+  height: 39px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--math-ink);
+  cursor: pointer;
+}
+.math-quick-tools svg { width: 21px; height: 21px; stroke-width: 1.65; }
+.math-quick-tools button:is(:hover, [aria-pressed="true"]),
+.math-plot-examples button:hover { background: var(--math-highlight); color: var(--math-accent); }
+.math-quick-tools button:focus-visible, .math-tool-back:focus-visible, .math-plot-examples button:focus-visible {
+  outline: 2px solid #719cf6;
+  outline-offset: 1px;
+}
+.math-tool-catalogue, .math-tool-config-fields {
+  flex: 1 1 auto;
+  min-height: 0;
   overflow: auto;
   overscroll-behavior: contain;
-  padding: 22px;
-  border: 1px solid #cfd5df;
-  border-radius: 11px;
-  background: #fff;
-  box-shadow: 0 18px 60px rgb(15 23 42 / 25%);
 }
-.math-tools-help { margin: -5px 0 15px; color: var(--muted); font-size: 12px; }
+.math-tool-catalogue { padding: 3px 14px 16px; }
 .math-tools-experimental-toggle {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 18px;
-  margin: 0 0 14px;
+  margin: 14px 0 0;
   padding: 12px 14px;
   border: 1px solid #d6dce7;
   border-radius: 9px;
@@ -2171,8 +2249,9 @@ body:has(.app-shell:fullscreen.is-obs-capture-enabled) #patterdraw-offline-app-s
 .math-tools-experimental-toggle input:focus-visible { outline: 3px solid #bdd1ff; outline-offset: 2px; }
 .math-tool-categories {
   display: flex;
-  gap: 6px;
-  margin: 0 0 14px;
+  gap: 2px;
+  margin: 12px 12px 10px;
+  flex-wrap: wrap;
   padding: 4px;
   border-radius: 9px;
   background: #eef2f7;
@@ -2180,26 +2259,27 @@ body:has(.app-shell:fullscreen.is-obs-capture-enabled) #patterdraw-offline-app-s
 .math-tool-categories button {
   flex: 1;
   min-height: 36px;
-  padding: 7px 12px;
+  padding: 6px 5px;
   border: 1px solid transparent;
   border-radius: 7px;
   background: transparent;
   color: #49566d;
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 720;
   cursor: pointer;
 }
 .math-tool-categories button[aria-selected="true"] { border-color: #c6d4ef; background: #fff; color: #204aa5; box-shadow: 0 1px 3px rgb(15 23 42 / 8%); }
 .math-tool-categories button:focus-visible { outline: 3px solid #bdd1ff; outline-offset: 1px; }
-.math-tools-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.math-tools-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; }
 .math-tool-card {
   min-width: 0;
   height: 100%;
   width: 100%;
   display: grid;
-  grid-template-rows: auto 100px auto;
+  grid-template-rows: auto 65px auto;
   gap: 9px;
-  padding: 15px;
+  padding: 10px;
+  font-size: 13px;
   border: 1px solid #cfd6e2;
   border-radius: 10px;
   background: #fbfcfe;
@@ -2207,7 +2287,7 @@ body:has(.app-shell:fullscreen.is-obs-capture-enabled) #patterdraw-offline-app-s
   text-align: left;
   cursor: pointer;
 }
-.calculator-math-tool-card { grid-column: 1 / -1; grid-template-rows: auto auto; }
+.geogon-math-tool-card, .classroom-time-tool-card { grid-column: 1 / -1; }
 .math-tool-card:hover,
 .math-tool-card:focus-visible {
   border-color: #6f91df;
@@ -2215,54 +2295,165 @@ body:has(.app-shell:fullscreen.is-obs-capture-enabled) #patterdraw-offline-app-s
   background: #f3f7ff;
   box-shadow: 0 0 0 3px #dbe7ff;
 }
-.math-tool-card-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.math-tool-card-heading { display: flex; align-items: center; justify-content: space-between; gap: 4px; flex-wrap: wrap; }
 .math-tool-card-heading > span { padding: 3px 6px; border-radius: 999px; background: #e6edfc; color: #2859c5; font-size: 9px; font-weight: 750; text-transform: uppercase; letter-spacing: .04em; }
 .math-tool-card-heading svg { width: 19px; height: 19px; color: #204aa5; }
 .math-tool-card img {
   display: block;
   width: 100%;
-  height: 100px;
+  height: 65px;
   object-fit: contain;
   filter: drop-shadow(0 2px 4px rgb(60 45 5 / 14%));
 }
 .geogon-math-tool-preview {
   width: 100%;
-  height: 100px;
+  height: 65px;
   display: grid;
   place-items: center;
   border-radius: 8px;
   background: radial-gradient(circle at 50% 46%, #f8fbff 0 28%, #edf3ff 72%);
 }
-.geogon-math-tool-preview svg { width: min(210px, 92%); height: 94px; overflow: visible; }
+.geogon-math-tool-preview svg { width: min(210px, 92%); height: 62px; overflow: visible; }
 .geogon-math-tool-preview path { fill: rgb(79 123 220 / 9%); stroke: #315fae; stroke-width: 2; stroke-linejoin: round; }
 .geogon-math-tool-preview path + path { fill: none; stroke-width: 1.6; }
 .geogon-math-tool-preview circle { fill: #fff; stroke: #204aa5; stroke-width: 2; }
-.math-tool-card > span:not(.math-tool-card-heading) { font-size: 12px; font-weight: 700; }
-.math-tools-empty { grid-column: 1 / -1; margin: 0; padding: 42px 20px; border: 1px dashed #c9d1de; border-radius: 10px; color: var(--muted); text-align: center; font-size: 13px; }
-.math-tool-config { display: grid; gap: 14px; }
-.math-tool-config-heading { display: flex; align-items: center; gap: 12px; }
-.math-tool-config-heading h3 { margin: 0; font-size: 17px; }
-.math-tool-back { padding: 7px 9px; border: 1px solid #cbd3df; border-radius: 7px; background: #fff; color: #34405a; cursor: pointer; }
-.math-tool-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 12px; }
-.math-tool-config label { display: grid; gap: 5px; color: #34405a; font-size: 11px; font-weight: 700; }
+.math-tool-card > span:not(.math-tool-card-heading) { font-size: 11px; font-weight: 500; line-height: 1.4; }
+.math-tool-config { display: flex; flex: 1 1 auto; min-height: 0; flex-direction: column; }
+.math-tool-rendering { padding: 24px; display: grid; justify-items: center; gap: 18px; font-size: 14px; }
+.math-tool-rendering .dialog-cancel { margin: 0; }
+.math-tool-config-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  padding: 18px 20px;
+}
+.math-tool-config-fields > * { flex-shrink: 0; }
+.math-tool-config-heading h3 { margin: 0; font-size: 17px; letter-spacing: -.025em; }
+.math-tool-back { padding: 5px 7px; border: none; border-radius: 6px; background: transparent; color: var(--math-accent); font-size: 12px; font-weight: 650; cursor: pointer; }
+.math-tool-back:hover { background: var(--math-highlight); }
+.math-tool-form-grid, .math-graph-ranges { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 12px; }
+.math-tool-config label, .math-graph-range { min-width: 0; display: grid; gap: 7px; color: #35496a; font-size: 12px; font-weight: 650; }
 .math-tool-config input[type="number"],
 .math-tool-config input[type="text"],
-.math-tool-config select { width: 100%; min-height: 36px; padding: 7px 9px; border: 1px solid #bfc8d6; border-radius: 7px; background: #fff; color: #172033; font: 13px inherit; }
-.math-tool-config input:focus,
-.math-tool-config select:focus { outline: 3px solid #dbe7ff; border-color: #6f91df; }
+.math-tool-config select {
+  width: 100%;
+  min-width: 0;
+  min-height: 40px;
+  padding: 7px 9px;
+  border: 1px solid #c3cee1;
+  border-radius: 8px;
+  background: #fff;
+  color: #172033;
+  font-size: 14px;
+  font-weight: 500;
+}
+.math-tool-config input:focus-visible,
+.math-tool-config select:focus-visible { outline: 3px solid #dbe7ff; border-color: #6f91df; }
 .math-tool-wide-field { grid-column: 1 / -1; }
-.math-tool-checkbox-field { align-content: end; grid-template-columns: auto 1fr; align-items: center; justify-content: start; min-height: 36px; }
-.math-tool-checks { display: flex; flex-wrap: wrap; gap: 16px; }
-.math-tool-checks label { display: flex; align-items: center; gap: 6px; }
-.math-tool-config-preview { min-height: 180px; max-height: 260px; display: grid; place-items: center; padding: 12px; overflow: hidden; border: 1px solid #d8dee8; border-radius: 9px; background: #f8fafc; }
-.math-tool-config-preview img { display: block; width: 100%; height: 230px; object-fit: contain; }
-.math-tool-config-preview p { color: var(--muted); font-size: 12px; }
-.math-tool-error { margin: -5px 0 0; color: #a72e2e; font-size: 12px; font-weight: 650; }
-.math-tool-form-help { margin: -4px 0 0; color: var(--muted); font-size: 11px; }
-.math-tool-config-actions { display: flex; justify-content: flex-end; gap: 8px; }
-.math-tool-config-actions .dialog-cancel { margin: 0; }
-.math-tool-config-actions .primary-button { min-width: 88px; padding: 8px 14px; border: 1px solid #204aa5; border-radius: 7px; background: #2859c5; color: #fff; font-weight: 720; cursor: pointer; }
+.math-tool-config .math-tool-checkbox-field { align-content: end; grid-template-columns: auto 1fr; align-items: center; justify-content: start; min-height: 36px; }
+.math-tool-checks { display: flex; flex-wrap: wrap; gap: 10px 16px; }
+.math-tool-checks label { display: flex; align-items: center; gap: 6px; min-height: 28px; color: var(--math-ink); cursor: pointer; }
+.math-plot-checks { justify-content: space-between; }
+.math-tool-config input[type="checkbox"] { width: 16px; height: 16px; margin: 0; accent-color: #2859c5; }
+.math-tool-config .math-plot-expression { position: relative; display: flex; align-items: center; }
+.math-plot-expression > span {
+  position: absolute;
+  left: 13px;
+  color: #647493;
+  pointer-events: none;
+  font: italic 22px Georgia, serif;
+}
+.math-tool-config .math-plot-expression input[type="text"] { padding: 8px 12px 8px 51px; min-height: 46px; font: italic 21px/1.25 Georgia, serif; }
+.math-graph-range > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  overflow: hidden;
+  border: 1px solid #c3cee1;
+  border-radius: 8px;
+  color: #7384a5;
+}
+.math-graph-range > div:focus-within { border-color: #6f91df; box-shadow: 0 0 0 3px #dbe7ff; }
+.math-tool-config .math-graph-range input[type="number"] {
+  appearance: textfield;
+  min-width: 0;
+  min-height: 39px;
+  padding: 5px 3px;
+  border: 0;
+  border-radius: 0;
+  text-align: center;
+  font-size: 15px;
+  font-weight: 650;
+}
+.math-graph-range input::-webkit-inner-spin-button, .math-graph-range input::-webkit-outer-spin-button { appearance: none; margin: 0; }
+.math-tool-config .math-graph-range input:focus-visible { outline: none; box-shadow: inset 0 -2px #6f91df; }
+.math-graph-range > div > span { padding-inline: 3px; font-size: 12px; }
+.math-plot-examples { color: var(--muted); font-size: 12px; line-height: 1.5; }
+.math-plot-examples summary { color: var(--math-accent); font-weight: 650; cursor: pointer; padding: 5px 0; }
+.math-plot-examples > div { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 8px; }
+.math-plot-examples button { display: grid; gap: 3px; padding: 9px 12px; border: 1px solid var(--math-line); border-radius: 8px; background: var(--math-mild); color: var(--math-ink); text-align: left; cursor: pointer; }
+.math-plot-examples button span { font: italic 16px/1.35 Georgia, serif; color: var(--math-accent); }
+.math-plot-examples p { margin: 10px 0 0; }
+.math-board-preview {
+  position: fixed;
+  display: grid;
+  place-items: center;
+  overflow: visible;
+  user-select: none;
+  pointer-events: none;
+}
+.math-board-preview[data-placement="movable"] { cursor: grab; pointer-events: auto; touch-action: none; }
+.math-board-preview[data-placement="movable"]:active { cursor: grabbing; }
+.math-board-preview[data-placement="movable"]:is(:hover, :focus-visible) { outline: 1px dashed #80a5f5; outline-offset: 4px; }
+.math-tool-config-fields > .math-inline-preview {
+  flex: 1 1 220px;
+  min-height: 132px;
+  max-height: 250px;
+  container-type: size;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  place-items: center;
+  padding: 6px;
+  border-radius: 9px;
+  background: var(--math-mild);
+}
+.math-inline-preview > div, .math-preview-pieces, .math-board-preview > img { position: relative; }
+.math-preview-pieces, .math-board-preview > img, .math-inline-preview > div > img { width: 100%; height: 100%; display: block; pointer-events: none; }
+.math-preview-pieces { background: #fff; }
+.math-preview-pieces img { position: absolute; display: block; pointer-events: none; }
+.math-preview-mask { position: fixed; overflow: hidden; pointer-events: none; }
+.math-preview-mask > div { position: absolute; background: #fff; box-shadow: 0 0 0 1px #fff; }
+@media (max-width: 460px) {
+  .math-tool-config-fields { padding: 12px 18px; gap: 12px; }
+  .math-tool-config-actions { padding: 10px 18px; }
+  .math-tool-config .math-graph-range input[type="number"] { font-size: 16px; }
+  .math-quick-tools { padding: 5px 10px; }
+  .math-quick-tools button { height: 42px; }
+  .math-panel-heading { min-height: 44px; }
+}
+.math-tool-error { margin: 0; padding: 8px 20px; color: #a72e2e; font-size: 12px; font-weight: 650; }
+.math-tool-form-help { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.5; }
+.math-tool-config-actions { display: flex; justify-content: flex-end; gap: 10px; padding: 14px 20px 18px; }
+.math-tool-config-actions .dialog-cancel { margin: 0; min-height: 42px; min-width: 86px; font-weight: 600; font-size: 14px; }
+.math-tool-config-actions .primary-button { flex: 1; min-height: 42px; padding: 8px 14px; border: 1px solid #204aa5; border-radius: 8px; background: #2859c5; color: #fff; font-size: 14px; font-weight: 650; cursor: pointer; }
+.math-tool-config-actions .primary-button:hover { background: #204aa5; }
 .math-tool-config-actions .primary-button:disabled { opacity: .45; cursor: default; }
+@media (max-height: 570px) {
+  .math-panel-heading { min-height: 38px; padding-block: 2px; }
+  .math-quick-tools { padding-block: 4px; }
+  .math-quick-tools button { height: 32px; }
+  .math-tool-config-fields { gap: 12px; padding: 10px 14px; }
+  .math-tool-config-actions { padding: 6px 14px; }
+  .math-tool-config-actions button { min-height: 34px; }
+}
+/* In short landscape windows, fixed controls can leave less than one input
+   row between the two drawing toolbars. Scroll the entire panel as a unit. */
+@media (max-height: 450px) {
+  .math-tools-dialog { display: block; overflow-y: auto; }
+  .math-tool-catalogue, .math-tool-config-fields { overflow: visible; }
+}
+
 
 .geogon-dialog {
   width: min(1180px, 100%);
@@ -3406,6 +3597,9 @@ body:has(.app-shell:fullscreen.is-obs-capture-enabled) #patterdraw-offline-app-s
 .app-shell[data-theme="dark"] .math-tool-categories button[aria-selected="true"] { color: #a9c2ff; }
 .app-shell[data-theme="dark"] :is(
   .math-tool-config label,
+  .math-graph-range,
+  .math-graph-range > div,
+  .math-plot-expression > span,
   .math-interaction-options label
 ) { color: #c0cbdb; }
 .app-shell[data-theme="dark"] :is(
@@ -3419,7 +3613,7 @@ body:has(.app-shell:fullscreen.is-obs-capture-enabled) #patterdraw-offline-app-s
   background: #111a28;
   color: #e7edf7;
 }
-.app-shell[data-theme="dark"] .math-tool-config-preview {
+.app-shell[data-theme="dark"] :is(.math-board-preview, .math-inline-preview, .math-graph-range > div) {
   border-color: #45536b;
   background: #111a28;
 }
@@ -3503,7 +3697,7 @@ body:has(.app-shell:fullscreen.is-obs-capture-enabled) #patterdraw-offline-app-s
 
 /* Reserve intrinsic space for the new board action instead of letting the
    file controls overlap the workspace tabs at laptop widths. */
-@media (min-width: 861px) and (max-width: 1200px) {
+@media (min-width: 861px) and (max-width: 1240px) {
   .app-shell:not(.is-bottom-interface) .file-actions > .topbar-action,
   .app-shell:not(.is-bottom-interface) .topbar-menu > .topbar-menu-trigger,
   .app-shell:not(.is-bottom-interface) .export-split > button:first-child {
@@ -3646,7 +3840,7 @@ body:has(.app-shell:fullscreen.is-obs-capture-enabled) #patterdraw-offline-app-s
   .editor-region { grid-column: 1; grid-row: 2; }
   .is-slide-mode .editor-region,
   .is-pdf-mode .editor-region { grid-column: 1; }
-  .file-actions .export-options-button { width: 27px; }
+  .file-actions .export-options-button { width: 27px; min-width: 24px; }
   .statusbar {
     grid-template-columns: minmax(0, 1fr) auto;
     padding-right: calc(8px + var(--safe-area-right));
@@ -3763,7 +3957,6 @@ body:has(.app-shell:fullscreen.is-obs-capture-enabled) #patterdraw-offline-app-s
   .pdf-insert-actions :is(.dialog-cancel, .dialog-primary) { min-height: 44px; width: 100%; }
   .equation-dialog { padding: 16px; }
   .slide-rotation-dialog { max-height: calc(100dvh - 20px); padding: 16px; }
-  .math-tools-dialog { padding: 16px; }
   .geogon-backdrop {
     padding: calc(8px + var(--safe-area-top)) calc(8px + var(--safe-area-right)) calc(8px + var(--safe-area-bottom)) calc(8px + var(--safe-area-left));
   }
@@ -3779,14 +3972,11 @@ body:has(.app-shell:fullscreen.is-obs-capture-enabled) #patterdraw-offline-app-s
   .geogon-dialog-actions { grid-template-columns: 1fr 1fr; }
   .geogon-dialog-status { grid-column: 1 / -1; white-space: normal; }
   .geogon-dialog-actions :is(.dialog-cancel, .primary-button) { min-height: 44px; width: 100%; }
-  .math-tools-experimental-toggle { align-items: flex-start; gap: 10px; padding: 11px 12px; }
-  .math-tool-categories { overflow-x: auto; }
-  .math-tool-categories button { min-width: max-content; }
   .math-tools-grid { grid-template-columns: 1fr; }
-  .math-tool-form-grid { grid-template-columns: 1fr; }
-  .math-tool-wide-field { grid-column: auto; }
-  .math-tool-config-preview { min-height: 130px; }
-  .math-tool-config-preview img { height: 150px; }
+  .math-tool-card:not(.classroom-time-tool-card) { grid-template: auto auto / 78px 1fr; gap: 4px 12px; align-items: center; }
+  .math-tool-card:not(.classroom-time-tool-card) .math-tool-card-heading { grid-column: 2; grid-row: 1; }
+  .math-tool-card:not(.classroom-time-tool-card) :is(img, .geogon-math-tool-preview) { grid-column: 1; grid-row: 1 / span 2; height: 54px; }
+  .math-tool-config input[type="text"], .math-tool-config input[type="number"], .math-tool-config select { font-size: 16px; }
   .equation-preview { min-height: 108px; }
   .mermaid-dialog { padding: 16px; max-height: calc(100vh - 20px); }
   .mermaid-workspace { grid-template-columns: 1fr; }
@@ -3804,9 +3994,6 @@ body:has(.app-shell:fullscreen.is-obs-capture-enabled) #patterdraw-offline-app-s
   .statusbar-actions button { width: 30px; }
 }
 
-/* Across current iPhone widths, keep all file actions visible while sharing
-   the first row between the document title and icon-only mode tabs. This
-   avoids both the old 142px header and title/action overlap at 360–430px. */
 @media (max-width: 439px) {
   .app-toast-stack {
     right: calc(8px + var(--safe-area-right));
@@ -3816,6 +4003,11 @@ body:has(.app-shell:fullscreen.is-obs-capture-enabled) #patterdraw-offline-app-s
   .pdf-annotation-clear-toast { max-width: none; }
   .pdf-annotation-clear-toast > span[aria-hidden="true"] { display: none; }
   .error-toast + .app-toast-stack { top: calc(104px + var(--safe-area-top)); }
+}
+
+/* A separate action row keeps the Math shortcut and its neighbours clear
+   of the title while retaining the compact two-row phone header. */
+@media (max-width: 519px) {
   .app-shell,
   .app-shell.is-slide-mode,
   .app-shell.is-pdf-mode { grid-template-rows: calc(96px + var(--safe-area-top)) minmax(0, 1fr); }
@@ -3860,9 +4052,9 @@ body:has(.app-shell:fullscreen.is-obs-capture-enabled) #patterdraw-offline-app-s
   .workspace-toggle .icon-label { display: none; }
 }
 
-/* Short phone landscapes stay on one row to protect board height, but compact
-   the title and mode switcher enough to remain inside iPhone safe areas. */
-@media (min-width: 641px) and (max-width: 1000px) and (max-height: 500px) {
+/* Keep all actions reachable on portrait tablets and short phone landscapes. */
+@media (min-width: 641px) and (max-width: 835px),
+       (min-width: 641px) and (max-width: 1000px) and (max-height: 500px) {
   .topbar { grid-template-columns: minmax(60px, 1fr) auto auto; }
   .topbar-document { gap: 6px; }
   .brand-mark { display: none; }
@@ -4142,15 +4334,17 @@ body:has(.app-shell:fullscreen.is-obs-capture-enabled) #patterdraw-offline-app-s
   }
 }
 
-/* The board also has a Clear action. At phone widths, leave room for a
-   two-character class title alongside the file controls and Settings. */
-@media (max-width: 379px) {
+/* Budget space for Settings, a short class title and the export chevron
+   before sizing the seven other actions in the bottom board toolbar. */
+@media (max-width: 414px) {
   .app-shell.is-bottom-interface .bottom-interface-bar { column-gap: 0; }
   .app-shell.is-bottom-interface .bottom-interface-bar .document-title { padding-inline: 1px; }
   .app-shell.is-bottom-interface.is-board-mode .bottom-interface-bar .file-actions { gap: 1px; }
   .app-shell.is-bottom-interface.is-board-mode .bottom-interface-bar .file-actions > .topbar-action,
   .app-shell.is-bottom-interface.is-board-mode .bottom-interface-bar .topbar-menu > .topbar-menu-trigger,
-  .app-shell.is-bottom-interface.is-board-mode .bottom-interface-bar .export-split > button:first-child { width: 34px; }
+  .app-shell.is-bottom-interface.is-board-mode .bottom-interface-bar .export-split > button:first-child {
+    width: clamp(28px, (100vw - 132px) / 7, 40px);
+  }
 }
 
 @media (max-width: 359px) {

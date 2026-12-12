@@ -51,7 +51,25 @@ export const EquationIcon = (props: IconProps) => (
   <IconBase {...props}><path d="M4 6h7M4 18h7M7.5 6v12M14 8l6 8M20 8l-6 8"/></IconBase>
 );
 export const MathToolsIcon = (props: IconProps) => (
-  <IconBase {...props}><path d="M4 18 18 4l2 2L6 20z"/><path d="m8 16-2-2m5-1-2-2m5-1-2-2"/><circle cx="6" cy="6" r="2.5"/></IconBase>
+  <IconBase {...props}><path d="M2 12h3l3 8 4-16h10M13 11l8 9m-8 0 8-9"/></IconBase>
+);
+export const PlotIcon = (props: IconProps) => (
+  <IconBase {...props}><path d="M2 16h20M12 2v20M3 19Q12-12 21 19"/></IconBase>
+);
+export const CoordinatePlaneIcon = (props: IconProps) => (
+  <IconBase {...props}><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18m6-18v18M3 9h18M3 15h18"/></IconBase>
+);
+export const NumberLineIcon = (props: IconProps) => (
+  <IconBase {...props}><path d="M2 12h20M5 9l-3 3 3 3m14-6 3 3-3 3M8 9v6m4-8v10m4-8v6"/></IconBase>
+);
+export const AngleIcon = (props: IconProps) => (
+  <IconBase {...props}><path d="M21 18H3L17 4M11 18a8 8 0 0 0-2.4-5.7"/></IconBase>
+);
+export const FractionIcon = (props: IconProps) => (
+  <IconBase {...props}><circle cx="12" cy="12" r="9"/><path d="M12 3v9h9m-9 0-6.4 6.4"/></IconBase>
+);
+export const CalculatorIcon = (props: IconProps) => (
+  <IconBase {...props}><rect x="5" y="2" width="14" height="20" rx="2"/><path d="M8.5 6h7v2h-7zM9 12h.1m2.9 0h.1m2.9 0h.1M9 15h.1m2.9 0h.1m2.9 0h.1M9 18h.1m2.9 0h.1m2.9 0h.1"/></IconBase>
 );
 export const LassoIcon = (props: IconProps) => (
   <IconBase {...props}><path d="M19.5 10.5c0 3.6-3.5 6.5-8 6.5S4 14.8 4 11.5 7.1 6 11.5 6s8 1.9 8 4.5Z"/><path d="M11.5 17c0 2.1-1.2 3.5-3 3.5-1.4 0-2.5-.8-2.5-2 0-1 .8-1.7 1.8-1.7"/></IconBase>

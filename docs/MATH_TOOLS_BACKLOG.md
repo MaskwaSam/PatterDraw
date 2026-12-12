@@ -1,5 +1,7 @@
 # Math tools backlog
 
+**December 2026 update.** The [Math side panel](../README.md#teach-with-math-tools) adds seven shortcuts, live previews, graph examples and in-place editing for six kinds of images. Instruments, graphs and manipulatives are available by default. The experimental switch still controls 3D GeoGon, compass, transformations, probability and classroom widgets. The checklist below records the earlier catalogue releases.
+
 This is the implementation checklist for expanding **Math tools** beyond the existing ruler and protractor. Priorities assume a balanced Grades 7–12 mathematics program. Complete shared infrastructure in dependency order, then deliver tools release by release; do not weaken the offline, project, PDF, slide, or full-board export guarantees to ship a tool.
 
 **Implementation status (2026-07-15):** Releases 1–3 and their shared infrastructure are complete. The checked state below is backed by typed catalogue and generator tests, project-safety and round-trip tests, the production offline-safety build check, and the full browser suite covering desktop, 390-by-844 mobile, touch input, autosave, project reopen, full-board export, PDF/slide regressions, and zero external requests.

@@ -3,10 +3,20 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EXPERIMENTAL_FEATURES_STORAGE_KEY } from "../lib/experimental-features";
 import { MathToolsDialog } from "./MathToolsDialog";
+import { parseNumberLineValue } from "./NumberLineInputs";
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const roots: Root[] = [];
+
+describe("number-line entry", () => {
+  it.each([["−3/4", -0.75], [" 1 / 3 ", 1 / 3], [".95", 0.95], ["0", 0], ["-2", -2]] as const)(
+    "understands %s", (input, value) => expect(parseNumberLineValue(input)).toBe(value),
+  );
+  it.each(["", "1/", "1/0", "1//3", "2+3", "1/3x", "0x10"])("rejects %s", (input) => {
+    expect(parseNumberLineValue(input)).toBeNaN();
+  });
+});
 
 function memoryStorage(): Storage {
   const values = new Map<string, string>();
@@ -43,6 +53,24 @@ afterEach(() => {
   });
   document.body.replaceChildren();
   vi.unstubAllGlobals();
+});
+
+it("keeps keyboard cancellation in the panel while a unit circle is rendering", () => {
+  const onCancel = vi.fn();
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  roots.push(root);
+  act(() => root.render(createElement(MathToolsDialog, {
+    editorHost: null, calculatorOpen: false, renderMessage: "Rendering…",
+    onToggleCalculator: vi.fn(), onCancel, onOpenGeoGon: vi.fn(),
+    onOpenClassroomTimeTool: vi.fn(), onInsert: vi.fn(), onStartInteraction: vi.fn(),
+  })));
+  expect(container.querySelector('[role="status"]')?.textContent).toBe("Rendering…");
+  expect(container.querySelector(".math-quick-tools")).toBeNull();
+  expect(document.activeElement).toBe(button(container, "Cancel"));
+  act(() => button(container, "Cancel").click());
+  expect(onCancel).toHaveBeenCalledTimes(1);
 });
 
 describe("MathToolsDialog classroom category", () => {

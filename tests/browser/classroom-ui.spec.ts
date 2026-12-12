@@ -2124,7 +2124,7 @@ async function autosavedMorphSettings(page: import("@playwright/test").Page): Pr
 
 async function autosavedMathToolSetSnapshot(
   page: import("@playwright/test").Page,
-  kind: "algebra-tile" | "fraction-piece" | "integer-chip" | "probability-piece",
+  kind: "algebra-tile" | "fraction-piece" | "integer-chip" | "number-line" | "probability-piece" | "unit-circle",
 ): Promise<{
   angles: number[];
   count: number;
@@ -3471,7 +3471,7 @@ test("switches between light, dark, and live system themes", async ({ page }) =>
   await expect(xMinimum).toHaveCSS("background-color", "rgb(17, 26, 40)");
   await expect(xMinimum).toHaveCSS("color", "rgb(231, 237, 247)");
   await expect(xMinimum.locator("xpath=..")).toHaveCSS("color", "rgb(192, 203, 219)");
-  await expect(mathToolsDialog.locator(".math-tool-config-preview"))
+  await expect(mathToolsDialog.getByTestId("math-tool-board-preview"))
     .toHaveCSS("background-color", "rgb(17, 26, 40)");
   await xMinimum.fill("20");
   await expect(mathToolsDialog.getByRole("alert")).toHaveCSS("color", "rgb(255, 180, 180)");
@@ -9497,8 +9497,9 @@ test("inserts and persists a Letter-calibrated ruler from Math tools", async ({ 
   const protractorButton = page.getByTestId("math-tool-protractor");
   const experimentalToggle = page.getByRole("switch", { name: "Experimental features" });
   await expect(experimentalToggle).not.toBeChecked();
-  await expect(page.getByTestId("math-tool-instruments-tab")).toHaveCount(0);
-  await expect(page.getByTestId("math-tool-set-square")).toHaveCount(0);
+  await expect(page.getByTestId("math-tool-instruments-tab")).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByTestId("math-tool-set-square")).toBeVisible();
+  await expect(page.getByTestId("math-tool-compass")).toHaveCount(0);
   await expect(dialog).not.toContainText("Dual-scale ruler for calibrated PDF measurement");
   await expect(dialog).not.toContainText("Inserted at 72 points per inch");
   await expect(rulerButton).toBeFocused();
@@ -9528,9 +9529,12 @@ test("inserts and persists a Letter-calibrated ruler from Math tools", async ({ 
   await page.keyboard.press("Tab");
   await expect(protractorButton).toBeFocused();
   await page.keyboard.press("Tab");
+  await expect(page.getByTestId("math-tool-set-square")).toBeFocused();
+  await experimentalToggle.focus();
+  await page.keyboard.press("Tab");
   await expect(closeMathTools).toBeFocused();
   await page.keyboard.press("Shift+Tab");
-  await expect(protractorButton).toBeFocused();
+  await expect(experimentalToggle).toBeFocused();
   await page.keyboard.press("Tab");
   await expect(closeMathTools).toBeFocused();
   await page.keyboard.press("Escape");
@@ -10285,6 +10289,220 @@ test("keeps the Math tools dialog clear of the drawing toolbar", async ({ page }
   await expect(dialog.getByRole("button", { name: "Close math tools" })).toBeVisible();
 });
 
+test("Math panel previews, places and edits a graph without changing another example or remounting the board", async ({ page }) => {
+  const editor = await page.locator(".editor-host .excalidraw").elementHandle();
+  const open = page.getByTestId("topbar-math");
+  const panel = page.getByRole("dialog", { name: "Math tools", exact: true });
+  const button = (name: string) => panel.getByRole("button", { name, exact: true });
+  const expression = panel.getByLabel("Function y =");
+  const draft = panel.getByTestId("math-tool-board-preview");
+  const saved = () => autosavedMathToolSnapshot(page, "function-plot");
+  await open.click();
+  await expect(panel.getByRole("group", { name: "Math shortcuts" }).getByRole("button")).toHaveCount(7);
+  await expect(panel.getByRole("switch", { name: "Experimental features" })).not.toBeChecked();
+  await panel.getByTestId("math-quick-function-plotter").click();
+  await expression.fill("−x² + 4");
+  await expect(draft).toBeVisible();
+  const panelRect = (await panel.boundingBox())!;
+  const initialRect = (await draft.boundingBox())!;
+  expect(initialRect.x + initialRect.width).toBeLessThanOrEqual(panelRect.x);
+  await draft.focus();
+  await draft.press("Shift+ArrowLeft");
+  expect((await draft.boundingBox())!.x).toBeCloseTo(initialRect.x - 20, 0);
+  await expression.fill("2x +");
+  await expect(button("Insert")).toBeDisabled();
+  await expect(panel.getByRole("alert")).toBeVisible();
+  await expect(draft).toHaveCount(0);
+  await expression.fill("2x + 1");
+  expect((await draft.boundingBox())!.x).toBeCloseTo(initialRect.x - 20, 0);
+  await button("Cancel").click();
+  await expect(open).toBeFocused();
+  expect(await saved()).toBeNull();
+
+  await open.click();
+  await panel.getByTestId("math-quick-function-plotter").click();
+  await panel.locator("summary").click();
+  await panel.getByRole("button", { name: /Parabola/ }).click();
+  await expect(expression).toHaveValue("−x² + 4");
+  const from = (await draft.boundingBox())!;
+  await page.mouse.move(from.x + 100, from.y + 100);
+  await page.mouse.down();
+  await page.mouse.move(from.x + 45, from.y + 75, { steps: 5 });
+  await page.mouse.up();
+  const placed = (await draft.boundingBox())!;
+  expect(placed.x).toBeCloseTo(from.x - 55, 0);
+  await button("Insert").click();
+  await expect.poll(saved).toMatchObject({
+    localSafeSvg: true,
+    metadata: { parserVersion: 2, expression: "-x^2+4", xMin: -4, xMax: 4, yMin: -2, yMax: 6, showNumbers: true },
+  });
+  const original = (await saved())!;
+  await open.click();
+  await expect(expression).toHaveValue("−x² + 4");
+  expect((await draft.boundingBox())!.x).toBeCloseTo(placed.x, 0);
+  await expression.fill("2x − 1");
+  await panel.getByLabel("Numbers").uncheck();
+  await panel.press("Escape");
+  await expect(open).toBeFocused();
+  expect(await saved()).toEqual(original);
+
+  await open.click();
+  await expression.fill("0.5x + 1");
+  await panel.getByLabel("Grid", { exact: true }).uncheck();
+  await panel.getByLabel("Numbers").uncheck();
+  await button("Update").click();
+  const updated = { id: original.id, x: original.x, y: original.y, metadata: { expression: "0.5*x+1", showGrid: false, showNumbers: false } };
+  await expect.poll(saved).toMatchObject(updated);
+  await page.locator(".editor-host .excalidraw").focus();
+  await page.keyboard.press("ControlOrMeta+z");
+  await expect.poll(saved).toEqual(original);
+  await page.keyboard.press("ControlOrMeta+Shift+z");
+  await expect.poll(saved).toMatchObject(updated);
+  expect(await editor!.evaluate((element) => element === document.querySelector(".editor-host .excalidraw"))).toBe(true);
+  await page.reload();
+  await expect.poll(saved).toMatchObject(updated);
+});
+
+test("Math panel keeps separate fractional number lines and a reordered annotated PDF across class switches", async ({ page }) => {
+  await chooseBlock(page, "B2");
+  const open = page.getByTestId("topbar-math");
+  const panel = page.getByRole("dialog", { name: "Math tools", exact: true });
+  const button = (name: string) => panel.getByRole("button", { name, exact: true });
+  const line = () => autosavedMathToolSnapshot(page, "number-line");
+  await open.click();
+  await panel.getByTestId("math-quick-number-line").click();
+  await panel.getByLabel("Minimum", { exact: true }).fill("0");
+  await panel.getByLabel("Maximum", { exact: true }).fill("2");
+  await panel.getByLabel("Major step").fill("1/0");
+  await expect(button("Insert")).toBeDisabled();
+  await panel.getByLabel("Major step").fill("1/3");
+  await expect(panel.getByLabel("Label format")).toHaveValue("fraction");
+  await button("Insert").click();
+  await expect.poll(line).toMatchObject({ metadata: { minimum: 0, maximum: 2, majorStep: 1 / 3, labelFormat: "fraction" } });
+  const first = (await line())!;
+  await open.click();
+  await expect(panel.getByLabel("Major step")).toHaveValue("1/3");
+  await panel.getByLabel("Major step").fill("1/4");
+  await panel.getByLabel("Optional label").fill("Quarters");
+  await button("Update").click();
+  await expect.poll(line).toMatchObject({ id: first.id, metadata: { majorStep: 0.25, axisLabel: "Quarters" } });
+  const changed = (await line())!;
+  expect(changed.x + changed.width / 2).toBeCloseTo(first.x + first.width / 2, 4);
+  await open.click();
+  await button("All tools").click();
+  await panel.getByTestId("math-quick-number-line").click();
+  await expect(button("Insert")).toBeVisible();
+  await expect(panel.getByLabel("Major step")).toHaveValue("1");
+  await button("Insert").click();
+  await expect.poll(async () => (await autosavedMathToolSetSnapshot(page, "number-line"))?.count).toBe(2);
+
+  const source = await labelledPdfBytes(["Lesson one", "Lesson two"]);
+  await page.getByLabel("Open project file").setInputFiles({ name: "Quadratics.pdf", mimeType: "application/pdf", buffer: Buffer.from(source) });
+  await page.locator(".pdf-page-open").nth(1).click();
+  await expect(page.getByTestId("scene-hydration-input-guard")).toHaveCount(0);
+  await open.click();
+  await panel.getByTestId("math-quick-function-plotter").click();
+  await panel.getByLabel("Function y =").fill("−x² + 4");
+  await button("Insert").click();
+  const plot = () => autosavedMathToolSnapshot(page, "function-plot");
+  await expect.poll(plot).toMatchObject({ backgroundLocked: true, metadata: { expression: "-x^2+4" } });
+  const plotId = (await plot())!.id;
+  await open.click();
+  await panel.getByLabel("Function y =").fill("−x² + 9");
+  await button("Update").click();
+  await expect.poll(plot).toMatchObject({ id: plotId, metadata: { expression: "-x^2+9" } });
+  await page.getByRole("button", { name: "Move output page 2 earlier", exact: true }).click();
+  await expect.poll(() => autosavedPdfAnnotationCounts(page)).toEqual([1, 0]);
+  await chooseBlock(page, "B3");
+  expect(await line()).toBeNull();
+  expect(await plot()).toBeNull();
+  await chooseBlock(page, "B2");
+  await expect.poll(plot).toMatchObject({ id: plotId, backgroundLocked: true, metadata: { expression: "-x^2+9" } });
+  await expect.poll(line).toMatchObject({ id: first.id, metadata: { axisLabel: "Quarters" } });
+  const keys = await autosavePdfKeys(page);
+  expect(keys).toHaveLength(1);
+  expect(Buffer.from((await keyvalValue<Uint8Array>(page, keys[0]))!).equals(Buffer.from(source))).toBe(true);
+  await page.getByRole("button", { name: "More export options", exact: true }).click();
+  const download = page.waitForEvent("download");
+  await page.getByRole("button", { name: /Annotated PDF — expand pages/ }).click();
+  const bytes = await downloadBytes(await download);
+  expect(await pdfPageTexts(bytes)).toEqual(["Lesson two", "Lesson one"]);
+  const annotated = await renderPdfPage(bytes);
+  let blue = 0;
+  for (let i = 0; i < annotated.rgba.length; i += 4) {
+    if (annotated.rgba[i + 2] > 150 && annotated.rgba[i] < 100 && annotated.rgba[i + 1] < 140) blue++;
+  }
+  expect(blue).toBeGreaterThan(100);
+});
+
+test("Math panel cancels a pending unit circle and commits repeated activation only once", async ({ page }) => {
+  const open = page.getByTestId("topbar-math");
+  const panel = page.getByRole("dialog", { name: "Math tools", exact: true });
+  const circle = () => autosavedMathToolSnapshot(page, "unit-circle");
+  const configure = async () => {
+    await open.click();
+    await panel.getByTestId("math-tool-graphs-tab").click();
+    await panel.getByTestId("math-tool-unit-circle").click();
+  };
+  await configure();
+  const insert = panel.getByRole("button", { name: "Insert", exact: true });
+  // Both events occur in the same task, before even a cached MathJax
+  // promise can resolve. This also covers the first, lazy module load.
+  const cancelBeforeRender = (button: HTMLElement) => {
+    button.click();
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+  };
+  await insert.evaluate(cancelBeforeRender);
+  await expect(panel).toHaveCount(0);
+  await expect(page.locator(".busy-overlay")).toHaveCount(0);
+  await configure();
+  await insert.evaluate((button: HTMLElement) => { button.click(); button.click(); });
+  await expect(panel).toHaveCount(0);
+  await expect.poll(circle).toMatchObject({ metadata: { labelMode: "both" }, mathJaxAngleLabelCount: 16 });
+  const original = await circle();
+  await open.click();
+  await panel.getByLabel("Angle labels").selectOption("radians");
+  await panel.getByRole("button", { name: "Update", exact: true }).evaluate(cancelBeforeRender);
+  await expect(panel).toHaveCount(0);
+  await expect(page.locator(".busy-overlay")).toHaveCount(0);
+  // Commit a separate item so the autosave boundary follows the cancelled update.
+  await open.click();
+  await panel.getByTestId("math-quick-ruler").click();
+  await expect.poll(() => autosavedMathToolSnapshot(page, "ruler")).not.toBeNull();
+  expect(await circle()).toEqual(original);
+  expect((await autosavedMathToolSetSnapshot(page, "unit-circle"))?.count).toBe(1);
+});
+
+test("Math panel keeps the whole graph on a phone and the navigation inside tablet widths", async ({ page }) => {
+  const open = page.getByTestId("topbar-math");
+  for (const width of [320, 390, 641, 768, 820, 860, 861, 1024, 1201, 1241, 1280, 1440]) {
+    await page.setViewportSize({ width, height: 844 });
+    await expect.poll(() => page.locator(".topbar").evaluate((el) => el.scrollWidth - el.clientWidth), { message: `Navigation at ${width}px` }).toBeLessThanOrEqual(0);
+  }
+  await page.setViewportSize({ width: 390, height: 844 });
+  await open.click();
+  await page.getByTestId("math-quick-function-plotter").click();
+  const preview = page.getByTestId("math-tool-inline-preview").getByRole("img");
+  await expect(preview).toBeVisible();
+  const actions = page.locator(".math-tool-config-actions");
+  await expect.poll(async () => {
+    const [image, footer] = await Promise.all([preview.boundingBox(), actions.boundingBox()]);
+    return image && footer ? footer.y - (image.y + image.height) : -1;
+  }).toBeGreaterThanOrEqual(0);
+  await page.setViewportSize({ width: 568, height: 320 });
+  const equation = page.getByLabel("Function y =");
+  await equation.scrollIntoViewIfNeeded();
+  await expect(equation).toBeInViewport({ ratio: 0.98 });
+  await expect.poll(() => equation.evaluate((input) => {
+    const rect = input.getBoundingClientRect();
+    return [rect.top + 2, rect.bottom - 2].every((y) => document.elementFromPoint(rect.left + rect.width / 2, y) === input);
+  })).toBe(true);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByLabel("Function y =").fill("sin(x)");
+  await actions.getByRole("button", { name: "Insert" }).click();
+  await expect.poll(() => autosavedMathToolSnapshot(page, "function-plot")).toMatchObject({ metadata: { expression: "sin(x)" } });
+});
+
 test("configures, inserts, and persists the static advanced math-tool release", async ({ page }) => {
   test.setTimeout(180_000);
   const consoleErrors: string[] = [];
@@ -10309,8 +10527,10 @@ test("configures, inserts, and persists the static advanced math-tool release", 
   await expect(experimentalToggle).not.toBeChecked();
   await expect(page.getByTestId("math-tool-ruler")).toBeVisible();
   await expect(page.getByTestId("math-tool-protractor")).toBeVisible();
-  await expect(page.getByTestId("math-tool-set-square")).toHaveCount(0);
-  await expect(page.getByTestId("math-tool-graphs-tab")).toHaveCount(0);
+  await expect(page.getByTestId("math-tool-set-square")).toBeVisible();
+  await expect(page.getByTestId("math-tool-compass")).toHaveCount(0);
+  await expect(page.getByTestId("math-tool-graphs-tab")).toBeVisible();
+  await expect(page.getByTestId("math-tool-classroom-tab")).toHaveCount(0);
   await experimentalToggle.check();
   await expect(page.getByTestId("math-tool-set-square")).toBeVisible();
   await page.getByRole("button", { name: "Close math tools" }).click();
@@ -10327,8 +10547,10 @@ test("configures, inserts, and persists the static advanced math-tool release", 
   await page.keyboard.press("Home");
   await expect(page.getByTestId("math-tool-instruments-tab")).toHaveAttribute("aria-selected", "true");
   await experimentalToggle.uncheck();
-  await expect(page.getByTestId("math-tool-set-square")).toHaveCount(0);
-  await expect(page.getByTestId("math-tool-graphs-tab")).toHaveCount(0);
+  await expect(page.getByTestId("math-tool-set-square")).toBeVisible();
+  await expect(page.getByTestId("math-tool-compass")).toHaveCount(0);
+  await expect(page.getByTestId("math-tool-graphs-tab")).toBeVisible();
+  await expect(page.getByTestId("math-tool-classroom-tab")).toHaveCount(0);
   await experimentalToggle.check();
   await page.getByTestId("math-tool-set-square").click();
   const setSquareForm = page.getByTestId("math-tool-config-set-square");
@@ -10343,6 +10565,8 @@ test("configures, inserts, and persists the static advanced math-tool release", 
   });
 
   await openMathTools();
+  await expect(page.getByTestId("math-tool-config-set-square").getByRole("button", { name: "Update", exact: true })).toBeVisible();
+  await dialog.getByRole("button", { name: "All tools", exact: true }).click();
   await page.getByTestId("math-tool-geometry-stencil").click();
   await expect.poll(() => autosavedMathToolSnapshot(page, "geometry-stencil")).toMatchObject({
     localSafeSvg: true,
@@ -10371,6 +10595,8 @@ test("configures, inserts, and persists the static advanced math-tool release", 
   });
 
   await openMathTools();
+  await expect(page.getByTestId("math-tool-config-cartesian-plane").getByRole("button", { name: "Update", exact: true })).toBeVisible();
+  await dialog.getByRole("button", { name: "All tools", exact: true }).click();
   await page.getByTestId("math-tool-graphs-tab").click();
   await page.getByTestId("math-tool-number-line").click();
   const numberLineForm = page.getByTestId("math-tool-config-number-line");
@@ -10385,6 +10611,8 @@ test("configures, inserts, and persists the static advanced math-tool release", 
   });
 
   await openMathTools();
+  await expect(page.getByTestId("math-tool-config-number-line").getByRole("button", { name: "Update", exact: true })).toBeVisible();
+  await dialog.getByRole("button", { name: "All tools", exact: true }).click();
   await page.getByTestId("math-tool-graphs-tab").click();
   await page.getByTestId("math-tool-unit-circle").click();
   const unitCircleForm = page.getByTestId("math-tool-config-unit-circle");
@@ -10398,6 +10626,8 @@ test("configures, inserts, and persists the static advanced math-tool release", 
   expect((await autosavedMathToolSnapshot(page, "unit-circle"))?.mathJaxPathCount).toBeGreaterThan(0);
 
   await openMathTools();
+  await expect(page.getByTestId("math-tool-config-unit-circle").getByRole("button", { name: "Update", exact: true })).toBeVisible();
+  await dialog.getByRole("button", { name: "All tools", exact: true }).click();
   await page.getByTestId("math-tool-graphs-tab").click();
   await page.getByTestId("math-tool-function-plotter").click();
   const functionForm = page.getByTestId("math-tool-config-function-plot");
@@ -10408,19 +10638,19 @@ test("configures, inserts, and persists the static advanced math-tool release", 
   await functionForm.getByRole("button", { name: "Insert", exact: true }).click();
   await expect.poll(() => autosavedMathToolSnapshot(page, "function-plot")).toMatchObject({
     localSafeSvg: true,
-    metadata: { kind: "function-plot", category: "graphs", expression: "sin(x)+x/4", parserVersion: 1, sampleCount: 401 },
+    metadata: { kind: "function-plot", category: "graphs", expression: "sin(x)+x/4", parserVersion: 2, sampleCount: 401 },
   });
   const originalFunctionPlot = await autosavedMathToolSnapshot(page, "function-plot");
 
   await openMathTools();
   const functionEditForm = page.getByTestId("math-tool-config-function-plot");
-  await expect(functionEditForm.getByLabel("Function y =")).toHaveValue("sin(x)+x/4");
+  await expect(functionEditForm.getByLabel("Function y =")).toHaveValue("sin(x) + x÷4");
   await functionEditForm.getByLabel("Function y =").fill("cos(x)");
   await functionEditForm.getByRole("button", { name: "Update", exact: true }).click();
   await expect.poll(() => autosavedMathToolSnapshot(page, "function-plot")).toMatchObject({
     id: originalFunctionPlot?.id,
     localSafeSvg: true,
-    metadata: { kind: "function-plot", expression: "cos(x)", parserVersion: 1, sampleCount: 401 },
+    metadata: { kind: "function-plot", expression: "cos(x)", parserVersion: 2, sampleCount: 401 },
   });
 
   await openMathTools();

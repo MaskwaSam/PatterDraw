@@ -351,8 +351,9 @@ import {
 import {
   sanitizeClassroomMathToolMetadata,
   type GeneratedMathToolInsertion,
-  type MathToolConfiguration,
 } from "./lib/math-tools/types";
+import { editableMathToolSelection, resizedMathToolBounds, type MathToolEdit } from "./lib/math-tools/editing";
+import type { MathToolCommit, MathToolViewport } from "./components/MathToolPreview";
 import type { MathInteractionKind } from "./lib/math-tools/catalogue";
 import {
   createAngleMeasurement,
@@ -497,7 +498,6 @@ export function classroomAlarmStartWarning(
 }
 type EquationEditorState = { targetId: string | null; initialSource: string };
 type MermaidEditorState = { targetDiagramId: string | null; initialSource: string };
-type MathToolEditState = { targetId: string; initialConfiguration: MathToolConfiguration };
 type MathInteractionState = {
   kind: MathInteractionKind;
   points: CapturedMathPoint[];
@@ -1195,6 +1195,7 @@ const CLASSROOM_UI_OPTIONS: ExcalidrawProps["UIOptions"] = {
   tools: { image: true },
 };
 const SPINNER_ANIMATION_DURATION_MS = 1_100;
+const UNIT_CIRCLE_BUSY_MESSAGE = "Rendering unit-circle notation…";
 const SCENE_PERSISTENCE_DELAY_MS = 150;
 const MAX_DARK_PDF_THUMBNAILS = 48;
 // Pinned Excalidraw's native image insertion boundary. Its JSON clipboard
@@ -3311,7 +3312,8 @@ export default function App() {
   const classroomTimeAlarmNoticeRef = useRef(classroomTimeAlarmNotice);
   classroomTimeAlarmNoticeRef.current = classroomTimeAlarmNotice;
   const [isGeoGonOpen, setIsGeoGonOpen] = useState(false);
-  const [mathToolEdit, setMathToolEdit] = useState<MathToolEditState | null>(null);
+  const [mathToolEdit, setMathToolEdit] = useState<MathToolEdit | null>(null);
+  const mathToolsLauncherRef = useRef<HTMLButtonElement | null>(null);
   const [mathInteraction, setMathInteraction] = useState<MathInteractionState | null>(null);
   const [isLassoActive, setIsLassoActive] = useState(false);
   const [isBucketFillActive, setIsBucketFillActive] = useState(false);
@@ -3879,6 +3881,7 @@ export default function App() {
   const sceneOperationMountedRef = useRef(true);
   const sceneOperationControllersRef = useRef(new Set<AbortController>());
   const sceneOperationBusyRef = useRef(new Set<SceneOperation>());
+  const pendingMathRenderRef = useRef<SceneOperation | null>(null);
   const restoreExportOptionsFocusRef = useRef(false);
   const probabilityRandomizingRef = useRef(false);
   const probabilityOperationRef = useRef<SceneOperation | null>(null);
@@ -3955,6 +3958,7 @@ export default function App() {
   const abortSceneOperations = useCallback((clearBusy = false) => {
     for (const controller of sceneOperationControllersRef.current) controller.abort();
     sceneOperationControllersRef.current.clear();
+    pendingMathRenderRef.current = null;
     if (clearBusy && sceneOperationBusyRef.current.size > 0) {
       sceneOperationBusyRef.current.clear();
       setBusyMessage(null);
@@ -4971,6 +4975,14 @@ export default function App() {
       if (window.performance.now() >= retryDeadline) {
         finishExpiredFocusRequest(focusTarget);
         return;
+      }
+      const launcher = mathToolsLauncherRef.current;
+      if (focusTarget === "trigger" && launcher?.isConnected && launcher.getClientRects().length) {
+        launcher.focus();
+        if (document.activeElement === launcher) {
+          focusAfterMathToolsRef.current = null;
+          return;
+        }
       }
       const selector = focusTarget === "editor"
         ? ".excalidraw"
@@ -8690,33 +8702,9 @@ export default function App() {
     setMermaidEditor(null);
   }, [api]);
 
-  const openMathTools = useCallback(() => {
-    const selectedIds = api?.getAppState().selectedElementIds || {};
-    const selectedFunctionPlot = api?.getSceneElements().find((element) => {
-      if (!selectedIds[element.id]) return false;
-      const metadata = sanitizeClassroomMathToolMetadata(
-        (element.customData as { classroomMathTool?: unknown } | undefined)?.classroomMathTool,
-      );
-      return metadata?.kind === "function-plot";
-    });
-    const metadata = selectedFunctionPlot
-      ? sanitizeClassroomMathToolMetadata(
-        (selectedFunctionPlot.customData as { classroomMathTool?: unknown } | undefined)?.classroomMathTool,
-      )
-      : null;
-    setMathToolEdit(selectedFunctionPlot && metadata?.kind === "function-plot" ? {
-      targetId: selectedFunctionPlot.id,
-      initialConfiguration: {
-        kind: "function-plot",
-        expression: metadata.expression,
-        xMin: metadata.xMin,
-        xMax: metadata.xMax,
-        yMin: metadata.yMin,
-        yMax: metadata.yMax,
-        showGrid: metadata.showGrid,
-        showAxes: metadata.showAxes,
-      },
-    } : null);
+  const openMathTools = useCallback((launcher?: HTMLButtonElement) => {
+    mathToolsLauncherRef.current = launcher ?? null;
+    setMathToolEdit(api ? editableMathToolSelection(api.getSceneElements(), api.getAppState().selectedElementIds) : null);
     setExportOpen(false);
     setEquationEditor(null);
     setMermaidEditor(null);
@@ -8724,11 +8712,46 @@ export default function App() {
     setIsMathToolsOpen(true);
   }, [api]);
 
+  const mathToolViewport = useCallback((): MathToolViewport => {
+    if (!api) return { zoom: 1 };
+    const state = api.getAppState();
+    const zoom = state.zoom.value;
+    const target = mathToolEdit ? api.getSceneElements().find((element) => element.id === mathToolEdit.targetId) : null;
+    if (!target || target.type !== "image") return { zoom };
+    const metadata = sanitizeClassroomMathToolMetadata(target.customData?.classroomMathTool);
+    if (!metadata) return { zoom };
+    const centre = sceneCoordsToViewportCoords({ sceneX: target.x + target.width / 2, sceneY: target.y + target.height / 2 }, state);
+    return {
+      zoom,
+      target: {
+        ...centre, width: target.width * zoom, height: target.height * zoom,
+        naturalWidth: metadata.naturalWidth, naturalHeight: metadata.naturalHeight,
+        angle: target.angle, flipX: target.scale[0], flipY: target.scale[1],
+      },
+    };
+  }, [api, mathToolEdit]);
+
+  const finishMathRender = useCallback((operation: SceneOperation) => {
+    if (pendingMathRenderRef.current !== operation) return;
+    pendingMathRenderRef.current = null;
+    if (sceneOperationBusyRef.current.delete(operation) && !sceneOperationBusyRef.current.size) {
+      setBusyMessage(null);
+    }
+    finishSceneOperation(operation);
+  }, [finishSceneOperation]);
+
   const closeMathTools = useCallback(() => {
+    // Closing this dialog does not change the scene, so cancel its pending
+    // render explicitly without interrupting any unrelated editor operations.
+    const pending = pendingMathRenderRef.current;
+    if (pending) {
+      pending.controller.abort();
+      finishMathRender(pending);
+    }
     focusAfterMathToolsRef.current = "trigger";
     setIsMathToolsOpen(false);
     setMathToolEdit(null);
-  }, []);
+  }, [finishMathRender]);
 
   const updateLiveClassroomTimeWidget = useCallback((
     ownerId: string,
@@ -10262,17 +10285,16 @@ export default function App() {
     setMathInteraction((current) => current ? { ...current, points: [...current.points, point] } : current);
   }, [api, mathInteraction]);
 
-  const insertMathTool = useCallback(async (requestedTool: GeneratedMathToolInsertion) => {
-    if (!api) return;
+  const insertMathTool = useCallback(async (requestedTool: GeneratedMathToolInsertion, commit?: MathToolCommit) => {
+    if (!api || pendingMathRenderRef.current) return;
     const operation = beginSceneOperation();
     if (!operation) return;
     let generatedTool = requestedTool;
-    let renderingUnitCircle = false;
     try {
       if (!("pieces" in generatedTool) && generatedTool.metadata.kind === "unit-circle") {
-        renderingUnitCircle = true;
+        pendingMathRenderRef.current = operation;
         sceneOperationBusyRef.current.add(operation);
-        setBusyMessage("Rendering unit-circle notation…");
+        setBusyMessage(UNIT_CIRCLE_BUSY_MESSAGE);
         const rendered = await createUnitCircleMathJaxAsset(
           generatedTool.metadata.labelMode,
           generatedTool.metadata.showCoordinates,
@@ -10281,9 +10303,14 @@ export default function App() {
         generatedTool = { ...generatedTool, asset: rendered.asset };
       }
       if (!isCurrentSceneOperation(operation)) return;
-      if (mathToolEdit && !("pieces" in generatedTool) && generatedTool.metadata.kind === "function-plot") {
-        const target = api.getSceneElements().find((element) => element.id === mathToolEdit.targetId);
-        if (!target || target.type !== "image") throw new Error("The selected function plot is no longer available.");
+      if (commit?.update) {
+        const target = api.getSceneElements().find((element) => element.id === mathToolEdit?.targetId);
+        const previous = sanitizeClassroomMathToolMetadata(target?.customData?.classroomMathTool);
+        if (!mathToolEdit || !target || target.type !== "image" || target.locked || target.crop
+          || target.fileId !== mathToolEdit.fileId || "pieces" in generatedTool || !previous
+          || previous.kind !== mathToolEdit.initialConfiguration.kind || previous.kind !== generatedTool.metadata.kind) {
+          throw new Error("The selected math tool has changed. Close Math tools and select it again.");
+        }
         const fileId = createLocalId() as FileId;
         api.addFiles([{
           id: fileId,
@@ -10292,6 +10319,7 @@ export default function App() {
           created: Date.now(),
         }]);
         const updated = newElementWith(target, {
+          ...resizedMathToolBounds(target, previous, generatedTool.asset),
           fileId,
           status: "saved",
           customData: {
@@ -10307,17 +10335,20 @@ export default function App() {
         focusAfterMathToolsRef.current = "editor";
         setMathToolEdit(null);
         setIsMathToolsOpen(false);
-        api.setToast({ message: "Function plot updated." });
+        api.setToast({ message: "Math tool updated." });
         return;
       }
+      const appState = api.getAppState();
+      const position = commit?.position;
+      const scale = position && !("pieces" in generatedTool) && generatedTool.metadata.calibration === "logical-units"
+        ? Math.min(1, position.width / appState.zoom.value / generatedTool.asset.width) : 1;
       const pieces = "pieces" in generatedTool
         ? generatedTool.pieces
         : [{ asset: generatedTool.asset, metadata: generatedTool.metadata, offsetX: 0, offsetY: 0 }];
       if (!pieces.length || pieces.length > 100) throw new Error("Math tool insertion has an invalid piece count.");
       if (!isCurrentSceneOperation(operation)) return;
-      const appState = api.getAppState();
       const center = viewportCoordsToSceneCoords(
-        {
+        position ?? {
           clientX: appState.offsetLeft + appState.width / 2,
           clientY: appState.offsetTop + appState.height / 2,
         },
@@ -10328,8 +10359,8 @@ export default function App() {
       const maxX = Math.max(...pieces.map((piece) => piece.offsetX + piece.asset.width));
       const maxY = Math.max(...pieces.map((piece) => piece.offsetY + piece.asset.height));
       const scenePosition = "pieces" in generatedTool ? undefined : generatedTool.scenePosition;
-      const originX = scenePosition ? scenePosition.x : center.x - (minX + maxX) / 2;
-      const originY = scenePosition ? scenePosition.y : center.y - (minY + maxY) / 2;
+      const originX = scenePosition ? scenePosition.x : center.x - (minX + maxX) * scale / 2;
+      const originY = scenePosition ? scenePosition.y : center.y - (minY + maxY) * scale / 2;
       const fileIdByDataUrl = new Map<string, FileId>();
       const files: BinaryFileData[] = [];
       const insertedElements = pieces.map((piece) => {
@@ -10350,8 +10381,8 @@ export default function App() {
             type: "image",
             x: originX + piece.offsetX,
             y: originY + piece.offsetY,
-            width: piece.asset.width,
-            height: piece.asset.height,
+            width: piece.asset.width * scale,
+            height: piece.asset.height * scale,
             fileId,
             status: "saved",
             strokeColor: "transparent",
@@ -10382,12 +10413,10 @@ export default function App() {
         setErrorMessage(error instanceof Error ? error.message : String(error));
       }
     } finally {
-      if (renderingUnitCircle && sceneOperationBusyRef.current.delete(operation)) {
-        if (sceneOperationBusyRef.current.size === 0) setBusyMessage(null);
-      }
-      finishSceneOperation(operation);
+      if (pendingMathRenderRef.current === operation) finishMathRender(operation);
+      else finishSceneOperation(operation);
     }
-  }, [api, beginSceneOperation, finishSceneOperation, isCurrentSceneOperation, mathToolEdit]);
+  }, [api, beginSceneOperation, finishMathRender, finishSceneOperation, isCurrentSceneOperation, mathToolEdit]);
 
   const randomizeSelectedProbabilityPieces = useCallback(async () => {
     if (!api || probabilityRandomizingRef.current) return;
@@ -14816,6 +14845,8 @@ export default function App() {
     toggleProjectFind,
   ]);
 
+  const mathRenderMessage = featurePreferences.mathTools && isMathToolsOpen && busyMessage === UNIT_CIRCLE_BUSY_MESSAGE
+    ? busyMessage : null;
   const showClassroomTimeOverlay = Boolean(
     api
     && selectedClassroomTime
@@ -14954,6 +14985,8 @@ export default function App() {
           onRestorePdfPreferences={restorePdfPreferences}
           onOpen={() => inputRef.current?.click()}
           onSave={saveProjectFile}
+          onMathTools={featurePreferences.obsCaptureArea ? undefined : openMathTools}
+          mathToolsOpen={isMathToolsOpen}
           onClearBoard={requestBoardClear}
           clearBoardDisabled={!api || isSceneInputBlocked || boardClearProcessing || !!busyMessage}
           clearBoardButtonRef={clearBoardButtonRef}
@@ -15650,7 +15683,9 @@ export default function App() {
       {featurePreferences.mathTools && isMathToolsOpen ? (
         <MathToolsDialog
           editorHost={editorHostRef.current}
+          renderMessage={mathRenderMessage}
           initialConfiguration={mathToolEdit?.initialConfiguration}
+          getViewport={mathToolViewport}
           onCancel={closeMathTools}
           calculatorOpen={isCalculatorOpen}
           onToggleCalculator={() => {
@@ -15704,7 +15739,7 @@ export default function App() {
           onInsert={insertGeoGonSvg}
         />
       ) : null}
-      {busyMessage && (
+      {busyMessage && !mathRenderMessage && (
         <div className="busy-overlay" role="status">
           <span className="spinner" />
           <span>{busyMessage}</span>

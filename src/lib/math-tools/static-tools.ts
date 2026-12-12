@@ -142,7 +142,9 @@ export function validateCartesianPlaneConfiguration(input: CartesianPlaneConfigu
   if (values.some((value) => !Number.isFinite(value))) throw new Error("Coordinate ranges and step must be finite numbers.");
   if (input.xMin >= input.xMax || input.yMin >= input.yMax) throw new Error("Each coordinate minimum must be less than its maximum.");
   if (input.xMax - input.xMin > 40 || input.yMax - input.yMin > 40) throw new Error("Keep each coordinate span at 40 units or fewer.");
+  if (values.slice(0, 4).some((value) => Math.abs(value) > 100)) throw new Error("Use coordinate bounds between −100 and 100.");
   if (input.majorStep <= 0 || input.majorStep > 10) throw new Error("Major step must be greater than zero and at most 10.");
+  if (input.majorStep < 0.01) throw new Error("Use a major step of 0.01 or more.");
   if (!Number.isInteger(input.minorDivisions) || input.minorDivisions < 1 || input.minorDivisions > 5) throw new Error("Minor divisions must be an integer from 1 to 5.");
   if (input.xLabel.length > 12 || input.yLabel.length > 12) throw new Error("Axis labels must be 12 characters or fewer.");
   const tickCount = (input.xMax - input.xMin + input.yMax - input.yMin) / input.majorStep;
@@ -151,19 +153,20 @@ export function validateCartesianPlaneConfiguration(input: CartesianPlaneConfigu
 }
 
 function gridValues(minimum: number, maximum: number, step: number): number[] {
-  const first = Math.ceil(minimum / step) * step;
-  const values: number[] = [];
-  for (let value = first, count = 0; value <= maximum + step / 10 && count < 500; value += step, count += 1) {
-    values.push(Math.abs(value) < step / 10_000 ? 0 : Number(value.toFixed(8)));
-  }
-  return values;
+  // Multiples like -0.3 / 0.1 can miss an integer by one rounding error.
+  // Compute indices once so that a slightly short window never gains an extra line.
+  const first = Math.ceil(minimum / step - 1e-10);
+  const last = Math.floor(maximum / step + 1e-10);
+  return Array.from({ length: last - first + 1 }, (_, index) => Number(((first + index) * step).toFixed(10)));
 }
 
 export function createCartesianPlaneAsset(input: CartesianPlaneConfiguration): { asset: MathToolAsset; metadata: Omit<CartesianPlaneMathToolMetadata, "category" | "kind" | "naturalHeight" | "naturalWidth" | "schemaVersion"> } {
   const config = validateCartesianPlaneConfiguration(input);
   const xSpan = config.xMax - config.xMin;
   const ySpan = config.yMax - config.yMin;
-  const scenePointsPerUnit = Math.min(36, 620 / Math.max(xSpan, ySpan));
+  // A tenth or hundredth should be just as usable as a whole unit. The
+  // minimum step of 0.01 caps this at 4200 points per unit.
+  const scenePointsPerUnit = Math.min(Math.max(36, 42 / config.majorStep), 620 / Math.max(xSpan, ySpan));
   const padding = 42;
   const width = xSpan * scenePointsPerUnit + padding * 2;
   const height = ySpan * scenePointsPerUnit + padding * 2;
@@ -185,12 +188,16 @@ export function createCartesianPlaneAsset(input: CartesianPlaneConfiguration): {
   const labels: string[] = [];
   if (config.showNumbers) {
     const labelY = config.yMin <= 0 && config.yMax >= 0 ? yFor(0) + 18 : height - padding + 18;
-    for (const value of gridValues(config.xMin, config.xMax, config.majorStep)) {
-      if (value !== 0) labels.push(`<text data-number-axis="x" data-value="${compact(value)}" x="${compact(xFor(value))}" y="${compact(labelY)}" text-anchor="middle">${compact(value)}</text>`);
+    const spacing = config.majorStep * scenePointsPerUnit;
+    const xTicks = gridValues(config.xMin, config.xMax, config.majorStep);
+    const xStride = Math.ceil(Math.max(1, ...xTicks.map((value) => (compact(value).length * 6.5 + 6) / spacing)));
+    const yStride = Math.ceil(16 / spacing);
+    for (const value of xTicks) {
+      if (value !== 0 && Math.round(value / config.majorStep) % xStride === 0) labels.push(`<text data-number-axis="x" data-value="${compact(value)}" x="${compact(xFor(value))}" y="${compact(labelY)}" text-anchor="middle">${compact(value)}</text>`);
     }
     const labelX = config.xMin <= 0 && config.xMax >= 0 ? xFor(0) - 8 : padding - 8;
     for (const value of gridValues(config.yMin, config.yMax, config.majorStep)) {
-      if (value !== 0) labels.push(`<text data-number-axis="y" data-value="${compact(value)}" x="${compact(labelX)}" y="${compact(yFor(value) + 4)}" text-anchor="end">${compact(value)}</text>`);
+      if (value !== 0 && Math.round(value / config.majorStep) % yStride === 0) labels.push(`<text data-number-axis="y" data-value="${compact(value)}" x="${compact(labelX)}" y="${compact(yFor(value) + 4)}" text-anchor="end">${compact(value)}</text>`);
     }
   }
   const axes: string[] = [];
@@ -248,8 +255,11 @@ export const DEFAULT_NUMBER_LINE: NumberLineConfiguration = {
 export function validateNumberLineConfiguration(input: NumberLineConfiguration): NumberLineConfiguration {
   if (![input.minimum, input.maximum, input.majorStep].every(Number.isFinite)) throw new Error("Number-line range and step must be finite numbers.");
   if (input.minimum >= input.maximum) throw new Error("Number-line minimum must be less than its maximum.");
+  if (input.maximum - input.minimum < 0.01 - 1e-12) throw new Error("Use a number-line span of at least 0.01.");
   if (input.maximum - input.minimum > 100) throw new Error("Keep the number-line span at 100 units or fewer.");
+  if (input.minimum < -1_000 || input.maximum > 1_000) throw new Error("Use number-line bounds between −1000 and 1000.");
   if (input.majorStep <= 0) throw new Error("Major step must be greater than zero.");
+  if (input.majorStep < 0.01 || input.majorStep > 1_000) throw new Error("Use a major step from 0.01 to 1000.");
   if (!Number.isInteger(input.minorDivisions) || input.minorDivisions < 1 || input.minorDivisions > 10) throw new Error("Minor divisions must be an integer from 1 to 10.");
   if ((input.maximum - input.minimum) / input.majorStep > 100) throw new Error("That number line would have too many labelled intervals.");
   if (input.labelFormat === "integer" && ![input.minimum, input.maximum, input.majorStep].every(Number.isInteger)) {
@@ -266,32 +276,34 @@ function gcd(a: number, b: number): number {
   return left || 1;
 }
 
-function fractionLabel(value: number): string {
-  let bestNumerator = Math.round(value);
-  let bestDenominator = 1;
-  let bestError = Math.abs(value - bestNumerator);
-  for (let denominator = 2; denominator <= 16; denominator += 1) {
+export function fractionLabel(value: number): string {
+  // Recover simple rational steps (e.g. 1/3) only within floating-point
+  // error. A nearest small fraction can describe a different point entirely.
+  for (let denominator = 1; denominator <= 1_000; denominator += 1) {
     const numerator = Math.round(value * denominator);
-    const error = Math.abs(value - numerator / denominator);
-    if (error < bestError) [bestNumerator, bestDenominator, bestError] = [numerator, denominator, error];
+    if (Math.abs(value - numerator / denominator) < 1e-12) {
+      return denominator === 1 ? String(numerator) : `${numerator}/${denominator}`;
+    }
   }
-  const divisor = gcd(bestNumerator, bestDenominator);
-  const numerator = bestNumerator / divisor;
-  const denominator = bestDenominator / divisor;
-  return denominator === 1 ? String(numerator) : `${numerator}/${denominator}`;
+  const scale = 100_000_000;
+  const scaled = Math.round(value * scale);
+  if (Math.abs(value - scaled / scale) > 1e-12) throw new Error("Use a simpler fraction or choose decimal labels.");
+  const divisor = gcd(scaled, scale);
+  return `${scaled / divisor}/${scale / divisor}`;
 }
 
 function formatNumberLineLabel(value: number, format: NumberLineConfiguration["labelFormat"]): string {
   if (format === "fraction") return fractionLabel(value);
   if (format === "integer") return String(Math.round(value));
-  return compact(value);
+  return String(Number(value.toFixed(8)));
 }
 
 export function createNumberLineAsset(input: NumberLineConfiguration): { asset: MathToolAsset; metadata: Omit<NumberLineMathToolMetadata, "category" | "kind" | "naturalHeight" | "naturalWidth" | "schemaVersion"> } {
   const config = validateNumberLineConfiguration(input);
   const span = config.maximum - config.minimum;
-  const scenePointsPerUnit = Math.min(54, 760 / span);
-  const padding = 44;
+  const scenePointsPerUnit = Math.min(760 / span, Math.max(54, 68 / config.majorStep, 360 / span));
+  const label = (value: number) => formatNumberLineLabel(value, config.labelFormat);
+  const padding = Math.max(44, 6 + 4 * Math.max(label(config.minimum).length, label(config.maximum).length));
   const width = span * scenePointsPerUnit + padding * 2;
   const height = 126;
   const axisY = 54;
@@ -299,13 +311,27 @@ export function createNumberLineAsset(input: NumberLineConfiguration): { asset: 
   const ticks: string[] = [];
   const labels: string[] = [];
   const minorStep = config.majorStep / config.minorDivisions;
-  const intervalCount = Math.floor(span / minorStep + 1e-8);
-  const values = Array.from({ length: intervalCount + 1 }, (_, index) => Number((config.minimum + index * minorStep).toFixed(8)));
-  if (Math.abs(values[values.length - 1] - config.maximum) > 1e-7) values.push(config.maximum);
+  const intervalCount = Math.floor(span / minorStep + 1e-10);
+  const values = Array.from({ length: intervalCount + 1 }, (_, index) => config.minimum + index * minorStep);
+  if (values.length === 1 || Math.abs(values[values.length - 1] - config.maximum) > 1e-10) values.push(config.maximum);
+  else values[values.length - 1] = config.maximum;
+  const rightEdges = [-Infinity, -Infinity];
+  const endLabelStart = xFor(config.maximum) - label(config.maximum).length * 4;
   for (const [index, value] of values.entries()) {
     const major = index % config.minorDivisions === 0 || value === config.maximum;
-    ticks.push(`<line data-tick-value="${compact(value)}" data-major="${major}" x1="${compact(xFor(value))}" y1="${axisY - (major ? 14 : 8)}" x2="${compact(xFor(value))}" y2="${axisY + (major ? 14 : 8)}"/>`);
-    if (major) labels.push(`<text data-label-value="${compact(value)}" x="${compact(xFor(value))}" y="88" text-anchor="middle">${escapeMathSvgText(formatNumberLineLabel(value, config.labelFormat))}</text>`);
+    const tickValue = Number(value.toFixed(8));
+    ticks.push(`<line data-tick-value="${tickValue}" data-major="${major}" x1="${compact(xFor(value))}" y1="${axisY - (major ? 14 : 8)}" x2="${compact(xFor(value))}" y2="${axisY + (major ? 14 : 8)}"/>`);
+    if (!major) continue;
+    const text = label(value);
+    const x = xFor(value);
+    const halfWidth = text.length * 4;
+    // Keep both endpoints and every tick. Alternate sides or omit an interior
+    // label when a dense scale would print several numbers on top of one another.
+    const row = rightEdges.findIndex((right, side) => x - halfWidth >= right + 4
+      && (side === 1 || value === config.maximum || x + halfWidth < endLabelStart - 4));
+    if (row < 0) continue;
+    rightEdges[row] = x + halfWidth;
+    labels.push(`<text data-label-value="${tickValue}" x="${compact(x)}" y="${row ? 31 : 88}" text-anchor="middle">${escapeMathSvgText(text)}</text>`);
   }
   const leftArrow = config.arrowMode === "both" || config.arrowMode === "left" ? `<polyline data-arrow="left" points="${padding + 12},${axisY - 8} ${padding},${axisY} ${padding + 12},${axisY + 8}"/>` : "";
   const rightArrow = config.arrowMode === "both" || config.arrowMode === "right" ? `<polyline data-arrow="right" points="${compact(width - padding - 12)},${axisY - 8} ${compact(width - padding)},${axisY} ${compact(width - padding - 12)},${axisY + 8}"/>` : "";
@@ -402,7 +428,8 @@ export function createGridAsset(variant: GridVariant): { asset: MathToolAsset; m
   const width = 600;
   const height = 420;
   const spacing = 24;
-  const rows = 16;
+  const rowHeight = spacing * Math.sqrt(3) / 2;
+  const rows = variant === "isometric" ? 2 * Math.floor(height / 2 / rowHeight) : 16;
   const columns = 24;
   const majorInterval = variant === "polar" ? 2 : 5;
   const marks: string[] = [];
@@ -415,14 +442,19 @@ export function createGridAsset(variant: GridVariant): { asset: MathToolAsset; m
       marks.push(`<circle data-grid-dot="${row}-${column}" data-major="${major}" cx="${12 + column * spacing}" cy="${12 + row * spacing}" r="${major ? 2.5 : 1.5}" fill="#55708f"/>`);
     }
   } else if (variant === "isometric") {
-    const diagonal = Math.tan(Math.PI / 3) * height;
-    let diagonalIndex = 0;
-    for (let x = -diagonal; x <= width + diagonal; x += spacing * 2, diagonalIndex += 1) {
-      const strokeWidth = diagonalIndex % majorInterval === 0 ? 1.4 : 0.7;
-      marks.push(`<line data-grid-slope="60" data-major="${diagonalIndex % majorInterval === 0}" x1="${compact(x)}" y1="0" x2="${compact(x + diagonal)}" y2="${height}" stroke-width="${strokeWidth}"/>`);
-      marks.push(`<line data-grid-slope="-60" data-major="${diagonalIndex % majorInterval === 0}" x1="${compact(x)}" y1="${height}" x2="${compact(x + diagonal)}" y2="0" stroke-width="${strokeWidth}"/>`);
+    const halfRun = height / (2 * Math.sqrt(3));
+    const extent = Math.floor((width / 2 + halfRun) / spacing);
+    for (let index = -extent; index <= extent; index += 1) {
+      const centreX = width / 2 + index * spacing;
+      const major = index % majorInterval === 0;
+      for (const sign of [-1, 1]) {
+        marks.push(`<line data-grid-slope="${sign * 60}" data-major="${major}" x1="${compact(centreX - sign * halfRun)}" y1="0" x2="${compact(centreX + sign * halfRun)}" y2="${height}" stroke-width="${major ? 1.4 : 0.7}"/>`);
+      }
     }
-    for (let row = 0; row <= rows; row += 1) marks.push(`<line data-grid-slope="0" data-major="${row % majorInterval === 0}" x1="0" y1="${12 + row * spacing}" x2="${width}" y2="${12 + row * spacing}" stroke-width="${row % majorInterval === 0 ? 1.4 : 0.7}"/>`);
+    for (let row = -rows / 2; row <= rows / 2; row += 1) {
+      const y = compact(height / 2 + row * rowHeight);
+      marks.push(`<line data-grid-slope="0" data-major="${row % majorInterval === 0}" x1="0" y1="${y}" x2="${width}" y2="${y}" stroke-width="${row % majorInterval === 0 ? 1.4 : 0.7}"/>`);
+    }
   } else {
     const centreX = width / 2;
     const centreY = height / 2;

@@ -11,6 +11,7 @@ const FUNCTIONS: Record<string, (value: number) => number> = {
   cos: Math.cos,
   exp: Math.exp,
   ln: Math.log,
+  log: Math.log10,
   sin: Math.sin,
   sqrt: Math.sqrt,
   tan: Math.tan,
@@ -24,15 +25,33 @@ function tokenize(source: string): Token[] {
     if (/\s/.test(character)) { index += 1; continue; }
     if (/[+\-*/^]/.test(character)) { tokens.push({ type: "operator", value: character }); index += 1; continue; }
     if (character === "(" || character === ")") { tokens.push({ type: "paren", value: character }); index += 1; continue; }
-    const number = source.slice(index).match(/^(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?/i)?.[0];
+    if (character === "π") { tokens.push({ type: "identifier", value: "pi" }); index += 1; continue; }
+    if (character === "²" || character === "³") {
+      if (/[²³\d.]/.test(source[index + 1] ?? "")) throw new Error("Use ^ for a multi-digit superscript.");
+      tokens.push({ type: "operator", value: "^" }, { type: "number", value: character === "²" ? "2" : "3" });
+      index += 1;
+      continue;
+    }
+    const number = source.slice(index).match(/^(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?/i)?.[0];
     if (number) { tokens.push({ type: "number", value: number }); index += number.length; continue; }
     const identifier = source.slice(index).match(/^[a-z]+/i)?.[0];
     if (identifier) { tokens.push({ type: "identifier", value: identifier.toLowerCase() }); index += identifier.length; continue; }
     throw new Error(`Unsupported character "${character}" in function.`);
   }
   if (!tokens.length) throw new Error("Enter a function of x.");
-  if (tokens.length > MAX_TOKENS) throw new Error("That function is too complex.");
-  return tokens;
+  // Insert multiplication only at unambiguous token boundaries. Keep sin(x)
+  // as a call and never turn adjacent numbers (including a second dot) into a product.
+  const explicit: Token[] = [];
+  for (const token of tokens) {
+    const previous = explicit[explicit.length - 1];
+    if (previous && (previous.type === "number" || [")", "x", "pi", "e"].includes(previous.value))
+      && (token.type === "identifier" || token.value === "(")) {
+      explicit.push({ type: "operator", value: "*" });
+    }
+    explicit.push(token);
+  }
+  if (explicit.length > MAX_TOKENS) throw new Error("That function is too complex.");
+  return explicit;
 }
 
 class Parser {
@@ -57,10 +76,10 @@ class Parser {
   }
 
   private term(): Evaluator {
-    let left = this.power();
+    let left = this.unary();
     while (this.matchOperator("*") || this.matchOperator("/")) {
       const operator = this.tokens[this.index - 1].value;
-      const right = this.power();
+      const right = this.unary();
       const previous = left;
       left = operator === "*" ? (x) => previous(x) * right(x) : (x) => previous(x) / right(x);
     }
@@ -68,9 +87,10 @@ class Parser {
   }
 
   private power(): Evaluator {
-    const left = this.unary();
+    const left = this.primary();
     if (!this.matchOperator("^")) return left;
-    const right = this.power();
+    // Powers bind before the leading sign, but the exponent can itself be signed.
+    const right = this.unary();
     return (x) => left(x) ** right(x);
   }
 
@@ -80,7 +100,7 @@ class Parser {
       const value = this.unary();
       return (x) => -value(x);
     }
-    return this.primary();
+    return this.power();
   }
 
   private primary(): Evaluator {
@@ -97,8 +117,8 @@ class Parser {
       if (token.value === "x") return (x) => x;
       if (token.value === "pi") return () => Math.PI;
       if (token.value === "e") return () => Math.E;
+      if (!Object.hasOwn(FUNCTIONS, token.value)) throw new Error(`Unknown function or constant "${token.value}".`);
       const operation = FUNCTIONS[token.value];
-      if (!operation) throw new Error(`Unknown function or constant "${token.value}".`);
       if (!this.matchParen("(")) throw new Error(`${token.value} must be followed by parentheses.`);
       const argument = this.expression();
       if (!this.matchParen(")")) throw new Error(`Close the ${token.value} parentheses.`);
@@ -131,8 +151,11 @@ export function compileFunctionExpression(value: string): { evaluator: Evaluator
   const expression = value.trim();
   if (!expression) throw new Error("Enter a function of x.");
   if (expression.length > MAX_EXPRESSION_LENGTH) throw new Error(`Keep functions under ${MAX_EXPRESSION_LENGTH} characters.`);
-  if (/[=;{}\[\].'"`_]|(?:constructor|prototype|window|document|eval|function)/i.test(expression)) throw new Error("Assignments, code, and property access are not allowed.");
-  return { evaluator: new Parser(tokenize(expression)).parse(), expression: expression.replace(/\s+/g, "") };
+  if (/[=;{}\[\]'"`_]|(?:constructor|prototype|window|document|eval|function)/i.test(expression)) throw new Error("Assignments, code, and property access are not allowed.");
+  const tokens = tokenize(expression.replaceAll("−", "-").replace(/[×·]/g, "*").replaceAll("÷", "/"));
+  const canonical = tokens.map((token) => token.value).join("");
+  if (canonical.length > MAX_EXPRESSION_LENGTH) throw new Error(`Keep functions under ${MAX_EXPRESSION_LENGTH} characters after expanding notation.`);
+  return { evaluator: new Parser(tokens).parse(), expression: canonical };
 }
 
 export interface FunctionPlotConfiguration {
@@ -143,16 +166,18 @@ export interface FunctionPlotConfiguration {
   yMax: number;
   showGrid: boolean;
   showAxes: boolean;
+  showNumbers: boolean;
 }
 
 export const DEFAULT_FUNCTION_PLOT: FunctionPlotConfiguration = {
-  expression: "x^2 - 4",
+  expression: "x^2-4",
   xMin: -10,
   xMax: 10,
   yMin: -10,
   yMax: 10,
   showGrid: true,
   showAxes: true,
+  showNumbers: true,
 };
 
 export function functionPlotConfigurationFromMetadata(metadata: FunctionPlotMathToolMetadata): FunctionPlotConfiguration {
@@ -164,7 +189,102 @@ export function functionPlotConfigurationFromMetadata(metadata: FunctionPlotMath
     yMax: metadata.yMax,
     showGrid: metadata.showGrid,
     showAxes: metadata.showAxes,
+    showNumbers: metadata.showNumbers ?? false,
   };
+}
+
+const SAMPLE_COUNT = 401;
+const PLOT_COLOUR = "#2457d6";
+
+function ticks(min: number, max: number): number[] {
+  const ideal = (max - min) / 10;
+  const magnitude = 10 ** Math.floor(Math.log10(ideal));
+  const step = ([1, 2, 5, 10].find((factor) => factor * magnitude >= ideal) ?? 10) * magnitude;
+  const first = Math.ceil(min / step - 1e-8);
+  const last = Math.floor(max / step + 1e-8);
+  return Array.from({ length: last - first + 1 }, (_, index) => Number(((first + index) * step).toPrecision(12)));
+}
+
+export function formatGraphExpression(expression: string): string {
+  const formatted = expression.replace(/\^2(?![\d.e^])/gi, "²").replace(/\^3(?![\d.e^])/gi, "³")
+    .replaceAll("pi", "π").replaceAll("*", "×").replaceAll("/", "÷").replaceAll("-", "−")
+    .replace(/([x)π²³\d])([+−])/g, "$1 $2 ");
+  return formatted.length <= MAX_EXPRESSION_LENGTH ? formatted : expression;
+}
+
+function curvePath(
+  { xMin, xMax, yMin, yMax }: FunctionPlotConfiguration,
+  evaluate: Evaluator,
+  xFor: (value: number) => number,
+  yFor: (value: number) => number,
+): string {
+  const path: string[] = [];
+  let previousEnd = "";
+  let budget = 8192;
+  // A periodic curve can land on zero at every endpoint *and* midpoint.
+  // Check an irrational fraction of each interval as well.
+  const probeFraction = (3 - Math.sqrt(5)) / 2;
+  const point = (x: number, y: number) => `${xFor(x).toFixed(2)} ${yFor(y).toFixed(2)}`;
+  const segment = (x0: number, y0: number, x1: number, y1: number, depth: number) => {
+    if (--budget < 0) throw new Error("Too much detail in this window. Try a smaller x range.");
+    const midX = (x0 + x1) / 2;
+    const midY = evaluate(midX);
+    const probeY = evaluate(x0 + (x1 - x0) * probeFraction);
+    if (Math.min(y0, probeY, midY, y1) > yMax || Math.max(y0, probeY, midY, y1) < yMin
+      || ![y0, probeY, midY, y1].some(Number.isFinite)) {
+      previousEnd = "";
+      return;
+    }
+    // A pole can sit between two perfectly ordinary samples. Refine curved
+    // segments to sub-pixel error and leave an open gap if they never converge.
+    const error = Math.max(
+      Math.abs(yFor(midY) - yFor((y0 + y1) / 2)),
+      Math.abs(yFor(probeY) - yFor(y0 + (y1 - y0) * probeFraction)),
+    );
+    // At the boundary of log(x + 1), even the next representable input can
+    // be inside the window. Clip a monotone tail once it is much thinner
+    // than a pixel. Require one visible endpoint and an infinite limit.
+    // A finite jump can pass both monotonicity checks, so keep refining it.
+    const verticalTail = xFor(x1) - xFor(x0) < 0.001
+      && (!Number.isFinite(y0) || !Number.isFinite(y1))
+      && ((yMin <= y0 && y0 <= yMax) !== (yMin <= y1 && y1 <= yMax))
+      && ((y0 < probeY && probeY < midY && midY < y1)
+        || (y0 > probeY && probeY > midY && midY > y1));
+    if (!verticalTail && (!Number.isFinite(error) || error > 0.4)) {
+      if (depth < 48 && x0 < midX && midX < x1) {
+        segment(x0, y0, midX, midY, depth + 1);
+        segment(midX, midY, x1, y1, depth + 1);
+      } else previousEnd = "";
+      return;
+    }
+    if (Math.min(y0, y1) > yMax || Math.max(y0, y1) < yMin) {
+      previousEnd = "";
+      return;
+    }
+    // Clip a straight segment instead of dropping a steep line whose endpoints
+    // both fall outside the viewing window.
+    const clipped = (x: number, y: number) => {
+      const bound = Math.max(yMin, Math.min(yMax, y));
+      return bound === y || verticalTail ? point(x, bound) : point(x0 + (bound - y0) / (y1 - y0) * (x1 - x0), bound);
+    };
+    const start = clipped(x0, y0);
+    const end = clipped(x1, y1);
+    if (start === end) return;
+    if (start !== previousEnd) path.push(`M ${start}`);
+    path.push(`L ${end}`);
+    previousEnd = end;
+  };
+  let x = xMin;
+  let y = evaluate(x);
+  for (let index = 1; index < SAMPLE_COUNT; index += 1) {
+    const nextX = xMin + index / (SAMPLE_COUNT - 1) * (xMax - xMin);
+    const nextY = evaluate(nextX);
+    segment(x, y, nextX, nextY, 0);
+    x = nextX;
+    y = nextY;
+  }
+  if (!path.length) throw new Error("That function has no visible finite values in the selected window.");
+  return path.join(" ");
 }
 
 export function createFunctionPlotAsset(input: FunctionPlotConfiguration): { asset: MathToolAsset; metadata: Omit<FunctionPlotMathToolMetadata, "category" | "kind" | "naturalHeight" | "naturalWidth" | "schemaVersion"> } {
@@ -172,53 +292,90 @@ export function createFunctionPlotAsset(input: FunctionPlotConfiguration): { ass
   if (ranges.some((value) => !Number.isFinite(value))) throw new Error("Plot ranges must be finite numbers.");
   if (input.xMin >= input.xMax || input.yMin >= input.yMax) throw new Error("Each plot minimum must be less than its maximum.");
   if (input.xMax - input.xMin > 100 || input.yMax - input.yMin > 100) throw new Error("Keep each plot span at 100 units or fewer.");
+  if (ranges.some((value) => Math.abs(value) > 100)) throw new Error("Use plot bounds between −100 and 100.");
+  if (input.xMax - input.xMin < 1e-6 || input.yMax - input.yMin < 1e-6) throw new Error("Each plot span must be at least 0.000001.");
   const { evaluator, expression } = compileFunctionExpression(input.expression);
-  const width = 640;
-  const height = 480;
-  const padding = 40;
-  const plotWidth = width - padding * 2;
-  const plotHeight = height - padding * 2;
-  const xFor = (x: number) => padding + (x - input.xMin) / (input.xMax - input.xMin) * plotWidth;
-  const yFor = (y: number) => padding + (input.yMax - y) / (input.yMax - input.yMin) * plotHeight;
-  const sampleCount = 401;
-  const discontinuityThreshold = (input.yMax - input.yMin) * 3;
-  const path: string[] = [];
-  let drawing = false;
-  let previousY = Number.NaN;
-  for (let index = 0; index < sampleCount; index += 1) {
-    const x = input.xMin + index / (sampleCount - 1) * (input.xMax - input.xMin);
-    const y = evaluator(x);
-    const visible = Number.isFinite(y) && y >= input.yMin && y <= input.yMax && (!Number.isFinite(previousY) || Math.abs(y - previousY) <= discontinuityThreshold);
-    if (visible) {
-      path.push(`${drawing ? "L" : "M"} ${xFor(x).toFixed(2)} ${yFor(y).toFixed(2)}`);
-      drawing = true;
-    } else {
-      drawing = false;
-    }
-    previousY = y;
-  }
-  if (!path.length) throw new Error("That function has no visible finite values in the selected window.");
+  const xSpan = input.xMax - input.xMin;
+  const ySpan = input.yMax - input.yMin;
+  // Keep one unit square for ordinary windows. Bound the shortest side for
+  // long, thin windows so that the axis numbers stay legible.
+  const unit = 440 / Math.max(xSpan, ySpan);
+  const plotWidth = Math.max(280, Math.round(xSpan * unit));
+  const plotHeight = Math.max(280, Math.round(ySpan * unit));
+  const left = 52;
+  const top = 44;
+  const right = left + plotWidth;
+  const bottom = top + plotHeight;
+  const width = right + 52;
+  const height = bottom + 36;
+  const xFor = (x: number) => left + (x - input.xMin) / xSpan * plotWidth;
+  const yFor = (y: number) => top + (input.yMax - y) / ySpan * plotHeight;
+  const path = curvePath(input, evaluator, xFor, yFor);
   const grid: string[] = [];
-  if (input.showGrid) {
-    const xStart = Math.ceil(input.xMin);
-    for (let x = xStart; x <= input.xMax; x += 1) grid.push(`<line data-grid-x="${x}" x1="${xFor(x)}" y1="${padding}" x2="${xFor(x)}" y2="${height - padding}"/>`);
-    const yStart = Math.ceil(input.yMin);
-    for (let y = yStart; y <= input.yMax; y += 1) grid.push(`<line data-grid-y="${y}" x1="${padding}" y1="${yFor(y)}" x2="${width - padding}" y2="${yFor(y)}"/>`);
-  }
   const axes: string[] = [];
-  if (input.showAxes && input.yMin <= 0 && input.yMax >= 0) axes.push(`<line data-axis="x" x1="${padding}" y1="${yFor(0)}" x2="${width - padding}" y2="${yFor(0)}"/>`);
-  if (input.showAxes && input.xMin <= 0 && input.xMax >= 0) axes.push(`<line data-axis="y" x1="${xFor(0)}" y1="${padding}" x2="${xFor(0)}" y2="${height - padding}"/>`);
+  const labels: string[] = [];
+  const axisX = input.showAxes && input.xMin <= 0 && input.xMax >= 0 ? xFor(0) : null;
+  const axisY = input.showAxes && input.yMin <= 0 && input.yMax >= 0 ? yFor(0) : null;
+  const xTicks = ticks(input.xMin, input.xMax);
+  const yTicks = ticks(input.yMin, input.yMax);
+  const labelY = (axisY ?? bottom) + 19;
+  const xSpacing = plotWidth / Math.max(1, xTicks.length - 1);
+  const xStride = Math.max(1, Math.ceil((Math.max(...xTicks.map((x) => String(x).length)) * 8 + 8) / xSpacing));
+  const curveY = (pixelX: number) => yFor(evaluator(input.xMin + (pixelX - left) * xSpan / plotWidth));
+  for (const [index, x] of xTicks.entries()) {
+    const px = xFor(x);
+    if (input.showGrid) grid.push(`<line data-grid-x="${x}" x1="${px}" y1="${top}" x2="${px}" y2="${bottom}"/>`);
+    if (input.showNumbers && (index % xStride === 0 || x === 0)) {
+      // Keep labels next to their ticks while clearing the graph near roots.
+      const halfWidth = String(x).length * 4 + 2;
+      const before = curveY(Math.max(left, px - halfWidth));
+      const after = curveY(Math.min(right, px + halfWidth));
+      const crossesLabel = Math.min(before, after) <= labelY + 2 && Math.max(before, after) >= labelY - 13;
+      const above = crossesLabel && Math.abs(before - after) < 16 && axisY !== null;
+      const offset = x === 0 && axisX !== null ? -11
+        : crossesLabel && !above ? Math.sign(before - after) * (halfWidth + 3) : 0;
+      labels.push(`<text data-number-axis="x" data-value="${x}" x="${px + offset}" y="${above ? axisY - 8 : labelY}" text-anchor="middle">${x}</text>`);
+    }
+  }
+  for (const y of yTicks) {
+    const py = yFor(y);
+    if (input.showGrid) grid.push(`<line data-grid-y="${y}" x1="${left}" y1="${py}" x2="${right}" y2="${py}"/>`);
+    if (input.showNumbers && !(y === 0 && axisX !== null && axisY !== null)) {
+      const labelWidth = String(y).length * 8;
+      const inside = (axisX ?? left) - 9 < labelWidth + 1;
+      const labelX = (axisX ?? left) + (inside ? 9 : -9);
+      const centre = labelX + (inside ? 1 : -1) * labelWidth / 2;
+      const delta = centre >= left && centre <= right ? curveY(centre) - py : Infinity;
+      const offset = Math.abs(delta) < 10 ? (delta >= 0 ? -11 : 11) : 0;
+      labels.push(`<text data-number-axis="y" data-value="${y}" x="${labelX}" y="${py + 5 + offset}" text-anchor="${inside ? "start" : "end"}">${y}</text>`);
+    }
+  }
+  if (axisY !== null) {
+    axes.push(`<path data-axis="x" d="M ${left - 6} ${axisY} H ${right + 9} m -6 -5 6 5 -6 5"/>`);
+    labels.push(`<text x="${right + 15}" y="${axisY - 8}">x</text>`);
+  }
+  if (axisX !== null) {
+    axes.push(`<path data-axis="y" d="M ${axisX} ${bottom + 6} V ${top - 9} m -5 6 5 -6 5 6"/>`);
+    labels.push(`<text x="${axisX + 10}" y="${top - 8}">y</text>`);
+  }
+  const caption = formatGraphExpression(expression);
   const svg = [
     `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" role="img" aria-label="Function plot y equals ${escapeMathSvgText(expression)}">`,
-    `<rect x="0.5" y="0.5" width="${width - 1}" height="${height - 1}" rx="10" fill="#fff" stroke="#9fb1c5"/>`,
-    `<g data-part="grid" stroke="#dbe5f0" stroke-width="0.7">${grid.join("")}</g>`,
-    `<g data-part="axes" stroke="#172033" stroke-width="1.8">${axes.join("")}</g>`,
-    `<path data-part="function" d="${path.join(" ")}" fill="none" stroke="#d63c54" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>`,
-    `<text x="${padding}" y="24" fill="#172033" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="700">y = ${escapeMathSvgText(expression)}</text>`,
+    `<rect width="${width}" height="${height}" fill="#fff"/>`,
+    `<g data-part="grid" stroke="#d4dfef" stroke-width="1">${grid.join("")}</g>`,
+    `<g data-part="axes" fill="none" stroke="#243e61" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round">${axes.join("")}</g>`,
+    `<g data-part="labels" fill="#334c70" font-family="Arial, Helvetica, sans-serif" font-size="15">${labels.join("")}</g>`,
+    `<path data-part="function" d="${path}" fill="none" stroke="${PLOT_COLOUR}" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>`,
+    caption.length * 10 <= width - 2 * left ? `<text x="${left}" y="20" fill="#204aa5" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="700">y = ${escapeMathSvgText(caption)}</text>` : "",
     `</svg>`,
   ].join("");
   return {
     asset: { dataUrl: mathSvgToDataUrl(svg), height, svg, width },
-    metadata: { calibration: "logical-units", configurationVersion: 1, parserVersion: 1, expression, xMin: input.xMin, xMax: input.xMax, yMin: input.yMin, yMax: input.yMax, sampleCount, discontinuityThreshold, showGrid: input.showGrid, showAxes: input.showAxes, plotStrokeColor: "#d63c54", plotStrokeWidth: 2.8 },
+    metadata: {
+      calibration: "logical-units", configurationVersion: 1, parserVersion: 2, expression,
+      xMin: input.xMin, xMax: input.xMax, yMin: input.yMin, yMax: input.yMax, sampleCount: SAMPLE_COUNT,
+      showGrid: input.showGrid, showAxes: input.showAxes, showNumbers: input.showNumbers,
+      plotStrokeColor: PLOT_COLOUR, plotStrokeWidth: 2.8,
+    },
   };
 }

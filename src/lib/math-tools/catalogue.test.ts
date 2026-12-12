@@ -124,6 +124,61 @@ describe("static math tools", () => {
     expect(() => validateNumberLineConfiguration({ ...DEFAULT_NUMBER_LINE, majorStep: 0.5 })).toThrow(/Integer labels/);
   });
 
+  it("labels exact fractional ticks, including twentieths and thirds", () => {
+    const labels = (minimum: number, maximum: number, majorStep: number) => {
+      const line = createNumberLineAsset({ ...DEFAULT_NUMBER_LINE, minimum, maximum, majorStep, labelFormat: "fraction" });
+      return Array.from(svgDocument(line.asset.svg).querySelectorAll("[data-label-value]"), (label) => label.textContent);
+    };
+    expect(labels(-0.95, 2.85, 0.95)).toEqual(["-19/20", "0", "19/20", "19/10", "57/20"]);
+    expect(labels(0, 1, 1 / 3)).toEqual(["0", "1/3", "2/3", "1"]);
+    expect(labels(0, 1, 0.125)).toContain("7/8");
+    expect(labels(0, 1, 0.333)).toContain("333/1000");
+  });
+
+  it("keeps decimal grids within the selected window including exact boundary multiples", () => {
+    const plane = createCartesianPlaneAsset({ ...DEFAULT_CARTESIAN_PLANE, xMin: -0.3, xMax: 0.299, yMin: 0, yMax: 1, majorStep: 0.1 });
+    const ticks = svgDocument(plane.asset.svg).querySelectorAll('[data-grid-axis="x"]');
+    expect(Array.from(ticks, (tick) => Number(tick.getAttribute("data-value")))).toEqual([-0.3, -0.2, -0.1, 0, 0.1, 0.2]);
+  });
+
+  it("spaces fractional plane labels without crowding dense grids or dropping grid lines", () => {
+    for (const step of [0.1, 0.01]) {
+      const config = { ...DEFAULT_CARTESIAN_PLANE, xMin: 0, yMin: 0, xMax: 10 * step, yMax: 10 * step, majorStep: step };
+      const plane = createCartesianPlaneAsset(config);
+      const svg = svgDocument(plane.asset.svg);
+      const ticks = svg.querySelectorAll('[data-number-axis="x"]');
+      expect(ticks).toHaveLength(10);
+      expect(Number(ticks[1].getAttribute("x")) - Number(ticks[0].getAttribute("x"))).toBeGreaterThanOrEqual(34);
+      const generated = MATH_TOOL_CATALOGUE.find((item) => item.kind === "cartesian-plane")!.generate({ ...config, kind: "cartesian-plane" });
+      if ("pieces" in generated) throw new Error("Expected a single coordinate plane.");
+      expect(sanitizeClassroomMathToolMetadata(generated.metadata)).toEqual(generated.metadata);
+    }
+    const dense = svgDocument(createCartesianPlaneAsset({ ...DEFAULT_CARTESIAN_PLANE, xMin: 0, xMax: 4, yMin: 0, yMax: 4, majorStep: 0.05 }).asset.svg);
+    expect(dense.querySelectorAll('[data-grid-axis="x"]')).toHaveLength(81);
+    const labels = Array.from(dense.querySelectorAll('[data-number-axis="x"]'), (label) => Number(label.getAttribute("x")));
+    expect(labels.length).toBeGreaterThan(5);
+    for (let index = 1; index < labels.length; index++) expect(labels[index] - labels[index - 1]).toBeGreaterThanOrEqual(30);
+  });
+
+  it("draws a connected equilateral isometric lattice", () => {
+    const { asset, metadata } = createGridAsset("isometric");
+    const grid = svgDocument(asset.svg);
+    const rows = Array.from(grid.querySelectorAll('[data-grid-slope="0"]'), (line) => Number(line.getAttribute("y1")));
+    expect(rows).toHaveLength(metadata.rows + 1);
+    expect(rows[1] - rows[0]).toBeCloseTo(metadata.spacing * Math.sqrt(3) / 2, 3);
+    for (const sign of [1, -1]) {
+      const diagonals = grid.querySelectorAll(`[data-grid-slope="${60 * sign}"]`);
+      for (const line of diagonals) {
+        const [x1, x2, y1, y2] = ["x1", "x2", "y1", "y2"].map((name) => Number(line.getAttribute(name)));
+        const slope = (y2 - y1) / (x2 - x1);
+        expect(slope).toBeCloseTo(sign * Math.sqrt(3), 4);
+        const centreRowX = x1 + (asset.height / 2 - y1) / slope;
+        const steps = (centreRowX - asset.width / 2) / metadata.spacing;
+        expect(steps).toBeCloseTo(Math.round(steps), 4);
+      }
+    }
+  });
+
   it("places every standard unit-circle angle and exact coordinate", () => {
     const circle = createUnitCircleAsset("both", true);
     const document = svgDocument(circle.asset.svg);

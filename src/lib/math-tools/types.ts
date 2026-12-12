@@ -182,17 +182,19 @@ export interface ProbabilityPieceMathToolMetadata extends MathToolSetPieceMetada
 
 export interface FunctionPlotMathToolMetadata extends MathToolMetadataBase<"function-plot", "logical-units"> {
   configurationVersion: 1;
-  parserVersion: 1;
+  parserVersion: 1 | 2;
   expression: string;
   xMin: number;
   xMax: number;
   yMin: number;
   yMax: number;
   sampleCount: number;
-  discontinuityThreshold: number;
+  /** Fixed-distance sampling used this field before adaptive plotting. */
+  discontinuityThreshold?: number;
   showGrid: boolean;
   showAxes: boolean;
-  plotStrokeColor: "#d63c54";
+  showNumbers?: boolean;
+  plotStrokeColor: "#d63c54" | "#2457d6";
   plotStrokeWidth: 2.8;
 }
 
@@ -271,7 +273,7 @@ export type MathToolConfiguration =
   | { kind: "cartesian-plane"; xMin: number; xMax: number; yMin: number; yMax: number; majorStep: number; minorDivisions: number; showGrid: boolean; showAxes: boolean; showNumbers: boolean; showQuadrantLabels: boolean; xLabel: string; yLabel: string }
   | { kind: "compass"; fullCircle: boolean; arcExtentDegrees: number; direction: "clockwise" | "counterclockwise"; centerMark: boolean }
   | { kind: "fraction-piece"; representation: "bar" | "circle"; maximumDenominator: number }
-  | { kind: "function-plot"; expression: string; xMin: number; xMax: number; yMin: number; yMax: number; showGrid: boolean; showAxes: boolean }
+  | { kind: "function-plot"; expression: string; xMin: number; xMax: number; yMin: number; yMax: number; showGrid: boolean; showAxes: boolean; showNumbers: boolean }
   | { kind: "geometry-stencil" }
   | { kind: "grid"; variant: "dot" | "isometric" | "polar" | "square" }
   | { kind: "integer-chip"; positiveCount: number; negativeCount: number }
@@ -325,7 +327,7 @@ const METADATA_KEYS: Record<MathToolKind, readonly string[]> = {
   "cartesian-plane": ["configurationVersion", "xMin", "xMax", "yMin", "yMax", "majorStep", "minorDivisions", "showGrid", "showAxes", "showNumbers", "showQuadrantLabels", "xLabel", "yLabel", "scenePointsPerUnit"],
   compass: ["constructionVersion", "centerX", "centerY", "radiusPointX", "radiusPointY", "radiusSceneUnits", "startAngleDegrees", "endAngleDegrees", "direction", "fullCircle", "centerMark", "strokeColor", "strokeWidth", "strokeStyle"],
   "fraction-piece": ["setId", "pieceIndex", "representation", "maximumDenominator", "numerator", "denominator", "colourPaletteVersion", "pieceGeometry", "wholeSize"],
-  "function-plot": ["configurationVersion", "parserVersion", "expression", "xMin", "xMax", "yMin", "yMax", "sampleCount", "discontinuityThreshold", "showGrid", "showAxes", "plotStrokeColor", "plotStrokeWidth"],
+  "function-plot": ["configurationVersion", "parserVersion", "expression", "xMin", "xMax", "yMin", "yMax", "sampleCount", "discontinuityThreshold", "showGrid", "showAxes", "showNumbers", "plotStrokeColor", "plotStrokeWidth"],
   "geometry-stencil": ["stencilVersion", "physicalWidthInches", "physicalHeightInches", "includedShapeIds", "cutoutWidths", "cutoutHeights", "labelSet"],
   grid: ["variant", "rows", "columns", "rings", "rays", "majorInterval", "spacing"],
   "integer-chip": ["setId", "pieceIndex", "sign", "requestedPositiveCount", "requestedNegativeCount", "chipDiameter", "paletteVersion"],
@@ -372,7 +374,15 @@ export function sanitizeClassroomMathToolMetadata(value: unknown): ClassroomMath
       return value.calibration === "logical-units" && typeof value.setId === "string" && value.setId.length >= 4 && value.setId.length <= 100 && Number.isInteger(value.pieceIndex) && finite(value.pieceIndex, 0, 500) && ["card", "coin", "die", "spinner"].includes(String(value.componentType)) && typeof value.faceOrValue === "string" && value.faceOrValue.length <= 24 && Number.isInteger(value.spinnerSectorCount) && finite(value.spinnerSectorCount, 0, 24) && Number.isInteger(value.cardMinimum) && finite(value.cardMinimum, 0, 100) && Number.isInteger(value.cardMaximum) && finite(value.cardMaximum, 0, 100) && value.paletteVersion === 1 && Number.isInteger(value.componentQuantity) && finite(value.componentQuantity, 1, 10)
         ? base as unknown as ProbabilityPieceMathToolMetadata : null;
     case "function-plot":
-      return value.calibration === "logical-units" && value.configurationVersion === 1 && value.parserVersion === 1 && typeof value.expression === "string" && value.expression.length >= 1 && value.expression.length <= 160 && finite(value.xMin, -100, 100) && finite(value.xMax, -100, 100) && value.xMax > value.xMin && finite(value.yMin, -100, 100) && finite(value.yMax, -100, 100) && value.yMax > value.yMin && Number.isInteger(value.sampleCount) && finite(value.sampleCount, 50, 1_000) && finite(value.discontinuityThreshold, 1, 1_000) && typeof value.showGrid === "boolean" && typeof value.showAxes === "boolean" && value.plotStrokeColor === "#d63c54" && value.plotStrokeWidth === 2.8
+      return value.calibration === "logical-units" && value.configurationVersion === 1
+        && ((value.parserVersion === 1 && finite(value.discontinuityThreshold, 1, 1_000) && value.plotStrokeColor === "#d63c54" && value.showNumbers === undefined)
+          || (value.parserVersion === 2 && value.discontinuityThreshold === undefined && value.plotStrokeColor === "#2457d6" && typeof value.showNumbers === "boolean"))
+        && typeof value.expression === "string" && value.expression.length >= 1 && value.expression.length <= 160
+        && finite(value.xMin, -100, 100) && finite(value.xMax, -100, 100) && value.xMax > value.xMin
+        && finite(value.yMin, -100, 100) && finite(value.yMax, -100, 100) && value.yMax > value.yMin
+        && Number.isInteger(value.sampleCount) && finite(value.sampleCount, 50, 1_000)
+        && typeof value.showGrid === "boolean" && typeof value.showAxes === "boolean"
+        && value.plotStrokeWidth === 2.8
         ? base as unknown as FunctionPlotMathToolMetadata : null;
     case "ruler":
       return value.calibration === "pdf-points" && value.sceneUnitsPerInch === 72 && finite(value.imperialLengthInches, 1, 24) && finite(value.metricLengthCentimetres, 1, 100)
@@ -387,10 +397,10 @@ export function sanitizeClassroomMathToolMetadata(value: unknown): ClassroomMath
       return value.calibration === "pdf-points" && value.sceneUnitsPerInch === 72 && value.stencilVersion === 1 && finite(value.physicalWidthInches, 1, 24) && finite(value.physicalHeightInches, 1, 24) && Array.isArray(value.includedShapeIds) && value.includedShapeIds.every((id) => typeof id === "string" && id.length <= 40) && Array.isArray(value.cutoutWidths) && value.cutoutWidths.length === value.includedShapeIds.length && value.cutoutWidths.every((size) => finite(size, 1, 500)) && Array.isArray(value.cutoutHeights) && value.cutoutHeights.length === value.includedShapeIds.length && value.cutoutHeights.every((size) => finite(size, 1, 500)) && value.labelSet === "english"
         ? base as unknown as GeometryStencilMathToolMetadata : null;
     case "cartesian-plane":
-      return value.calibration === "logical-units" && value.configurationVersion === 1 && finite(value.xMin, -100, 100) && finite(value.xMax, -100, 100) && value.xMax > value.xMin && finite(value.yMin, -100, 100) && finite(value.yMax, -100, 100) && value.yMax > value.yMin && finite(value.majorStep, 0.01, 100) && Number.isInteger(value.minorDivisions) && finite(value.minorDivisions, 1, 10) && typeof value.showGrid === "boolean" && typeof value.showAxes === "boolean" && typeof value.showNumbers === "boolean" && typeof value.showQuadrantLabels === "boolean" && typeof value.xLabel === "string" && value.xLabel.length <= 12 && typeof value.yLabel === "string" && value.yLabel.length <= 12 && finite(value.scenePointsPerUnit, 4, 100)
+      return value.calibration === "logical-units" && value.configurationVersion === 1 && finite(value.xMin, -100, 100) && finite(value.xMax, -100, 100) && value.xMax > value.xMin && finite(value.yMin, -100, 100) && finite(value.yMax, -100, 100) && value.yMax > value.yMin && finite(value.majorStep, 0.01, 100) && Number.isInteger(value.minorDivisions) && finite(value.minorDivisions, 1, 10) && typeof value.showGrid === "boolean" && typeof value.showAxes === "boolean" && typeof value.showNumbers === "boolean" && typeof value.showQuadrantLabels === "boolean" && typeof value.xLabel === "string" && value.xLabel.length <= 12 && typeof value.yLabel === "string" && value.yLabel.length <= 12 && finite(value.scenePointsPerUnit, 4, 4_200)
         ? base as unknown as CartesianPlaneMathToolMetadata : null;
     case "number-line":
-      return value.calibration === "logical-units" && value.configurationVersion === 1 && finite(value.minimum, -1_000, 1_000) && finite(value.maximum, -1_000, 1_000) && value.maximum > value.minimum && finite(value.majorStep, 0.01, 1_000) && Number.isInteger(value.minorDivisions) && finite(value.minorDivisions, 1, 10) && ["decimal", "fraction", "integer"].includes(String(value.labelFormat)) && ["both", "left", "none", "right"].includes(String(value.arrowMode)) && typeof value.axisLabel === "string" && value.axisLabel.length <= 24 && finite(value.scenePointsPerUnit, 2, 200)
+      return value.calibration === "logical-units" && value.configurationVersion === 1 && finite(value.minimum, -1_000, 1_000) && finite(value.maximum, -1_000, 1_000) && value.maximum > value.minimum && finite(value.majorStep, 0.01, 1_000) && Number.isInteger(value.minorDivisions) && finite(value.minorDivisions, 1, 10) && ["decimal", "fraction", "integer"].includes(String(value.labelFormat)) && ["both", "left", "none", "right"].includes(String(value.arrowMode)) && typeof value.axisLabel === "string" && value.axisLabel.length <= 24 && finite(value.scenePointsPerUnit, 2, 76_001)
         ? base as unknown as NumberLineMathToolMetadata : null;
     case "unit-circle":
       return value.calibration === "logical-units" && value.specialAngleSetVersion === 1 && ["both", "degrees", "radians"].includes(String(value.labelMode)) && typeof value.showCoordinates === "boolean" && finite(value.radiusScenePoints, 50, 1_000)

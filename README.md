@@ -45,6 +45,18 @@ The Moodle activity is designed but not yet implemented. See [the Moodle boundar
 
 Use **Save** in each class for a separate portable `.patterdraw` backup. Class shortcuts stay in this browser. Opening a project file creates or opens an independent lesson. **Settings → Recent Projects** lists inactive classes and other lessons. Removing a class there requires confirmation and resets only that shortcut.
 
+## Teach with Math tools
+
+Choose **Math** in the main toolbar or **More tools → Math tools**. The panel opens on the right. Its seven shortcuts open the function plotter, coordinate plane, number line, ruler, angle measurer, fraction kit and calculator. **All tools** returns to the catalogue. Turn on **Experimental features** there for 3D GeoGon, compass, transformations, probability and live classroom widgets.
+
+1. Choose **Function plotter → Examples and notation → Parabola** to try `−x² + 4`. Adjust the function, viewing window, grid, axes and numbers while watching the preview. On a narrow screen the preview appears inside the panel.
+2. Drag the graph to position it, or focus its preview and use the arrow keys. Shift moves in larger steps. Choose **Insert** to put the graph on the current board, slide or PDF page.
+3. Select a single graph and choose **Math** again to change it. **Update** keeps its centre and can be undone. **Cancel** or Escape leaves the saved drawing alone. Choose **All tools** to start a separate example.
+
+You can also reopen a coordinate plane, number line, grid, unit circle or set square this way. Unlock the image and remove any crop before editing it. Manipulative kits insert separate pieces so students can rearrange them. On a number line, enter a fraction such as `1/3` directly as an endpoint or the major step.
+
+The plotter accepts `2x`, `x^2`, `x²`, `π`, parentheses and the functions listed under **Examples and notation**. Trigonometry uses radians. Use `ln` for natural logs and `log` for base 10. Powers come before a leading minus, so `−x²` and `(−x)²` give different graphs. Plots are sampled drawings. Narrow the window to inspect fast oscillations or a discontinuity. Previously saved graph images keep their original appearance until you choose **Update**, which uses the current plotting rules.
+
 ## Record a lesson with OBS
 
 1. Open PatterDraw **Settings → Recording** and turn on **OBS capture area**. A light gray capture guide appears without a popup or second renderer. On Board and Slides, the drawing toolbar stays visible above the guide for teaching but remains outside the OBS crop.

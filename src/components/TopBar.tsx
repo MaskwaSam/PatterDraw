@@ -10,6 +10,7 @@ import {
   LibraryIcon,
   MermaidIcon,
   MoreIcon,
+  MathToolsIcon,
   OpenIcon,
   PdfIcon,
   SaveIcon,
@@ -49,6 +50,8 @@ interface TopBarProps extends Pick<SettingsMenuProps, "activeClassBlock" | "onOp
   onRestorePdfPreferences: () => void;
   onOpen: () => void;
   onSave: () => void;
+  onMathTools?: (trigger: HTMLButtonElement) => void;
+  mathToolsOpen?: boolean;
   onClearBoard: () => void;
   clearBoardDisabled: boolean;
   clearBoardButtonRef: RefObject<HTMLButtonElement>;
@@ -265,6 +268,8 @@ export function TopBar({
   onRestorePdfPreferences,
   onOpen,
   onSave,
+  onMathTools,
+  mathToolsOpen,
   onClearBoard,
   clearBoardDisabled,
   clearBoardButtonRef,
@@ -375,6 +380,18 @@ export function TopBar({
             disabled={clearBoardDisabled}
             onClick={onClearBoard}
           ><EraserIcon /><span className="icon-label">Clear board</span></button>
+        ) : null}
+        {featurePreferences.mathTools && onMathTools ? (
+          <button
+            className="topbar-action topbar-math"
+            type="button"
+            data-testid="topbar-math"
+            aria-label="Math"
+            title="Math tools"
+            aria-haspopup="dialog"
+            aria-expanded={!!mathToolsOpen}
+            onClick={(event) => onMathTools(event.currentTarget)}
+          ><MathToolsIcon /><span className="icon-label">Math</span></button>
         ) : null}
         {featurePreferences.insert ? (
           <InsertMenu insertButtonRef={insertButtonRef} onEquation={onEquation} onMermaid={onMermaid} />

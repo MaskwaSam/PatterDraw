@@ -7,6 +7,8 @@ export function useEditorToolbarBounds(editorHost: HTMLElement | null, enabled =
   const [bounds, setBounds] = useState<{
     top: number;
     bottom: number;
+    editorLeft: number;
+    toolbarRight: number;
     topInset: number;
     bottomInset: number;
     viewportWidth: number;
@@ -24,6 +26,7 @@ export function useEditorToolbarBounds(editorHost: HTMLElement | null, enabled =
       const editor = editorHost.getBoundingClientRect();
       const editorTop = editor.height ? editor.top : 0;
       const editorBottom = editor.height ? editor.bottom : viewportHeight;
+      let toolbarRight = 0;
       let top = editorTop;
       let bottom = editorBottom;
       const center = (editorTop + editorBottom) / 2;
@@ -33,6 +36,7 @@ export function useEditorToolbarBounds(editorHost: HTMLElement | null, enabled =
         if (!observedToolbars.has(toolbar)) resizeObserver.observe(toolbar);
         const rect = toolbar.getBoundingClientRect();
         if (!rect.width || !rect.height || getComputedStyle(toolbar).visibility !== "visible") continue;
+        toolbarRight = Math.max(toolbarRight, rect.right);
         if ((rect.top + rect.bottom) / 2 < center) {
           top = Math.max(top, rect.bottom);
         } else {
@@ -47,6 +51,8 @@ export function useEditorToolbarBounds(editorHost: HTMLElement | null, enabled =
       const next = {
         top: Math.max(0, top),
         bottom: Math.min(viewportHeight, bottom),
+        editorLeft: editor.left,
+        toolbarRight,
         topInset: top - editorTop,
         bottomInset: editorBottom - bottom,
         viewportWidth,
@@ -54,6 +60,7 @@ export function useEditorToolbarBounds(editorHost: HTMLElement | null, enabled =
       };
       setBounds((current) => current
         && current.top === next.top && current.bottom === next.bottom
+        && current.editorLeft === editor.left && current.toolbarRight === toolbarRight
         && current.topInset === next.topInset && current.bottomInset === next.bottomInset
         && current.viewportWidth === viewportWidth && current.viewportHeight === viewportHeight
         ? current : next);

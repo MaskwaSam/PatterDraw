@@ -309,6 +309,33 @@ test("class blocks fit one Settings row and reopen independent lessons after rel
   await expect(trigger).toBeFocused();
 });
 
+test("Math panel updates one saved graph across packaged browsers and a narrow viewport", async ({ page }) => {
+  const math = page.getByTestId("topbar-math");
+  const panel = page.getByRole("dialog", { name: "Math tools", exact: true });
+  const expression = panel.getByLabel("Function y =");
+  const figures = async () => {
+    const project = await autosavedProject(page);
+    return project?.scenes[project.activeSceneId].elements.filter((element) => element.type === "image" && !element.isDeleted);
+  };
+  await math.click();
+  await panel.getByTestId("math-quick-function-plotter").click();
+  await expression.fill("−x² + 4");
+  const graph = panel.getByRole("img", { name: "Function plotter preview" });
+  await expect.poll(() => graph.evaluate((image: HTMLImageElement) => image.naturalWidth)).toBeGreaterThan(0);
+  await panel.getByRole("button", { name: "Insert", exact: true }).click();
+  await expect.poll(figures).toMatchObject([{ customData: { classroomMathTool: { kind: "function-plot", expression: "-x^2+4" } } }]);
+  const id = (await figures())![0].id;
+  await math.click();
+  await expect(expression).toHaveValue("−x² + 4");
+  await expression.fill("2x − 3");
+  await panel.getByRole("button", { name: "Update", exact: true }).click();
+  const expected = [{ id, customData: { classroomMathTool: { parserVersion: 2, expression: "2*x-3" } } }];
+  await expect.poll(figures).toMatchObject(expected);
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await expect(page.locator(".editor-host .excalidraw")).toBeVisible({ timeout: PRODUCTION_EDITOR_MOUNT_TIMEOUT });
+  await expect.poll(figures).toMatchObject(expected);
+});
+
 test("clears the main board safely in the packaged app", async ({ page }, testInfo) => {
   await addText(page, "Keep this lesson recoverable");
   await expect.poll(async () => liveElements(await autosavedProject(page)).some((element) => (
@@ -356,6 +383,8 @@ test("keeps iPhone chrome compact without covering board controls", async ({ pag
     { width: 393, height: 852 },
     { width: 430, height: 932 },
     { width: 450, height: 900 },
+    { width: 519, height: 900 },
+    { width: 520, height: 900 },
     { width: 667, height: 375 },
     { width: 736, height: 414 },
     { width: 812, height: 375 },
@@ -421,6 +450,7 @@ test("keeps iPhone chrome compact without covering board controls", async ({ pag
         actionChildren: [...actions.children].map(rect),
         buttons: [...actions.querySelectorAll("button")].map((button) => ({
           ...rect(button),
+          name: button.getAttribute("aria-label"),
           visible: getComputedStyle(button).display !== "none"
             && getComputedStyle(button).visibility !== "hidden",
         })),
@@ -438,7 +468,9 @@ test("keeps iPhone chrome compact without covering board controls", async ({ pag
       expect(bounds.left).toBeGreaterThanOrEqual(geometry.document.left - 1);
       expect(bounds.right).toBeLessThanOrEqual(geometry.document.right + 1);
     }
-    expect(geometry.buttons).toHaveLength(10);
+    expect(geometry.buttons).toHaveLength(11);
+    expect(geometry.buttons.filter((button) => button.name === "Math")).toHaveLength(1);
+    expect(geometry.buttons.every((button) => button.width >= 24 && button.height >= 24)).toBe(true);
     expect(geometry.buttons.every((button) => button.visible)).toBe(true);
     expect(geometry.buttons.every((button) => button.left >= -1 && button.right <= viewport.width + 1)).toBe(true);
     expect(geometry.topbar.height).toBe(viewport.width <= 640 ? 96 : 58);
@@ -450,6 +482,40 @@ test("keeps iPhone chrome compact without covering board controls", async ({ pag
     expect(geometry.mobileBottomBarDisplay).not.toBe("none");
     expect(geometry.statusbarDisplay).toBe("none");
     expect(geometry.wrapperDuplicateDisplays.every((display) => display === "none")).toBe(true);
+  }
+});
+
+test("keeps the class title and Math shortcut usable in the bottom interface on phones", async ({ page }) => {
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const settings = page.getByRole("dialog", { name: "Settings", exact: true });
+  await settings.getByRole("switch", { name: "Bottom interface", exact: true }).check();
+  await settings.press("Escape");
+  const dock = page.locator(".bottom-interface-bar");
+  await dock.getByRole("textbox", { name: "Project title" }).fill("B2");
+  for (const width of [320, 359, 360, 375, 390, 414, 430, 520]) {
+    await page.setViewportSize({ width, height: 680 });
+    const row = await dock.evaluate((element) => {
+      const title = element.querySelector<HTMLInputElement>(".document-title")!;
+      const titleBox = title.getBoundingClientRect();
+      const actions = element.querySelector<HTMLElement>(".file-actions")!;
+      const buttons = [...actions.querySelectorAll("button")];
+      const hits = buttons.map((button) => {
+        const box = button.getBoundingClientRect();
+        const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+        return box.width >= 24 && box.height >= 24 && box.right <= innerWidth && !!hit && button.contains(hit);
+      });
+      const notice = document.getElementById("patterdraw-offline-app-shell-status")?.getBoundingClientRect();
+      // Resizing a desktop editor can leave its drawing tools docked at
+      // the bottom. A phone opened at the same width may put them on top.
+      const drawingTools = [...document.querySelectorAll(".editor-host .shapes-section, .editor-host .App-top-bar .App-toolbar-container")]
+        .map((tool) => tool.getBoundingClientRect()).filter((box) => box.width && box.height);
+      const clearOfNotice = !notice?.height || (notice.bottom <= element.getBoundingClientRect().top
+        && drawingTools.length > 0 && drawingTools.every((box) => notice.top >= box.bottom || notice.bottom <= box.top));
+      return { titleFits: title.scrollWidth <= title.clientWidth && titleBox.right <= actions.getBoundingClientRect().left, hits, clearOfNotice };
+    });
+    expect(row.titleFits, `B2 at ${width}px`).toBe(true);
+    expect(row.hits, `Bottom controls at ${width}px`).toEqual(Array(8).fill(true));
+    expect(row.clearOfNotice, `Offline notice clear of both toolbars at ${width}px`).toBe(true);
   }
 });
 

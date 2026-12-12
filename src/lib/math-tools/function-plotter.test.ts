@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { DEFAULT_FUNCTION_PLOT, compileFunctionExpression, createFunctionPlotAsset, functionPlotConfigurationFromMetadata } from "./function-plotter";
+import { DEFAULT_FUNCTION_PLOT, compileFunctionExpression, createFunctionPlotAsset, formatGraphExpression, functionPlotConfigurationFromMetadata } from "./function-plotter";
 
 describe("safe local function plotter", () => {
   it("evaluates documented arithmetic, constants, powers, and functions", () => {
@@ -16,9 +16,122 @@ describe("safe local function plotter", () => {
     ["unknown(x)", /Unknown/],
     ["sin x", /parentheses/],
     ["x +", /ended unexpectedly/],
-    ["2x", /Unexpected token/],
+    ["2 3", /Unexpected token/],
+    ["1.2.3", /Unexpected token/],
+    ["x.name", /property|Unsupported/],
+    ["constructor(x)", /Assignments/],
+    ["1e999", /invalid number/],
+    ["x.5", /Unexpected token/],
+    ["x²³", /superscript|Unsupported/],
+    ["2(x)".repeat(40), /160 characters/],
   ])("rejects code and unsupported syntax", (source, message) => {
     expect(() => compileFunctionExpression(source)).toThrow(message);
+  });
+
+  it.each([
+    ["-x^2", 3, -9],
+    ["(-x)^2", -3, 9],
+    ["2^-3", 0, 0.125],
+    ["-2^-2^2", 0, -1 / 16],
+    ["2x + 0.5", 2, 4.5],
+    ["−x² + 4", 3, -5],
+    ["−.5(x + 1)(x − 1)", 3, -4],
+    ["2sin(π ÷ 2) × x³", -2, -16],
+    ["3 · (x + 2)", 2, 12],
+    ["2e-3x", 5, 0.01],
+    ["x(x + 1)", 2, 6],
+    ["log(100) + ln(e)", 0, 3],
+    ["2x³ − 4x² + 2x", -2, -36],
+    ["x^20+pi/2", 1, 1 + Math.PI / 2],
+    ["x^2E-1", 2, 2 ** 0.2],
+    ["x^3E+1", 2, 2 ** 30],
+    ["πx", 2, 2 * Math.PI],
+  ] as const)("parses classroom notation %s and reopens it unambiguously", (source, x, expected) => {
+    const { evaluator, expression } = compileFunctionExpression(source);
+    expect(evaluator(x)).toBeCloseTo(expected, 12);
+    expect(compileFunctionExpression(expression).evaluator(x)).toBeCloseTo(expected, 12);
+    expect(compileFunctionExpression(formatGraphExpression(expression)).expression).toBe(expression);
+  });
+
+  it("draws a numbered, equal-scale classroom parabola with independently hideable guides", () => {
+    const window = { ...DEFAULT_FUNCTION_PLOT, expression: "−x² + 4", xMin: -4, xMax: 4, yMin: -2, yMax: 6 };
+    const plot = createFunctionPlotAsset(window);
+    const svg = new DOMParser().parseFromString(plot.asset.svg, "image/svg+xml");
+    const coordinate = (selector: string, attr: string) => Number(svg.querySelector(selector)!.getAttribute(attr));
+    expect(plot.metadata).toMatchObject({ expression: "-x^2+4", parserVersion: 2, showNumbers: true });
+    const leftRoot = coordinate('[data-grid-x="-2"]', "x1");
+    const rightRoot = coordinate('[data-grid-x="2"]', "x1");
+    const vertex = coordinate('[data-grid-y="4"]', "y1");
+    const axis = coordinate('[data-grid-y="0"]', "y1");
+    expect(rightRoot - leftRoot).toBeCloseTo(axis - vertex, 5);
+    const path = svg.querySelector('[data-part="function"]')!.getAttribute("d");
+    for (const [x, y] of [[leftRoot, axis], [rightRoot, axis], [(leftRoot + rightRoot) / 2, vertex]]) {
+      expect(path).toContain(`${x.toFixed(2)} ${y.toFixed(2)}`);
+    }
+    expect(svg.querySelectorAll("[data-number-axis]")).toHaveLength(17);
+    // Students need to be able to read the intercepts underneath a steep curve.
+    expect(coordinate('[data-number-axis="x"][data-value="-2"]', "x")).toBeGreaterThan(leftRoot + 6);
+    expect(coordinate('[data-number-axis="x"][data-value="2"]', "x")).toBeLessThan(rightRoot - 4);
+    expect(coordinate('[data-number-axis="y"][data-value="4"]', "y")).toBeLessThan(vertex - 1);
+    const hidden = createFunctionPlotAsset({ ...window, showGrid: false, showAxes: false, showNumbers: false });
+    expect(hidden.asset.svg).not.toMatch(/data-(grid-|axis=|number-axis)/);
+    expect(hidden.asset.svg).toContain(`d="${path}"`);
+  });
+
+  it("breaks the curve at poles between samples without losing steep continuous crossings", () => {
+    const path = (expression: string) => {
+      const { asset } = createFunctionPlotAsset({ ...DEFAULT_FUNCTION_PLOT, expression });
+      return new DOMParser().parseFromString(asset.svg, "image/svg+xml").querySelector('[data-part="function"]')!.getAttribute("d")!;
+    };
+    for (const expression of ["1/(40*x-1)", "1/(40*x-0.8)", "0.01*tan(x)", "(x-1/3)/abs(x-1/3)", "(x-0.01)/abs(x-0.01)"]) {
+      const curve = path(expression);
+      expect(curve.match(/M /g)?.length, expression).toBeGreaterThan(1);
+      expect(curve).not.toMatch(/NaN|Infinity/);
+    }
+    // A plateau jumping out of the window has no vertical tail to draw.
+    for (const jump of ["10+10*(x-1/3)/abs(x-1/3)", "10+2*abs(x-1/3)/(x-1/3)"]) {
+      const ys = path(jump).split(" ").filter((_, index) => index % 3 === 2);
+      expect(new Set(ys).size).toBe(1);
+    }
+    // At x = 1/3 the rising branch ends at -9 2/3. The next branch
+    // lies wholly above the window, even though every probe increases.
+    const slopedJump = "x+10*(x-1/3)/abs(x-1/3)";
+    for (const expression of [slopedJump, `-(${slopedJump})`]) {
+      const ys = path(expression).split(" ").filter((_, index) => index % 3 === 2).map(Number);
+      if (expression === slopedJump) expect(Math.min(...ys)).toBeCloseTo(476.67, 1);
+      else expect(Math.max(...ys)).toBeCloseTo(51.33, 1);
+    }
+    const steepLine = path("1000*(x-0.025)");
+    expect(steepLine.match(/M /g)).toHaveLength(1);
+    expect(steepLine).toContain("L ");
+  });
+
+  it.each([
+    ["ln(x)", -10], ["log(x)", -10], ["log(x)", -20], ["0.5*log(x)", -10], ["0.1*ln(x+1)", -10],
+  ] as const)("traces %s down to the lower edge %s of the visible window", (expression, yMin) => {
+    const { asset } = createFunctionPlotAsset({ ...DEFAULT_FUNCTION_PLOT, expression, yMin, yMax: -yMin });
+    const svg = new DOMParser().parseFromString(asset.svg, "image/svg+xml");
+    const bottom = Number(svg.querySelector(`[data-grid-y="${yMin}"]`)!.getAttribute("y1"));
+    const path = svg.querySelector('[data-part="function"]')!.getAttribute("d")!;
+    expect(Number(path.split(" ")[2])).toBeCloseTo(bottom, 1);
+    expect(path.match(/M /g)).toHaveLength(1);
+  });
+
+  it("moves tick numbers above a shallow graph running through the usual label row", () => {
+    for (const expression of ["-0.5", "0.01*x - 0.5"]) {
+      const { asset } = createFunctionPlotAsset({ ...DEFAULT_FUNCTION_PLOT, expression });
+      const svg = new DOMParser().parseFromString(asset.svg, "image/svg+xml");
+      const axis = Number(svg.querySelector('[data-grid-y="0"]')!.getAttribute("y1"));
+      const numbers = svg.querySelectorAll('[data-number-axis="x"]');
+      expect(numbers).toHaveLength(11);
+      for (const number of numbers) expect(Number(number.getAttribute("y"))).toBeLessThan(axis);
+    }
+  });
+
+  it("asks for a closer window instead of rendering unresolved oscillations as a horizontal line", () => {
+    expect(() => createFunctionPlotAsset({
+      ...DEFAULT_FUNCTION_PLOT, xMin: -50, xMax: 50, expression: "sin(8π×x)",
+    })).toThrow(/smaller x range/);
   });
 
   it("plots deterministic linear, quadratic, trigonometric, and discontinuous functions", () => {
@@ -28,7 +141,7 @@ describe("safe local function plotter", () => {
       expect(plot.asset.svg).toContain('data-part="function"');
       expect(plot.metadata.expression).toBe(expression);
       expect(plot.metadata.sampleCount).toBe(401);
-      expect(plot.metadata).toMatchObject({ plotStrokeColor: "#d63c54", plotStrokeWidth: 2.8 });
+      expect(plot.metadata).toMatchObject({ plotStrokeColor: "#2457d6", plotStrokeWidth: 2.8 });
     }
     const rationalPath = new DOMParser().parseFromString(createFunctionPlotAsset({ ...DEFAULT_FUNCTION_PLOT, expression: "1/x" }).asset.svg, "image/svg+xml").querySelector('[data-part="function"]')?.getAttribute("d") || "";
     expect((rationalPath.match(/M /g) || []).length).toBeGreaterThan(1);
@@ -40,5 +153,7 @@ describe("safe local function plotter", () => {
     expect(() => createFunctionPlotAsset({ ...DEFAULT_FUNCTION_PLOT, xMin: 5, xMax: 5 })).toThrow(/minimum/);
     expect(() => createFunctionPlotAsset({ ...DEFAULT_FUNCTION_PLOT, xMin: -100, xMax: 100 })).toThrow(/100 units/);
     expect(() => createFunctionPlotAsset({ ...DEFAULT_FUNCTION_PLOT, expression: "sqrt(-1)" })).toThrow(/no visible/);
+    expect(() => createFunctionPlotAsset({ ...DEFAULT_FUNCTION_PLOT, xMin: 101, xMax: 103 })).toThrow(/100/);
+    expect(() => createFunctionPlotAsset({ ...DEFAULT_FUNCTION_PLOT, yMin: 0, yMax: 1e-20 })).toThrow(/span/);
   });
 });
