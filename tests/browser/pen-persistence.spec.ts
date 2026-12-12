@@ -110,17 +110,22 @@ test("defers active pen serialization and preserves pressure through undo, zoom 
   const project = JSON.parse(strFromU8(unzipSync(bytes)["project.json"])) as InkProject;
   const archivedInk = project.scenes[project.activeSceneId].elements.find(element => element.type === "freedraw");
   expect(archivedInk && content(archivedInk)).toEqual(content(stroke));
+  const title = page.getByRole("textbox", { name: "Project title" });
+  const importedTitle = `${await title.inputValue()} (copy)`;
   await page.getByLabel("Open project file").setInputFiles({
     name: "pen-round-trip.patterdraw", mimeType: "application/vnd.patterdraw+zip", buffer: bytes,
   });
   const confirmation = page.getByRole("dialog", { name: "Open another project?", exact: true });
-  if (await confirmation.isVisible()) {
-    await confirmation.getByRole("button", { name: "Open without downloading", exact: true }).click();
-  }
-  await expect.poll(async () => (await savedInk(page)).length).toBe(1);
+  await confirmation.getByRole("button", { name: "Open without downloading", exact: true }).click();
+  // The original board already has one stroke. Wait for the imported copy,
+  // so a reload cannot interrupt the temporary blank used to park the board.
+  await expect(title).toHaveValue(importedTitle);
+  await expect(page.locator(".busy-overlay")).toHaveCount(0);
+  await expect.poll(async () => (await savedInk(page)).map(content)).toEqual([content(stroke)]);
   await page.reload();
   await expect(page.locator(".editor-host .excalidraw")).toBeVisible();
-  expect(content((await savedInk(page))[0])).toEqual(content(stroke));
+  await expect(title).toHaveValue(importedTitle);
+  expect((await savedInk(page)).map(content)).toEqual([content(stroke)]);
 });
 
 test("captures active freehand ink when the page becomes hidden", async ({ page }) => {
