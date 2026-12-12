@@ -9514,6 +9514,9 @@ test("inserts and persists a Letter-calibrated ruler from Math tools", async ({ 
   expect(desktopProtractorBox?.width).toBeCloseTo(desktopRulerBox?.width || 0, 0);
 
   await page.setViewportSize({ width: 390, height: 844 });
+  // Wait for the panel to finish docking before measuring cards in it.
+  // Otherwise the two reads can straddle the desktop-to-phone resize.
+  await expect(dialog).toHaveCSS("width", "390px");
   const mobileDialogBox = await dialog.boundingBox();
   const mobileRulerBox = await rulerButton.boundingBox();
   const mobileProtractorBox = await protractorButton.boundingBox();
