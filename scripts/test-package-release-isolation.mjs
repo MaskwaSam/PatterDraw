@@ -14,11 +14,22 @@ const sourceReleaseScript = path.join(scriptRoot, "package-release.mjs");
 const sourceReadinessScript = path.join(scriptRoot, "release-readiness.mjs");
 
 async function run(command, args, options = {}) {
-  return execFile(command, args, { encoding: "utf8", ...options });
+  // A stalled lock probe must let the parent reach cleanup before the child
+  // stops waiting for its next signal. The full fixture builds opt into more.
+  return execFile(command, args, { encoding: "utf8", timeout: 30_000, ...options });
 }
 
-async function waitForFile(filePath) {
-  for (let attempt = 0; attempt < 200; attempt += 1) {
+async function waitForFile(filePath, build) {
+  // The first signal follows a clean npm ci, which can take several seconds.
+  // Surface a failed child directly instead of hiding it behind a timeout.
+  let earlyExit;
+  void build.then(
+    () => { earlyExit = new Error(`Build stopped before ${path.basename(filePath)}.`); },
+    (error) => { earlyExit = error; },
+  );
+  const deadline = Date.now() + 30_000;
+  while (Date.now() < deadline) {
+    if (earlyExit) throw earlyExit;
     try {
       await stat(filePath);
       return;
@@ -27,7 +38,7 @@ async function waitForFile(filePath) {
     }
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
-  throw new Error("Timed out waiting for the isolated fixture build to start.");
+  throw new Error(`Timed out waiting for isolated build signal ${path.basename(filePath)}.`);
 }
 
 const fixtureParent = await mkdtemp(path.join(tmpdir(), "patterdraw-release-isolation-"));
@@ -39,6 +50,25 @@ const readDonePath = path.join(fixtureParent, "read-done");
 const allowFinishPath = path.join(fixtureParent, "allow-finish");
 const safeSource = "committed source\n";
 const safeDependency = "committed dependency\n";
+let activeBuild;
+
+function startFixtureBuild(args) {
+  const build = run(process.execPath, args, {
+    cwd: fixtureRoot,
+    timeout: 120_000,
+    env: {
+      ...process.env,
+      PATTERDRAW_ISOLATION_ALLOW_FINISH: allowFinishPath,
+      PATTERDRAW_ISOLATION_ALLOW_READ: allowReadPath,
+      PATTERDRAW_ISOLATION_READ_DONE: readDonePath,
+      PATTERDRAW_ISOLATION_READY: readyPath,
+    },
+  });
+  activeBuild = build;
+  const finished = () => { activeBuild = undefined; };
+  void build.then(finished, finished);
+  return build;
+}
 
 try {
   await mkdir(path.join(fixtureRoot, "scripts"), { recursive: true });
@@ -83,7 +113,8 @@ try {
     `import { copyFile, cp, mkdir, readFile, writeFile } from "node:fs/promises";
 
 async function waitForSignal(filePath) {
-  while (true) {
+  const deadline = Date.now() + 45_000;
+  while (Date.now() < deadline) {
     try {
       await readFile(filePath);
       return;
@@ -92,6 +123,7 @@ async function waitForSignal(filePath) {
     }
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
+  throw new Error("Timed out waiting for parent test signal " + filePath);
 }
 
 await writeFile(process.env.PATTERDRAW_ISOLATION_READY, "ready\\n");
@@ -128,21 +160,8 @@ await copyFile("THIRD_PARTY_NOTICES.md", "dist/licenses/THIRD_PARTY_NOTICES.md")
     : ["--allow-toolchain-mismatch-development"];
   const packagingArguments = ["scripts/package-release.mjs", "--build", ...developmentOverrides];
 
-  const packaging = run(
-    process.execPath,
-    packagingArguments,
-    {
-      cwd: fixtureRoot,
-      env: {
-        ...process.env,
-        PATTERDRAW_ISOLATION_ALLOW_FINISH: allowFinishPath,
-        PATTERDRAW_ISOLATION_ALLOW_READ: allowReadPath,
-        PATTERDRAW_ISOLATION_READ_DONE: readDonePath,
-        PATTERDRAW_ISOLATION_READY: readyPath,
-      },
-    },
-  );
-  await waitForFile(readyPath);
+  const packaging = startFixtureBuild(packagingArguments);
+  await waitForFile(readyPath, packaging);
   try {
     await run(process.execPath, packagingArguments, { cwd: fixtureRoot });
     throw new Error("A concurrent release command unexpectedly acquired the release lock.");
@@ -155,7 +174,7 @@ await copyFile("THIRD_PARTY_NOTICES.md", "dist/licenses/THIRD_PARTY_NOTICES.md")
   const installedDependency = path.join(fixtureRoot, "node_modules", "fixture-dependency", "value.txt");
   await writeFile(installedDependency, "transient dependency bytes\n");
   await writeFile(allowReadPath, "read now\n");
-  await waitForFile(readDonePath);
+  await waitForFile(readDonePath, packaging);
   await writeFile(path.join(fixtureRoot, "source.txt"), safeSource);
   await writeFile(installedDependency, safeDependency);
   await writeFile(allowFinishPath, "finish now\n");
@@ -202,28 +221,15 @@ await copyFile("THIRD_PARTY_NOTICES.md", "dist/licenses/THIRD_PARTY_NOTICES.md")
     readDonePath,
     allowFinishPath,
   ].map((filePath) => rm(filePath, { force: true })));
-  const racingPackage = run(
-    process.execPath,
-    packagingArguments,
-    {
-      cwd: fixtureRoot,
-      env: {
-        ...process.env,
-        PATTERDRAW_ISOLATION_ALLOW_FINISH: allowFinishPath,
-        PATTERDRAW_ISOLATION_ALLOW_READ: allowReadPath,
-        PATTERDRAW_ISOLATION_READ_DONE: readDonePath,
-        PATTERDRAW_ISOLATION_READY: readyPath,
-      },
-    },
-  );
-  await waitForFile(readyPath);
+  const racingPackage = startFixtureBuild(packagingArguments);
+  await waitForFile(readyPath, racingPackage);
   const remoteHead = (await run("git", ["rev-parse", "HEAD"], { cwd: fixtureRoot })).stdout.trim();
   const remoteParent = (await run("git", ["rev-parse", "HEAD^"], { cwd: fixtureRoot })).stdout.trim();
   await run("git", ["--git-dir", fixtureRemote, "update-ref", "refs/heads/main", remoteParent], {
     cwd: fixtureRoot,
   });
   await writeFile(allowReadPath, "read now\n");
-  await waitForFile(readDonePath);
+  await waitForFile(readDonePath, racingPackage);
   await writeFile(allowFinishPath, "finish now\n");
   try {
     await racingPackage;
@@ -246,5 +252,15 @@ await copyFile("THIRD_PARTY_NOTICES.md", "dist/licenses/THIRD_PARTY_NOTICES.md")
   });
   console.log("Immutable release source isolation check passed.");
 } finally {
+  // A failed assertion or slow startup can leave the fixture waiting on us.
+  // Release both gates and wait for the child before removing its workspace.
+  const pending = activeBuild;
+  if (pending) {
+    await Promise.allSettled([
+      writeFile(allowReadPath, "cleanup\n"),
+      writeFile(allowFinishPath, "cleanup\n"),
+      pending,
+    ]);
+  }
   await rm(fixtureParent, { force: true, recursive: true });
 }
