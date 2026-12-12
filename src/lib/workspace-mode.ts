@@ -13,7 +13,10 @@ export function boardSceneId(project: ClassroomProject): SceneId | null {
   return Object.values(project.scenes).find((scene) => !scene.pdfPage)?.id || null;
 }
 
-export function projectForBoardStartup(project: ClassroomProject): ClassroomProject {
+export function projectForBoardStartup(project: ClassroomProject, rememberPdfPage = false): ClassroomProject {
+  if (rememberPdfPage && project.scenes[project.activeSceneId]?.pdfPage) {
+    project = { ...project, lastPdfSceneId: project.activeSceneId };
+  }
   const targetSceneId = boardSceneId(project);
   if (targetSceneId) {
     return targetSceneId === project.activeSceneId

@@ -93,10 +93,13 @@ vi.mock("idb-keyval", () => ({
 
 import {
   AUTOSAVE_REVISION_KEY,
+  AutosaveConflictError,
   autosaveManifestHash,
   loadAutosave,
   saveAutosave,
+  type UnreadableAutosaveTarget,
 } from "./persistence";
+import { CLASS_BLOCKS_KEY } from "./class-blocks";
 
 const PROJECT_KEY = "patterdraw:autosave:project:v1";
 let originalLocks: LockManager | undefined;
@@ -122,6 +125,40 @@ describe("no-Web-Locks autosave load race", () => {
       configurable: true,
       value: originalLocks,
     });
+  });
+
+  it("binds explicit class recovery to the exact failed load, including its revision", async () => {
+    const damaged = createBlankProject();
+    damaged.pdfDocuments.missing = {
+      id: "missing", name: "lost.pdf", byteLength: 7, pageCount: 1,
+      archivePath: "documents/missing.pdf", mimeType: "application/pdf",
+    };
+    const revision = {
+      schemaVersion: 1, writerId: "other", sequence: 1,
+      manifestHash: autosaveManifestHash(damaged), revision: "damaged",
+    };
+    const assignments = { B1: damaged.id, B3: "unrelated-third-period" };
+    mocks.committed.set(PROJECT_KEY, damaged);
+    mocks.committed.set(AUTOSAVE_REVISION_KEY, revision);
+    mocks.committed.set(CLASS_BLOCKS_KEY, assignments);
+    mocks.get.mockImplementation(async (key: string) => mocks.committed.get(key));
+    let unreadableTarget: UnreadableAutosaveTarget | undefined;
+    await expect(loadAutosave({ onUnreadable: (target) => { unreadableTarget = target; } }))
+      .rejects.toThrow("missing PDF data");
+    expect(unreadableTarget).toEqual({
+      projectId: damaged.id, revision: "damaged", manifestHash: revision.manifestHash,
+    });
+    const replacement = createBlankProject();
+    mocks.committed.set(AUTOSAVE_REVISION_KEY, { ...revision, revision: "newer" });
+    await expect(saveAutosave(replacement, {}, { forceOverwrite: true, unreadableTarget }))
+      .rejects.toBeInstanceOf(AutosaveConflictError);
+    expect(mocks.committed.get(PROJECT_KEY)).toBe(damaged);
+    expect(mocks.committed.get(CLASS_BLOCKS_KEY)).toEqual(assignments);
+    mocks.committed.set(AUTOSAVE_REVISION_KEY, revision);
+    const commit = await saveAutosave(replacement, {}, { forceOverwrite: true, unreadableTarget });
+    expect(commit.recoveredBlock).toBe("B1");
+    expect(mocks.committed.get(CLASS_BLOCKS_KEY)).toEqual({ ...assignments, B1: replacement.id });
+    expect(mocks.committed.get(PROJECT_KEY)).toMatchObject({ id: replacement.id });
   });
 
   it("retries a superseded migration and bases the next save on the newer tab", async () => {

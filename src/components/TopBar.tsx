@@ -17,7 +17,7 @@ import {
   SizePositionIcon,
   SlidesIcon,
 } from "./Icons";
-import { SettingsMenu } from "./SettingsMenu";
+import { SettingsMenu, type SettingsMenuProps } from "./SettingsMenu";
 import type {
   FeaturePreferenceKey,
   FeaturePreferences,
@@ -29,7 +29,7 @@ import type {
   PdfPreferences,
 } from "../lib/pdf/pdf-preferences";
 
-interface TopBarProps {
+interface TopBarProps extends Pick<SettingsMenuProps, "activeClassBlock" | "onOpenClassBlock"> {
   placement?: "top" | "bottom";
   statusControls?: ReactNode;
   title: string;
@@ -257,6 +257,8 @@ export function TopBar({
   onThemePreferenceChange,
   onOpenShortcutHelp,
   onOpenRecentProjects,
+  activeClassBlock,
+  onOpenClassBlock,
   onOpenRecoveryHistory,
   recoveryHistoryCount,
   onRestoreFeaturePreferences,
@@ -299,6 +301,8 @@ export function TopBar({
           onThemePreferenceChange={onThemePreferenceChange}
           onOpenShortcutHelp={onOpenShortcutHelp}
           onOpenRecentProjects={onOpenRecentProjects}
+          activeClassBlock={activeClassBlock}
+          onOpenClassBlock={onOpenClassBlock}
           onOpenRecoveryHistory={onOpenRecoveryHistory}
           recoveryHistoryCount={recoveryHistoryCount}
           onRestorePdfDefaults={onRestorePdfPreferences}

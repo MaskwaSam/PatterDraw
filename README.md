@@ -17,6 +17,7 @@ This repository is intentionally independent from PolyPad. Nothing here patches 
 - Offline, no-AI Mermaid diagrams with explicit **Preview** and **Insert** actions. Flowchart, sequence, class, ER, and state diagrams become editable Excalidraw objects and can be reopened from a selected diagram.
 - Default-off experimental **3D GeoGon** tool workspace, bundled and integrity-pinned locally. Enable experimental Math Tools, build in the controlled dialog, then choose **Insert into PatterDraw** to add a sanitized vector image. Copy/paste and dropped GeoGon PNG/SVG files remain supported. Inserted views are ordinary local images included in autosave and `.patterdraw` backups; live board embeds remain disabled.
 - Browser autosave plus portable `.patterdraw` project files containing scene data and original PDF bytes. Existing `.canvasclassroom` files remain supported for import.
+- **Settings → Class blocks** opens B1, B2, B3 or B4 in one click. Each class starts with a blank board. Open a PDF inside the selected block and return to its own board, annotations and last PDF page later. The highlighted button shows the active class, even if you rename the project.
 - One project can hold up to 256 MiB of scene data and original PDFs. Recovery history has a separate 512 MiB allowance, and the Personal and Screenshot Libraries share 128 MiB. These limits use space as work is saved. Available disk space and the browser's quota can limit a save sooner.
 - One-click **Export all** downloads every object on the current board as a shareable PNG, including off-screen and off-page content. Editable Excalidraw scene data is embedded when the receiving image workflow preserves PNG metadata.
 - A device-wide, locally persisted Excalidraw library supports adding and reusing canvas objects plus importing and exporting standard `.excalidrawlib` files without enabling public-library browsing or publishing.
@@ -35,6 +36,14 @@ This repository is intentionally independent from PolyPad. Nothing here patches 
 - Source tests for import safety, project round trips, LaTeX validation, full-board export sizing, slide ordering, PDF page ordering, reordered PDF export, PowerPoint deck structure, and expanded PDF bounds.
 
 The Moodle activity is designed but not yet implemented. See [the Moodle boundary](moodle/mod_patterdraw/README.md) and [roadmap](docs/ROADMAP.md).
+
+## Switch classes
+
+1. Choose a block at the top of **Settings**. PatterDraw saves the lesson you leave in **Recent Projects** and opens the class on this browser and device. An untouched, unassigned blank board is skipped.
+2. Use **Open** to load that class’s PDF. Switch between **Board** and **PDF** as you teach. Selecting the current block again just closes Settings. Opening a new PDF replaces the previous PDF in this class. If you annotated it, PatterDraw saves a copy in **Recovery history** first.
+3. Choose another block when the period ends. If saving fails, the current workspace stays open. Download a backup before closing the tab.
+
+Use **Save** in each class for a separate portable `.patterdraw` backup. Class shortcuts stay in this browser. Opening a project file creates or opens an independent lesson. **Settings → Recent Projects** lists inactive classes and other lessons. Removing a class there requires confirmation and resets only that shortcut.
 
 ## Record a lesson with OBS
 

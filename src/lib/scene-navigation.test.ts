@@ -30,6 +30,20 @@ function editedCalendar(): NonNullable<ClassroomProject["projectCalendar"]> {
 }
 
 describe("scene navigation publication", () => {
+  it("remembers the page a class left without changing ordinary board navigation", () => {
+    const project = threePageProject();
+    const board = project.activeSceneId;
+    project.scenes["page-two"].pdfPage = {
+      documentId: "pdf", pageIndex: 1, width: 612, height: 792, rotation: 0, backgroundElementId: "bg",
+    };
+    project.activeSceneId = "page-two";
+    const returned = createSceneNavigationProjectUpdate(board, true)(project)!;
+    expect(returned.activeSceneId).toBe(board);
+    expect(returned.lastPdfSceneId).toBe("page-two");
+    expect(createSceneNavigationProjectUpdate(board)(project)?.lastPdfSceneId).toBeUndefined();
+    expect(project.activeSceneId).toBe("page-two");
+  });
+
   it("reuses each input's result across A/B/A replay, with a separate cache for each intent", () => {
     const first = threePageProject();
     const second = { ...first, title: "Concurrent title" };

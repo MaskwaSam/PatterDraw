@@ -55,6 +55,7 @@ describe("normal PDF replacement", () => {
       title: "Kept slide",
     }];
     project.activeSceneId = "oldPage";
+    project.lastPdfSceneId = "oldPage";
 
     const replacement = replaceProjectPdf(
       project,
@@ -70,6 +71,7 @@ describe("normal PDF replacement", () => {
     expect(replacement.pdfDocuments).toEqual({ newPdf: source("newPdf", 1) });
     expect(replacement.pdfPageOrder).toEqual(["newPage"]);
     expect(replacement.activeSceneId).toBe("newPage");
+    expect(replacement.lastPdfSceneId).toBeUndefined();
     expect(replacement.scenes.newPage.pdfPage?.pageIndex).toBe(3);
   });
 

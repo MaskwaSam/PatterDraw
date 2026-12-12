@@ -274,6 +274,41 @@ test.beforeEach(async ({ page }) => {
   await acknowledgeLocalReadinessAdvisory(page);
 });
 
+test("class blocks fit one Settings row and reopen independent lessons after reload", async ({ page }, testInfo) => {
+  const trigger = page.getByRole("button", { name: "Settings", exact: true });
+  const dialog = page.getByRole("dialog", { name: "Settings", exact: true });
+  const buttons = dialog.getByRole("group", { name: "Class blocks" }).getByRole("button");
+  const title = page.getByRole("textbox", { name: "Project title" });
+  const choose = async (block: string, projectTitle = block) => {
+    await dialog.getByRole("button", { name: block, exact: true }).click();
+    await expect(dialog).toBeHidden();
+    await expect(title).toHaveValue(projectTitle);
+    await expect(page.getByTestId("scene-hydration-input-guard")).toHaveCount(0);
+  };
+  await trigger.click();
+  await expect(buttons).toHaveText(["B1", "B2", "B3", "B4"]);
+  const bounds = await buttons.evaluateAll((items) => items.map((item) => {
+    const { top, left, right, height } = item.getBoundingClientRect();
+    return { top, left, right, height, fits: left >= 0 && right <= innerWidth && top >= 0 && top + height <= innerHeight };
+  }));
+  expect(bounds.every((box) => box.fits && box.top === bounds[0].top && box.height >= 42)).toBe(true);
+  expect(bounds.slice(1).every((box, index) => box.left > bounds[index].right)).toBe(true);
+  await choose("B1");
+  await title.fill("Algebra");
+  await trigger.click();
+  await choose("B2");
+  await page.reload();
+  await expect(title).toHaveValue("B2");
+  await trigger.click();
+  await expect(dialog.getByRole("button", { pressed: true })).toHaveText("B2");
+  await dialog.screenshot({ path: testInfo.outputPath("settings-class-blocks.png") });
+  await choose("B1", "Algebra");
+  await trigger.click();
+  await expect(dialog.getByRole("button", { pressed: true })).toHaveText("B1");
+  await choose("B1", "Algebra");
+  await expect(trigger).toBeFocused();
+});
+
 test("clears the main board safely in the packaged app", async ({ page }, testInfo) => {
   await addText(page, "Keep this lesson recoverable");
   await expect.poll(async () => liveElements(await autosavedProject(page)).some((element) => (

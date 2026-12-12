@@ -90,6 +90,23 @@ button { color: inherit; }
 .settings-heading > span { flex: 0 0 auto; padding-top: 2px; color: #718097; font-size: 9px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; }
 .settings-group { padding: 11px 0 5px; border-top: 1px solid #e4e8ee; }
 .settings-group h3 { margin: 0 0 4px; color: #687287; font-size: 10px; font-weight: 750; letter-spacing: .07em; text-transform: uppercase; }
+.settings-class-blocks { padding-bottom: 12px; }
+.settings-class-blocks h3 { margin-bottom: 8px; }
+.class-block-buttons { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
+.class-block-buttons button {
+  min-height: 42px;
+  padding: 0;
+  border: 1px solid #ccd5e4;
+  border-radius: 7px;
+  background: var(--panel);
+  color: inherit;
+  font-size: 14px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.class-block-buttons button:hover { border-color: var(--accent); background: var(--accent-soft); }
+.class-block-buttons button[aria-pressed="true"] { color: white; border-color: #2859c5; background: #2859c5; }
+.class-block-buttons button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .settings-toggle {
   min-height: 48px;
   display: flex;
@@ -3148,6 +3165,8 @@ body:has(.app-shell:fullscreen.is-obs-capture-enabled) #patterdraw-offline-app-s
 .app-shell[data-theme="dark"] .settings-group,
 .app-shell[data-theme="dark"] .settings-footer { border-color: var(--border); }
 .app-shell[data-theme="dark"] .settings-group h3 { color: #b9c5d7; }
+.app-shell[data-theme="dark"] .class-block-buttons button:not(:hover) { border-color: #52617a; }
+.app-shell[data-theme="dark"] .class-block-buttons button[aria-pressed="true"] { border-color: var(--accent); background: #395fb5; }
 .app-shell[data-theme="dark"] .settings-trigger { color: #d2dced; }
 .app-shell[data-theme="dark"] .save-state { color: #b9c5d7; }
 .app-shell[data-theme="dark"] .topbar-menu.is-open .topbar-menu-trigger {
@@ -3580,6 +3599,8 @@ body:has(.app-shell:fullscreen.is-obs-capture-enabled) #patterdraw-offline-app-s
   .workspace-toggle { flex: 1 1 0; justify-content: center; }
   .brand-mark { display: none; }
   .settings-trigger { width: 28px; height: 28px; }
+  /* The open Settings menu must sit above the phone's PDF and slide drawers. */
+  .topbar:has(.settings-menu.is-open) { z-index: 46; }
   .settings-popover { max-height: calc(100dvh - 60px); }
   .document-title { min-width: 54px; padding-inline: 5px; }
   .save-state { font-size: 0; }
@@ -4119,6 +4140,17 @@ body:has(.app-shell:fullscreen.is-obs-capture-enabled) #patterdraw-offline-app-s
     width: 34px;
     padding: 0;
   }
+}
+
+/* The board also has a Clear action. At phone widths, leave room for a
+   two-character class title alongside the file controls and Settings. */
+@media (max-width: 379px) {
+  .app-shell.is-bottom-interface .bottom-interface-bar { column-gap: 0; }
+  .app-shell.is-bottom-interface .bottom-interface-bar .document-title { padding-inline: 1px; }
+  .app-shell.is-bottom-interface.is-board-mode .bottom-interface-bar .file-actions { gap: 1px; }
+  .app-shell.is-bottom-interface.is-board-mode .bottom-interface-bar .file-actions > .topbar-action,
+  .app-shell.is-bottom-interface.is-board-mode .bottom-interface-bar .topbar-menu > .topbar-menu-trigger,
+  .app-shell.is-bottom-interface.is-board-mode .bottom-interface-bar .export-split > button:first-child { width: 34px; }
 }
 
 @media (max-width: 359px) {

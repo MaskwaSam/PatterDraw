@@ -57,6 +57,7 @@ export function RecentProjectsDialog({
                 <span className="recovery-history-entry-copy">
                   <strong>{entry.title}</strong>
                   <span>
+                    {entry.classBlock ? `${entry.classBlock} · ` : ""}
                     {entry.pdfPageCount ? `${entry.pdfPageCount} PDF pages · ` : ""}
                     {new Date(entry.leftAt).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}
                   </span>

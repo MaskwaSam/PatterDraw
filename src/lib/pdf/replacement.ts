@@ -24,6 +24,7 @@ export function projectForPdfReplacement(project: ClassroomProject): ClassroomPr
   return {
     ...project,
     activeSceneId,
+    lastPdfSceneId: undefined,
     scenes,
     slideOrder: project.slideOrder.filter((slide) => Boolean(scenes[slide.sceneId])),
     pdfPageOrder: [],

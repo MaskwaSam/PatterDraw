@@ -72,6 +72,8 @@ export interface ClassroomProject {
   createdAt: string;
   updatedAt: string;
   activeSceneId: SceneId;
+  /** Page to return to when a class is left on its board. */
+  lastPdfSceneId?: SceneId;
   scenes: Record<SceneId, SerializedScene>;
   slideOrder: ClassroomSlide[];
   /** Wrapper-owned frame visibility preference. Optional only for legacy v1 project files. */

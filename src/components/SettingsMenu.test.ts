@@ -25,7 +25,40 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-describe("SettingsMenu PDF preferences", () => {
+describe("SettingsMenu", () => {
+  it("puts class shortcuts first, shows the active block and dismisses on one click", () => {
+    const onOpenClassBlock = vi.fn();
+    const container = document.createElement("div");
+    document.body.append(container);
+    const root = createRoot(container);
+    roots.push(root);
+    act(() => root.render(createElement(SettingsMenu, {
+      preferences: { ...DEFAULT_FEATURE_PREFERENCES },
+      themePreference: "light",
+      onPreferenceChange: vi.fn(),
+      onThemePreferenceChange: vi.fn(),
+      onOpenShortcutHelp: vi.fn(),
+      onOpenRecentProjects: vi.fn(),
+      onOpenClassBlock,
+      activeClassBlock: "B2",
+      onRestoreDefaults: vi.fn(),
+    })));
+    const trigger = container.querySelector<HTMLButtonElement>('button[aria-label="Settings"]')!;
+    act(() => trigger.click());
+    const buttons = () => [...container.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')];
+    expect(buttons().slice(0, 4).map((button) => button.textContent)).toEqual(["B1", "B2", "B3", "B4"]);
+    expect(buttons().filter((button) => button.getAttribute("aria-pressed") === "true")
+      .map((button) => button.textContent)).toEqual(["B2"]);
+    expect(buttons()[4].textContent).toContain("Recent Projects");
+    act(() => buttons()[1].click());
+    expect(onOpenClassBlock).not.toHaveBeenCalled();
+    expect(buttons()).toHaveLength(0);
+    act(() => trigger.click());
+    act(() => buttons()[3].click());
+    expect(onOpenClassBlock).toHaveBeenCalledExactlyOnceWith("B4");
+    expect(buttons()).toHaveLength(0);
+  });
+
   it("exposes the visual fallback as an offer with per-export confirmation", () => {
     const onPdfPreferenceChange = vi.fn();
     const onOpenShortcutHelp = vi.fn();

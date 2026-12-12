@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import * as projectBudget from "./project-budget";
 import { createBlankProject, type ClassroomProject } from "../types";
+import { CLASS_BLOCKS_KEY, parseClassBlocks } from "./class-blocks";
+import { recentProjectEntries, recentProjectKeys, type RecentProjectSummary } from "./recent-projects";
 
 const { createStoreMock, delManyMock, getMock, keysMock, setManyMock } = vi.hoisted(() => ({
   createStoreMock: vi.fn(),
@@ -118,6 +120,92 @@ describe("PatterDraw autosave persistence", () => {
     keysMock.mockReset();
     keysMock.mockResolvedValue([]);
     setManyMock.mockReset();
+  });
+
+  it("keeps class assignments one-to-one and rejects damaged indexes", () => {
+    expect(parseClassBlocks(undefined)).toEqual({});
+    expect(parseClassBlocks({ B2: "lesson-a", B4: "lesson-b" })).toEqual({ B2: "lesson-a", B4: "lesson-b" });
+    for (const value of [null, [], new Map(), "B1", { B5: "a" }, { B3: 4 }, { B4: "" }, { B1: "a", B2: "a" }]) {
+      expect(() => parseClassBlocks(value)).toThrow("Class shortcuts could not be read");
+    }
+  });
+
+  it("assigns a new class and parks the old one in a single transaction, then consumes it by version", async () => {
+    const a = createBlankProject();
+    const b = createBlankProject();
+    const key = "patterdraw:autosave:project:v1";
+    const first = fakeTransactionStore([[key, a], [CLASS_BLOCKS_KEY, { B1: a.id }]]);
+    await commitAutosaveTransaction(first.store, b, {}, new Set(), true, undefined, undefined, undefined,
+      { project: a, pdfBytes: {} }, undefined, "B2");
+    expect(first.committed.get(CLASS_BLOCKS_KEY)).toEqual({ B1: a.id, B2: b.id });
+    expect(first.committed.get(key)).toBe(b);
+    const [summaryKey, projectKey] = recentProjectKeys(a.id);
+    const summary = first.committed.get(summaryKey) as RecentProjectSummary;
+    expect(summary).toMatchObject({ id: a.id, classBlock: "B1" });
+    expect(first.committed.get(projectKey)).toEqual({ project: a, pdfBytes: {} });
+    const stale = fakeTransactionStore([...first.committed]);
+    await expect(commitAutosaveTransaction(stale.store, a, {}, new Set(), true, undefined, undefined, undefined,
+      { project: b, pdfBytes: {} }, { ...summary, version: "old" })).rejects.toThrow("recent project changed");
+    expect(stale.committed).toEqual(first.committed);
+    const next = fakeTransactionStore([...first.committed]);
+    await commitAutosaveTransaction(next.store, a, {}, new Set(), true, undefined, undefined, undefined,
+      { project: b, pdfBytes: {} }, summary);
+    expect(next.committed.get(key)).toBe(a);
+    expect(next.committed.has(summaryKey)).toBe(false);
+    expect(next.committed.has(projectKey)).toBe(false);
+    expect(next.committed.get(recentProjectKeys(b.id)[0])).toMatchObject({ id: b.id, classBlock: "B2" });
+  });
+
+  it("refuses a competing first assignment and a stale tab's forced cross-class save", async () => {
+    const a = createBlankProject();
+    const b = createBlankProject();
+    const entries: [string, unknown][] = [
+      ["patterdraw:autosave:project:v1", b],
+      [CLASS_BLOCKS_KEY, { B1: a.id, B2: b.id }],
+      ...recentProjectEntries({ project: a, pdfBytes: {} }, "B1"),
+    ];
+    const first = fakeTransactionStore(entries);
+    await expect(commitAutosaveTransaction(first.store, createBlankProject(), {}, new Set(), true,
+      undefined, undefined, undefined, { project: b, pdfBytes: {} }, undefined, "B1"))
+      .rejects.toThrow("B1 has changed");
+    expect(first.committed).toEqual(new Map(entries));
+    const force = fakeTransactionStore(entries);
+    await expect(commitAutosaveTransaction(force.store, a, {}, new Set(), true, {
+      writerId: "stale", sequence: 1, revision: null, manifestHash: null, forceOverwrite: true,
+    })).rejects.toThrow("Reload before replacing");
+    expect(force.committed).toEqual(new Map(entries));
+  });
+
+  it("keeps a newer parked copy when a stale tab tries to force an old lesson back into autosave", async () => {
+    const stale = createBlankProject();
+    const newer = { ...stale, title: "Updated in a different tab" };
+    const entries: [string, unknown][] = [
+      ["patterdraw:autosave:project:v1", createBlankProject()],
+      ...recentProjectEntries({ project: newer, pdfBytes: {} }),
+    ];
+    const store = fakeTransactionStore(entries);
+    await expect(commitAutosaveTransaction(store.store, stale, {}, new Set(), true, {
+      writerId: "stale", sequence: 1, revision: null, manifestHash: null, forceOverwrite: true,
+    })).rejects.toThrow("already in Recent Projects");
+    expect(store.committed).toEqual(new Map(entries));
+  });
+
+  it("protects an existing lesson when an unreadable startup never identified its autosave", async () => {
+    const expected = {
+      writerId: "stale", sequence: 1, revision: null, manifestHash: null,
+      forceOverwrite: true, unreadableTarget: null,
+    };
+    for (const key of ["patterdraw:autosave:project:v1", "excalidraw-classroom:autosave:project:v1"]) {
+      const current = createBlankProject();
+      const store = fakeTransactionStore([[key, current]]);
+      await expect(commitAutosaveTransaction(store.store, createBlankProject(), {}, new Set(), true, expected))
+        .rejects.toThrow("could not be verified");
+      expect(store.committed).toEqual(new Map([[key, current]]));
+    }
+    const empty = fakeTransactionStore([]);
+    const first = createBlankProject();
+    await commitAutosaveTransaction(empty.store, first, {}, new Set(), true, expected);
+    expect(empty.committed.get("patterdraw:autosave:project:v1")).toBe(first);
   });
 
   it("identifies stale current and legacy PDF keys without touching unrelated storage", () => {

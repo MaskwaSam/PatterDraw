@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
+import { CLASS_BLOCKS, type ClassBlock } from "../lib/class-blocks";
 import {
   persistExperimentalFeaturesPreference,
   readExperimentalFeaturesPreference,
@@ -31,6 +32,8 @@ export interface SettingsMenuProps {
   onThemePreferenceChange: (preference: ThemePreference) => void;
   onOpenShortcutHelp: (returnFocusTarget?: HTMLElement | null) => void;
   onOpenRecentProjects?: (returnFocusTarget?: HTMLElement | null) => void;
+  activeClassBlock?: ClassBlock;
+  onOpenClassBlock?: (block: ClassBlock) => void;
   onOpenRecoveryHistory?: (returnFocusTarget?: HTMLElement | null) => void;
   recoveryHistoryCount?: number;
   onRestorePdfDefaults?: () => void;
@@ -134,6 +137,8 @@ export function SettingsMenu({
   onThemePreferenceChange,
   onOpenShortcutHelp,
   onOpenRecentProjects,
+  activeClassBlock,
+  onOpenClassBlock,
   onOpenRecoveryHistory,
   recoveryHistoryCount = 0,
   onRestorePdfDefaults,
@@ -248,6 +253,28 @@ export function SettingsMenu({
             </div>
             <span>On this device</span>
           </div>
+
+          {onOpenClassBlock ? (
+            <div className="settings-group settings-class-blocks" role="group" aria-labelledby="class-blocks-label">
+              <h3 id="class-blocks-label">Class blocks</h3>
+              <div className="class-block-buttons">
+                {CLASS_BLOCKS.map((block) => (
+                  <button
+                    key={block}
+                    type="button"
+                    aria-pressed={activeClassBlock === block}
+                    title={`Open ${block} board and PDF`}
+                    onClick={() => {
+                      setOpen(false);
+                      if (block !== activeClassBlock) onOpenClassBlock(block);
+                    }}
+                  >
+                    {block}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : null}
 
           {onOpenRecentProjects ? (
             <div className="settings-group" role="group" aria-labelledby="projects-settings-label">

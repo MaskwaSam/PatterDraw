@@ -2793,6 +2793,12 @@ test("customizes optional features from device-local settings", async ({ page })
   const recentProjects = dialog.getByRole("button", { name: /^Recent Projects\b/ });
   const slidesPreference = dialog.getByRole("switch", { name: "Slides", exact: true });
   const restoreDefaults = dialog.getByRole("button", { name: "Restore defaults", exact: true });
+  const blockButtons = dialog.getByRole("group", { name: "Class blocks" }).getByRole("button");
+  await expect(blockButtons).toHaveText(["B1", "B2", "B3", "B4"]);
+  for (const index of [0, 1, 2, 3]) {
+    await expect(blockButtons.nth(index)).toBeFocused();
+    await page.keyboard.press("Tab");
+  }
   await expect(recentProjects).toBeFocused();
   await page.keyboard.press("Tab");
   await expect(slidesPreference).toBeFocused();
@@ -2806,7 +2812,7 @@ test("customizes optional features from device-local settings", async ({ page })
   await expect(recentProjects).toBeFocused();
   await restoreDefaults.focus();
   await page.keyboard.press("Tab");
-  await expect(recentProjects).toBeFocused();
+  await expect(blockButtons.first()).toBeFocused();
   await page.keyboard.press("Shift+Tab");
   await expect(restoreDefaults).toBeFocused();
   await page.keyboard.press("Escape");
@@ -15055,3 +15061,423 @@ for (const timing of ["before selection", "during the switch"] as const) {
     await expect(title).toHaveValue("Keep working here");
   });
 }
+
+const blockAssignmentsKey = "patterdraw:class-blocks:v1";
+const blockAutosaveKey = "patterdraw:autosave:project:v1";
+type BlockProject = {
+  id: string;
+  title: string;
+  activeSceneId: string;
+  scenes: Record<string, {
+    elements: Array<{ isDeleted?: boolean; text?: string }>;
+    pdfPage?: { documentId: string };
+  }>;
+  pdfPageOrder: string[];
+  pdfDocuments: Record<string, { name: string }>;
+};
+
+async function chooseBlock(page: Page, block: string, expectedTitle = block) {
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const settings = page.getByRole("dialog", { name: "Settings", exact: true });
+  await settings.getByRole("button", { name: block, exact: true }).click();
+  await expect(settings).toHaveCount(0);
+  await expect(page.locator(".busy-overlay")).toHaveCount(0);
+  await expect(page.getByRole("textbox", { name: "Project title" })).toHaveValue(expectedTitle, { timeout: 15_000 });
+  await expect(page.locator(".editor-host .excalidraw")).toBeVisible();
+  await expect(page.getByTestId("scene-hydration-input-guard")).toHaveCount(0);
+}
+
+test("class blocks keep four independent boards, original PDFs, annotations and last pages", async ({ page }) => {
+  const title = page.getByRole("textbox", { name: "Project title" });
+  const pdf = page.getByRole("button", { name: "PDF", exact: true });
+  const board = page.getByRole("button", { name: "Board", exact: true });
+  const pageTwo = page.locator(".pdf-page-open").nth(1);
+  await title.fill("Pre-existing lesson");
+  const originals = new Map<string, Uint8Array>();
+  for (const block of ["B1", "B2", "B3", "B4"]) {
+    await chooseBlock(page, block);
+    await expect(board).toHaveAttribute("aria-pressed", "true");
+    await expect(pdf).toBeDisabled();
+    if (block === "B2") await title.fill("Geometry");
+    await typePdfTextAnnotation(page, "Board for " + block);
+    const bytes = await labelledPdfBytes([block + " intro", block + " lesson"]);
+    originals.set(block, bytes);
+    await page.getByLabel("Open project file").setInputFiles({
+      name: block + ".pdf", mimeType: "application/pdf", buffer: Buffer.from(bytes),
+    });
+    await pageTwo.click();
+    await expect(pageTwo).toHaveAttribute("aria-current", "page");
+    await typePdfTextAnnotation(page, "Notes for " + block);
+    // Do not wait for the autosave debounce before leaving.
+    if (block === "B1" || block === "B3") await board.click();
+  }
+  await expect.poll(() => autosavedPdfAnnotationCounts(page)).toEqual([0, 1]);
+  await page.reload();
+  await expect(pageTwo).toHaveAttribute("aria-current", "page");
+  const assignments = await keyvalValue<Record<string, string>>(page, blockAssignmentsKey);
+  expect(Object.keys(assignments ?? {}).sort()).toEqual(["B1", "B2", "B3", "B4"]);
+  expect(new Set(Object.values(assignments!)).size).toBe(4);
+  for (const block of ["B3", "B2", "B1", "B4"]) {
+    await chooseBlock(page, block, block === "B2" ? "Geometry" : block);
+    if (block === "B1" || block === "B3") {
+      await expect(board).toHaveAttribute("aria-pressed", "true");
+      await pdf.click();
+    }
+    await expect(pageTwo).toHaveAttribute("aria-current", "page");
+    const saved = (await keyvalValue<BlockProject>(page, blockAutosaveKey))!;
+    expect(saved.id).toBe(assignments![block]);
+    expect(await keyvalValue(page, "patterdraw:recent:project:v1:" + saved.id)).toBeUndefined();
+    const boardScene = Object.values(saved.scenes).find((scene) => !scene.pdfPage)!;
+    const annotations = saved.scenes[saved.pdfPageOrder[1]];
+    const text = (scene: typeof boardScene) => scene.elements.filter((el) => !el.isDeleted && el.text).map((el) => el.text);
+    expect(text(boardScene)).toEqual(["Board for " + block]);
+    expect(text(annotations)).toEqual(["Notes for " + block]);
+    expect(await autosavedPdfAnnotationCounts(page)).toEqual([0, 1]);
+    expect(Object.values(saved.pdfDocuments).map((doc) => doc.name)).toEqual([block + ".pdf"]);
+    const keys = await autosavePdfKeys(page);
+    expect(keys).toEqual(["patterdraw:autosave:pdf:v1:" + annotations.pdfPage!.documentId]);
+    const bytes = await keyvalValue<Uint8Array>(page, keys[0]);
+    expect(Buffer.from(bytes!).equals(Buffer.from(originals.get(block)!))).toBe(true);
+  }
+  const recents = await recentProjectsDialog(page);
+  await recents.getByRole("button", { name: /^Pre-existing lesson/ }).click();
+  await expect(title).toHaveValue("Pre-existing lesson");
+  await expect(pdf).toBeDisabled();
+  await chooseBlock(page, "B2", "Geometry");
+  await expect(pageTwo).toHaveAttribute("aria-current", "page");
+});
+
+test("class blocks roll back a failed write and refuse to replace a missing saved class", async ({ page }) => {
+  await chooseBlock(page, "B1");
+  const first = (await keyvalValue<BlockProject>(page, blockAutosaveKey))!;
+  await page.evaluate(() => {
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (value, key) {
+      if (typeof key === "string" && key.startsWith("patterdraw:recent:project:")) {
+        IDBObjectStore.prototype.put = put;
+        throw new DOMException("Simulated quota failure", "QuotaExceededError");
+      }
+      return put.call(this, value, key);
+    };
+  });
+  await chooseBlock(page, "B2", "B1");
+  await expect(page.getByRole("alert").filter({ hasText: /could not be opened|storage|quota/i }).first()).toBeVisible();
+  expect(await keyvalValue(page, blockAssignmentsKey)).toEqual({ B1: first.id });
+  expect((await keyvalValue<BlockProject>(page, blockAutosaveKey))?.id).toBe(first.id);
+  await page.getByRole("textbox", { name: "Project title" }).fill("Still working");
+  await expect.poll(async () => (await keyvalValue<BlockProject>(page, blockAutosaveKey))?.title).toBe("Still working");
+  await chooseBlock(page, "B2");
+  await chooseBlock(page, "B1", "Still working");
+  await chooseBlock(page, "B2");
+  const before = await keyvalValue(page, blockAssignmentsKey);
+  await deleteKeyvalValues(page, ["patterdraw:recent:project:v1:" + first.id]);
+  await chooseBlock(page, "B1", "B2");
+  await expect(page.getByRole("alert").filter({ hasText: "no longer available" })).toBeVisible();
+  expect(await keyvalValue(page, blockAssignmentsKey)).toEqual(before);
+  await page.reload();
+  await expect(page.getByRole("textbox", { name: "Project title" })).toHaveValue("B2");
+});
+
+test("class blocks do not let stale-tab recovery overwrite a different class", async ({ page, context }) => {
+  await chooseBlock(page, "B1");
+  const second = await context.newPage();
+  try {
+    await second.goto(page.url());
+    await expect(second.getByRole("textbox", { name: "Project title" })).toHaveValue("B1");
+    await expect(second.getByText("Saved locally", { exact: true })).toBeVisible();
+    await chooseBlock(second, "B2");
+    await page.getByRole("textbox", { name: "Project title" }).fill("Old tab B1");
+    const pause = page.getByRole("alert").filter({ hasText: "Autosave is paused" });
+    await expect(pause).toBeVisible();
+    page.once("dialog", (confirmation) => void confirmation.accept());
+    await pause.getByRole("button", { name: "Use this board and resume autosave" }).click();
+    await expect(page.getByRole("alert").filter({ hasText: /Reload before replacing/ })).toBeVisible();
+    await expect(pause).toBeVisible();
+    expect((await keyvalValue<BlockProject>(second, blockAutosaveKey))?.title).toBe("B2");
+    await chooseBlock(second, "B1");
+    await chooseBlock(second, "B2");
+  } finally {
+    await second.close();
+  }
+});
+
+test("class blocks recover a damaged active PDF only after confirmation and preserve the other classes", async ({ page }) => {
+  await chooseBlock(page, "B2");
+  await page.getByRole("textbox", { name: "Project title" }).fill("Healthy second class");
+  await chooseBlock(page, "B1");
+  await openTestPdf(page);
+  const original = (await keyvalValue<Record<string, string>>(page, blockAssignmentsKey))!;
+  // Damage a closed lesson. The editor's page-exit save can legitimately
+  // restore missing bytes if the deletion happens while it is still open.
+  await page.route("**/closed-class-fixture", (route) => route.fulfill({
+    contentType: "text/html", body: "<title>Closed lesson</title>",
+  }));
+  await page.goto("/closed-class-fixture");
+  const pdfKeys = await autosavePdfKeys(page);
+  expect(pdfKeys).toHaveLength(1);
+  await deleteKeyvalValues(page, pdfKeys);
+  expect(await autosavePdfKeys(page)).toEqual([]);
+  await page.goto("/", { waitUntil: "domcontentloaded" });
+  const notice = page.getByRole("alert").filter({ hasText: "Autosave is paused" });
+  await expect(notice).toContainText("missing PDF data");
+  await page.getByRole("textbox", { name: "Project title" }).fill("Repaired first class");
+  const resume = notice.getByRole("button", { name: "Use this board and resume autosave" });
+  page.once("dialog", (confirmation) => void confirmation.dismiss());
+  await resume.click();
+  await expect(notice).toBeVisible();
+  expect(await keyvalValue(page, blockAssignmentsKey)).toEqual(original);
+  page.once("dialog", (confirmation) => void confirmation.accept());
+  await resume.click();
+  await expect(notice).toHaveCount(0);
+  await expect(page.getByText("Saved locally", { exact: true })).toBeVisible();
+  await chooseBlock(page, "B2", "Healthy second class");
+  expect((await keyvalValue<BlockProject>(page, blockAutosaveKey))?.id).toBe(original.B2);
+  await chooseBlock(page, "B1", "Repaired first class");
+  await expect(page.getByRole("button", { name: "PDF", exact: true })).toBeDisabled();
+});
+
+test("class blocks preserve Undo on a failed switch", async ({ page }) => {
+  await chooseBlock(page, "B1");
+  await openTestPdf(page, 2);
+  await page.locator(".pdf-page-open").nth(1).click();
+  await expect(page.locator(".pdf-page-open").nth(1)).toHaveAttribute("aria-current", "page");
+  await page.evaluate(() => {
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (value, key) {
+      if (typeof key === "string" && key.startsWith("patterdraw:recent:project:")) {
+        IDBObjectStore.prototype.put = put;
+        throw new DOMException("Park failed", "QuotaExceededError");
+      }
+      return put.call(this, value, key);
+    };
+  });
+  page.once("dialog", (confirmation) => void confirmation.accept());
+  await deletePdfPageThroughActions(page, 2);
+  const undo = page.locator(".pdf-annotation-clear-toast").getByRole("button", { name: "Undo" });
+  await expect(undo).toBeVisible();
+  await chooseBlock(page, "B2", "B1");
+  await expect(undo).toBeVisible({ timeout: 2_000 });
+  await undo.click();
+  await expect(page.locator(".pdf-page-open")).toHaveCount(2);
+});
+
+test("class blocks reset PDF page selection on success", async ({ page }) => {
+  await chooseBlock(page, "B2");
+  await openTestPdf(page, 2);
+  await chooseBlock(page, "B1");
+  await openTestPdf(page, 2);
+  await page.locator(".pdf-select-pages-button").click();
+  await page.locator(".pdf-page-open").first().click();
+  await expect(page.getByRole("toolbar", { name: "PDF page selection" })).toBeVisible();
+  await chooseBlock(page, "B2");
+  await expect(page.getByRole("toolbar", { name: "PDF page selection" })).toBeHidden({ timeout: 3_000 });
+  await page.getByRole("button", { name: /^Open output page 2:/ }).click();
+  await expect(page.locator(".pdf-page-open").nth(1)).toHaveAttribute("aria-current", "page");
+});
+
+test("class blocks reset only the explicitly removed class in Recent Projects", async ({ page }) => {
+  await chooseBlock(page, "B3");
+  await page.getByRole("textbox", { name: "Project title" }).fill("Third period");
+  await chooseBlock(page, "B4");
+  const before = (await keyvalValue<Record<string, string>>(page, blockAssignmentsKey))!;
+  const recent = await recentProjectsDialog(page);
+  const remove = recent.getByRole("button", { name: "Remove Third period from Recent Projects" });
+  page.once("dialog", async (dialog) => {
+    expect(dialog.message()).toContain("reset B3");
+    await dialog.dismiss();
+  });
+  await remove.click();
+  await expect(remove).toBeVisible();
+  expect(await keyvalValue(page, blockAssignmentsKey)).toEqual(before);
+  page.once("dialog", (dialog) => void dialog.accept());
+  await remove.click();
+  await expect(remove).toHaveCount(0);
+  expect(await keyvalValue(page, blockAssignmentsKey)).toEqual({ B4: before.B4 });
+  await recent.getByRole("button", { name: "Close" }).click();
+  await chooseBlock(page, "B3");
+  const after = (await keyvalValue<Record<string, string>>(page, blockAssignmentsKey))!;
+  expect(after.B3).not.toBe(before.B3);
+  expect(after.B4).toBe(before.B4);
+});
+
+async function openBlockRecoveryHistory(page: Page) {
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.getByRole("dialog", { name: "Settings", exact: true })
+    .getByRole("button", { name: /Recovery history/ }).click();
+  return page.getByRole("dialog", { name: "Recovery history", exact: true });
+}
+
+test("class blocks keep a newer parked lesson when recovering an earlier version", async ({ page }) => {
+  const title = page.getByRole("textbox", { name: "Project title" });
+  await title.fill("Original version");
+  await typePdfTextAnnotation(page, "Original work");
+  await page.getByRole("button", { name: "Clear board", exact: true }).click();
+  await page.getByRole("dialog", { name: "Clear main board?", exact: true })
+    .getByRole("button", { name: "Clear board", exact: true }).click();
+  await expect(page.getByRole("dialog", { name: "Clear main board?", exact: true })).toBeHidden();
+  await title.fill("Revised version");
+  await chooseBlock(page, "B1");
+  const history = await openBlockRecoveryHistory(page);
+  await history.getByRole("radio", { name: /Original version/ }).check();
+  page.once("dialog", (confirmation) => void confirmation.accept());
+  await history.getByRole("button", { name: "Recover selected", exact: true }).click();
+  await expect(history).toBeHidden();
+  await expect(title).toHaveValue(/^Original version/);
+  await chooseBlock(page, "B1");
+  const recent = await recentProjectsDialog(page);
+  await expect(recent.getByRole("button", { name: /^Revised version/ })).toBeVisible({ timeout: 5_000 });
+  await recent.getByRole("button", { name: /^Original version/ }).click();
+  await expect(title).toHaveValue(/^Original version/);
+  const latest = await recentProjectsDialog(page);
+  await latest.getByRole("button", { name: /^Revised version/ }).click();
+  await expect(title).toHaveValue("Revised version");
+});
+
+test("class blocks keep the current PDF if its recovery snapshot cannot be saved", async ({ page }) => {
+  await chooseBlock(page, "B1");
+  await openTestPdf(page, 2);
+  await typePdfTextAnnotation(page, "Stay here");
+  await expect.poll(() => autosavedPdfAnnotationCounts(page)).toEqual([1, 0]);
+  const keys = await autosavePdfKeys(page);
+  await page.evaluate(() => {
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (value, key) {
+      if (this.transaction.db.name === "patterdraw-autosave-history-v1" && this.name === "history") {
+        throw new DOMException("Storage is full.", "QuotaExceededError");
+      }
+      return put.call(this, value, key);
+    };
+  });
+  await page.getByLabel("Open project file").setInputFiles({
+    name: "tomorrow.pdf", mimeType: "application/pdf",
+    buffer: Buffer.from(await labelledPdfBytes(["Tomorrow"])),
+  });
+  await expect(page.getByRole("alert").filter({ hasText: "annotated PDF was kept open" })).toBeVisible();
+  await expect(page.locator(".pdf-page-open")).toHaveCount(2);
+  expect(await autosavePdfKeys(page)).toEqual(keys);
+  await page.reload();
+  await expect(page.locator(".pdf-page-open")).toHaveCount(2);
+  await expect.poll(() => autosavedPdfAnnotationCounts(page)).toEqual([1, 0]);
+});
+
+test("class blocks protect an annotated PDF in recovery history before replacing it", async ({ page }) => {
+  await chooseBlock(page, "B1");
+  await openTestPdf(page, 2);
+  await page.locator(".pdf-page-open").nth(1).click();
+  await typePdfTextAnnotation(page, "Keep these notes");
+  await expect.poll(() => autosavedPdfAnnotationCounts(page)).toEqual([0, 1]);
+  await page.getByLabel("Open project file").setInputFiles({
+    name: "tomorrow.pdf", mimeType: "application/pdf",
+    buffer: Buffer.from(await labelledPdfBytes(["Tomorrow"])),
+  });
+  await expect(page.locator(".pdf-page-open")).toHaveCount(1);
+  const history = await openBlockRecoveryHistory(page);
+  const protectedCopy = history.getByRole("radio", { name: /B1/ });
+  await expect(protectedCopy).toBeVisible({ timeout: 5_000 });
+  await protectedCopy.check();
+  page.once("dialog", (confirmation) => void confirmation.accept());
+  await history.getByRole("button", { name: "Recover selected", exact: true }).click();
+  await expect(history).toBeHidden();
+  await expect.poll(() => autosavedPdfAnnotationCounts(page)).toEqual([0, 1]);
+  await chooseBlock(page, "B2");
+  await chooseBlock(page, "B1");
+  await expect.poll(() => autosavedPdfAnnotationCounts(page)).toEqual([0, 1]);
+});
+
+test("class blocks cannot displace a newer ordinary lesson from a stale tab", async ({ page, context }) => {
+  await expect(page.getByText("Saved locally", { exact: true })).toBeVisible();
+  const first = (await keyvalValue<BlockProject>(page, blockAutosaveKey))!;
+  const second = await context.newPage();
+  try {
+    await second.goto(page.url());
+    const title = second.getByRole("textbox", { name: "Project title" });
+    await expect(second.getByText("Saved locally", { exact: true })).toBeVisible();
+    await title.fill("Newer lesson");
+    const recent = await recentProjectsDialog(second);
+    await recent.getByRole("button", { name: "New Project", exact: true }).click();
+    await expect(title).toHaveValue("Untitled PatterDraw canvas");
+    const current = (await keyvalValue<BlockProject>(second, blockAutosaveKey))!;
+    expect(current.id).not.toBe(first.id);
+    await page.getByRole("textbox", { name: "Project title" }).fill("Old lesson");
+    const pause = page.getByRole("alert").filter({ hasText: "Autosave is paused" });
+    await expect(pause).toBeVisible();
+    page.once("dialog", (confirmation) => void confirmation.accept());
+    await pause.getByRole("button", { name: "Use this board and resume autosave" }).click();
+    await expect(page.getByRole("alert").filter({ hasText: "already in Recent Projects" })).toBeVisible();
+    await expect(pause).toBeVisible();
+    expect((await keyvalValue<BlockProject>(second, blockAutosaveKey))?.id).toBe(current.id);
+    await chooseBlock(second, "B1");
+    await (await recentProjectsDialog(second)).getByRole("button", { name: /^Newer lesson/ }).click();
+    await expect(title).toHaveValue("Newer lesson");
+  } finally {
+    await second.close();
+  }
+});
+
+test("class blocks cannot overwrite a lesson after an early startup read failure", async ({ page }) => {
+  const title = page.getByRole("textbox", { name: "Project title" });
+  await title.fill("Original lesson");
+  await expect.poll(async () => (await keyvalValue<BlockProject>(page, blockAutosaveKey))?.title).toBe("Original lesson");
+  await page.evaluate(() => sessionStorage.setItem("simulateReadFailure", "1"));
+  await page.addInitScript((projectKey) => {
+    const get = IDBObjectStore.prototype.get;
+    IDBObjectStore.prototype.get = function (key) {
+      if (key === projectKey && sessionStorage.getItem("simulateReadFailure")) {
+        throw new DOMException("Temporary startup failure", "UnknownError");
+      }
+      return get.call(this, key);
+    };
+  }, blockAutosaveKey);
+  await page.reload();
+  const pause = page.getByRole("alert").filter({ hasText: "Autosave is paused" });
+  await expect(pause).toContainText("Temporary startup failure");
+  await page.evaluate(() => sessionStorage.removeItem("simulateReadFailure"));
+  await title.fill("Temporary board");
+  page.once("dialog", (confirmation) => void confirmation.accept());
+  await pause.getByRole("button", { name: "Use this board and resume autosave" }).click();
+  await expect(page.getByRole("alert").filter({ hasText: "could not be verified" })).toBeVisible();
+  await expect(pause).toBeVisible();
+  expect((await keyvalValue<BlockProject>(page, blockAutosaveKey))?.title).toBe("Original lesson");
+  await page.reload();
+  await expect(title).toHaveValue("Original lesson");
+});
+
+test("class blocks are tappable over an open phone PDF drawer in both toolbar positions", async ({ page }) => {
+  await chooseBlock(page, "B1");
+  await openTestPdf(page, 2);
+  await page.setViewportSize({ width: 320, height: 568 });
+  const settings = page.getByRole("dialog", { name: "Settings", exact: true });
+  const trigger = page.getByRole("button", { name: "Settings", exact: true });
+  const drawer = page.locator("#pdf-page-rail");
+  for (const position of ["top", "bottom"]) {
+    await expect(drawer).toBeVisible();
+    await trigger.click();
+    const row = settings.getByRole("group", { name: "Class blocks" });
+    const buttons = row.getByRole("button");
+    await expect(buttons).toHaveCount(4);
+    const reachable = await buttons.evaluateAll((items) => items.map((button) => {
+      const box = button.getBoundingClientRect();
+      return button.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
+    }));
+    expect(reachable, position).toEqual([true, true, true, true]);
+    if (position === "top") {
+      await settings.getByRole("switch", { name: "Bottom interface" }).click();
+      await expect(page.locator(".app-shell")).toHaveClass(/is-bottom-interface/);
+      await page.keyboard.press("Escape");
+    } else {
+      await row.getByRole("button", { name: "B3", exact: true }).click();
+      const title = page.getByRole("textbox", { name: "Project title" });
+      await expect(title).toHaveValue("B3");
+      const labelFits = await title.evaluate((input: HTMLInputElement) => {
+        const style = getComputedStyle(input);
+        const text = document.createElement("canvas").getContext("2d")!;
+        text.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+        const available = input.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+        return text.measureText(input.value).width <= available;
+      });
+      expect(labelFits, "show both characters of the active block title").toBe(true);
+      await expect(drawer).toHaveCount(0);
+    }
+    await expect(settings).toHaveCount(0);
+  }
+});

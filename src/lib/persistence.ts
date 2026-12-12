@@ -10,6 +10,9 @@ import {
 import { cachedSha256Hex, sha256Hex } from "./sha256";
 import { recentProjectEntries, recentProjectKeys, type RecentProjectSummary } from "./recent-projects";
 import {
+  CLASS_BLOCKS_KEY, classBlockForProject, parseClassBlocks, type ClassBlock,
+} from "./class-blocks";
+import {
   assertProjectFitsContentBudget,
   getJsonUtf8ByteLength,
   type ProjectContentSize,
@@ -94,21 +97,34 @@ export interface SaveAutosaveOptions {
   writerId?: string;
   /** Explicit recovery action that intentionally replaces a conflicting copy. */
   forceOverwrite?: boolean;
+  /** An explicit recovery may replace only the damaged copy seen at startup.
+   * null means the read failed before we could identify it. */
+  unreadableTarget?: UnreadableAutosaveTarget | null;
   /** Rewrite every referenced PDF blob as part of this save. */
   replacePdfBlobs?: boolean;
   /** Keep the outgoing workspace in the same transaction as its replacement. */
   parkProject?: LoadedClassroomProject;
   consumeRecent?: RecentProjectSummary;
+  /** Bind a new class only when its first autosave succeeds. */
+  createClassBlock?: ClassBlock;
 }
 
 export interface LoadAutosaveOptions {
   /** Cancel an obsolete startup restore and its image/PDF preflight. */
   signal?: AbortSignal;
+  onUnreadable?: (target: UnreadableAutosaveTarget) => void;
+}
+
+export interface UnreadableAutosaveTarget {
+  projectId: string;
+  revision: string;
+  manifestHash: string;
 }
 
 export interface AutosaveCommitResult {
   revision: string;
   writerId: string;
+  recoveredBlock?: ClassBlock;
 }
 
 interface AutosaveMigrationCommitResult extends AutosaveCommitResult {
@@ -142,6 +158,7 @@ export interface AutosaveCasExpectation {
   writerId: string;
   sequence: number;
   forceOverwrite?: boolean;
+  unreadableTarget?: UnreadableAutosaveTarget | null;
   allowOrderedWriterAdvance?: boolean;
 }
 
@@ -258,6 +275,12 @@ function autosaveRevisionMatches(
   storedProject: ClassroomProject | undefined,
   storedRevision: unknown,
 ): boolean {
+  if (expected.unreadableTarget) {
+    const target = expected.unreadableTarget;
+    return storedProject?.id === target.projectId
+      && actualAutosaveRevision(storedProject, storedRevision)?.revision === target.revision
+      && autosaveManifestHash(storedProject) === target.manifestHash;
+  }
   if (expected.forceOverwrite) return true;
   const actual = actualAutosaveRevision(storedProject, storedRevision);
   const actualToken = actual?.revision ?? null;
@@ -351,6 +374,7 @@ export function commitAutosaveTransaction(
   precommitGuard?: () => void,
   parkProject?: LoadedClassroomProject,
   consumeRecent?: RecentProjectSummary,
+  createClassBlock?: ClassBlock,
 ): Promise<AutosaveCommitResult> {
   if (signal?.aborted) return Promise.reject(autosaveAbortReason(signal));
   const nextRevision = nextAutosaveRevision(
@@ -361,6 +385,7 @@ export function commitAutosaveTransaction(
   return new Promise<AutosaveCommitResult>((resolve, reject) => {
     const transaction = store.transaction;
     let conflict: AutosaveConflictError | undefined;
+    let recoveredBlock: ClassBlock | undefined;
     let settled = false;
     let signalAbort: Error | undefined;
     const removeAbortListener = () => signal?.removeEventListener("abort", abortForSignal);
@@ -393,6 +418,7 @@ export function commitAutosaveTransaction(
     transaction.oncomplete = () => conflict ? settleReject(conflict) : settleResolve({
       revision: nextRevision.revision,
       writerId: nextRevision.writerId,
+      ...(recoveredBlock ? { recoveredBlock } : {}),
     });
     transaction.onerror = () => settleReject(transaction.error);
     transaction.onabort = () => settleReject(signalAbort ?? transaction.error ?? autosaveAbortError());
@@ -405,6 +431,7 @@ export function commitAutosaveTransaction(
     let writesQueued = false;
     let recentReady = !consumeRecent;
     let recentSummary: RecentProjectSummary | undefined;
+    let storedBlocks: unknown;
 
     const abort = (error: unknown) => {
       // Preserve the actionable caller/write failure. Some IndexedDB
@@ -424,6 +451,11 @@ export function commitAutosaveTransaction(
         abortForSignal();
         return;
       }
+      if (expected?.unreadableTarget === null
+        && (storedKeys.includes(PROJECT_KEY) || storedKeys.includes(LEGACY_PROJECT_KEY))) {
+        abort(new Error("The stored lesson could not be verified. Download this board, then reload before replacing it."));
+        return;
+      }
       if (expected && !autosaveRevisionMatches(expected, storedProject, storedRevision)) {
         const actual = actualAutosaveRevision(storedProject, storedRevision);
         conflict = new AutosaveConflictError(
@@ -439,8 +471,39 @@ export function commitAutosaveTransaction(
         // caller can therefore close a live-state TOCTOU after async
         // verification and Web Lock waiting without allowing a partial write.
         precommitGuard?.();
+        const blocks = parseClassBlocks(storedBlocks);
+        const outgoingBlock = classBlockForProject(blocks, storedProject?.id);
+        const incomingBlock = classBlockForProject(blocks, verifiedProject.id);
+        // A forced recovery from an old tab must not discard another class's
+        // only autosave or reactivate an older copy of its parked lesson.
+        if (outgoingBlock && expected?.unreadableTarget) {
+          // The target's ID, revision and manifest all matched above. The
+          // teacher explicitly chose to replace this damaged class only.
+          if (incomingBlock && incomingBlock !== outgoingBlock) throw new Error("The replacement belongs to another class.");
+          recoveredBlock = outgoingBlock;
+          store.put({ ...blocks, [outgoingBlock]: verifiedProject.id }, CLASS_BLOCKS_KEY);
+        } else if (outgoingBlock && storedProject?.id !== verifiedProject.id && parkProject?.project.id !== storedProject?.id) {
+          throw new Error(`${outgoingBlock} is open in another workspace. Reload before replacing it.`);
+        }
+        if (storedProject?.id !== verifiedProject.id && incomingBlock !== consumeRecent?.classBlock) {
+          throw new Error("The saved class changed. Reload before opening it.");
+        }
+        // A forced save from a stale tab must not reactivate an old lesson
+        // while a newer copy of that ID is parked. The next switch would
+        // otherwise overwrite the parked copy.
+        if (storedProject?.id !== verifiedProject.id && !consumeRecent
+          && recentProjectKeys(verifiedProject.id).some((key) => storedKeys.includes(key))) {
+          throw new Error("This lesson is already in Recent Projects. Download this board, then reload to open the saved lesson.");
+        }
+        if (createClassBlock) {
+          if (blocks[createClassBlock] || incomingBlock || consumeRecent || storedProject?.id === verifiedProject.id) {
+            throw new Error(`${createClassBlock} has changed. Open the class again.`);
+          }
+          store.put({ ...blocks, [createClassBlock]: verifiedProject.id }, CLASS_BLOCKS_KEY);
+        }
         if (consumeRecent) {
-          if (recentSummary?.version !== consumeRecent.version) {
+          if (consumeRecent.id !== verifiedProject.id || !recentSummary?.version
+            || recentSummary.version !== consumeRecent.version || recentSummary.classBlock !== consumeRecent.classBlock) {
             throw new Error("The recent project changed. Open Recent Projects again.");
           }
           for (const key of recentProjectKeys(consumeRecent.id)) store.delete(key);
@@ -455,7 +518,11 @@ export function commitAutosaveTransaction(
           store.put(value, key);
         }
         if (parkProject) {
-          for (const [key, value] of recentProjectEntries(parkProject)) store.put(value, key);
+          const parkedBlock = classBlockForProject(blocks, parkProject.project.id);
+          if (parkedBlock && parkProject.project.id !== storedProject?.id) {
+            throw new Error("A different class is now open. Reload before switching.");
+          }
+          for (const [key, value] of recentProjectEntries(parkProject, parkedBlock)) store.put(value, key);
         }
         if (expected) store.put(nextRevision, AUTOSAVE_REVISION_KEY);
         for (const key of getStaleAutosaveKeys(storedKeys, referencedPdfKeys)) {
@@ -490,6 +557,18 @@ export function commitAutosaveTransaction(
       const keyRequest = store.getAllKeys();
       projectRequest.onsuccess = () => {
         storedProject = projectRequest.result as ClassroomProject | undefined;
+        // Ordinary edits need no additional read. Project changes check the
+        // live class index inside this same serialized write transaction.
+        if (storedProject?.id !== verifiedProject.id || createClassBlock || parkProject || consumeRecent || expected?.unreadableTarget) {
+          const blocksRequest = store.get(CLASS_BLOCKS_KEY);
+          blocksRequest.onsuccess = () => {
+            storedBlocks = blocksRequest.result;
+            projectReady = true;
+            queueWrites();
+          };
+          blocksRequest.onerror = () => abort(blocksRequest.error);
+          return;
+        }
         projectReady = true;
         queueWrites();
       };
@@ -979,6 +1058,7 @@ async function setManyAndDeleteStaleAtomically(
   precommitGuard?: () => void,
   parkProject?: LoadedClassroomProject,
   consumeRecent?: RecentProjectSummary,
+  createClassBlock?: ClassBlock,
 ): Promise<AutosaveCommitResult> {
   // Unit environments can replace createStore with an unavailable test
   // double. Production browsers always use this single readwrite transaction,
@@ -1030,6 +1110,7 @@ async function setManyAndDeleteStaleAtomically(
       precommitGuard,
       parkProject,
       consumeRecent,
+      createClassBlock,
     ),
   );
 }
@@ -1057,8 +1138,12 @@ export async function saveAutosave(
   options: SaveAutosaveOptions = {},
 ): Promise<ProjectContentSize & AutosaveCommitResult> {
   throwIfAutosaveAborted(options.signal);
-  if (options.consumeRecent && (!autosaveStore || options.consumeRecent.id !== project.id)) {
+  if ((options.createClassBlock && !autosaveStore)
+    || (options.consumeRecent && (!autosaveStore || options.consumeRecent.id !== project.id))) {
     throw new Error("Recent Projects requires transactional browser storage.");
+  }
+  if (options.forceOverwrite && options.unreadableTarget === null && !autosaveStore) {
+    throw new Error("The stored lesson could not be verified. Download this board, then reload before replacing it.");
   }
   const writerId = options.writerId || AUTOSAVE_WRITER_ID;
   const sequence = ++writerSequence;
@@ -1080,6 +1165,7 @@ export async function saveAutosave(
     writerId,
     sequence,
     forceOverwrite: options.forceOverwrite,
+    unreadableTarget: options.forceOverwrite ? options.unreadableTarget : undefined,
     allowOrderedWriterAdvance: !explicitExpectation
       && expectedRevision === observedRevision
       && expectedManifestHash === observedManifestHash,
@@ -1168,6 +1254,7 @@ export async function saveAutosave(
         options.precommitGuard,
         options.parkProject,
         options.consumeRecent,
+        options.createClassBlock,
       );
       return;
     }
@@ -1229,6 +1316,7 @@ async function loadAutosaveAttempt(
   options: LoadAutosaveOptions = {},
 ): Promise<LoadedAutosaveProject | null> {
   throwIfAutosaveAborted(options.signal);
+  let inspected: { project: ClassroomProject; revision: unknown } | undefined;
   const result = await withCrossContextLock(async () => {
     throwIfAutosaveAborted(options.signal);
     const currentProject = await get<ClassroomProject>(PROJECT_KEY);
@@ -1258,6 +1346,7 @@ async function loadAutosaveAttempt(
       observedManifestHash = emptyManifestHash;
       return null;
     }
+    if (currentProject) inspected = { project: currentProject, revision: storedRevision };
     assertSafeProject(project);
     const safeProject = sanitizeProject(project);
     const pdfKeyPrefix = currentProject ? PDF_KEY_PREFIX : LEGACY_PDF_KEY_PREFIX;
@@ -1396,6 +1485,17 @@ async function loadAutosaveAttempt(
     observedRevision = loaded.autosaveRevision;
     observedManifestHash = loaded.autosaveManifestHash;
     return loaded;
+  }).catch((error) => {
+    // Compute the fingerprint only on failure. Never obtain a replacement
+    // token by re-reading storage after another tab may have opened a class.
+    if (inspected && options.onUnreadable && !options.signal?.aborted) {
+      const revision = actualAutosaveRevision(inspected.project, inspected.revision);
+      const manifestHash = autosaveManifestHash(inspected.project);
+      if (revision && manifestHash && typeof inspected.project.id === "string") {
+        options.onUnreadable({ projectId: inspected.project.id, revision: revision.revision, manifestHash });
+      }
+    }
+    throw error;
   });
   if (result === AUTOSAVE_LOAD_SUPERSEDED) {
     throwIfAutosaveAborted(options.signal);

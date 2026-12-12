@@ -92,6 +92,7 @@ import { MermaidDialog } from "./components/MermaidDialog";
 import { ProjectFindPanel } from "./components/ProjectFindPanel";
 import { useModalDialog } from "./components/useModalDialog";
 import { RecentProjectsDialog } from "./components/RecentProjectsDialog";
+import { classBlockForProject, loadClassBlocks, type ClassBlock } from "./lib/class-blocks";
 import {
   clearRecentProjectSwitch,
   deleteRecentProject,
@@ -132,6 +133,7 @@ import {
   autosaveManifestsMatch,
   loadAutosave,
   saveAutosave,
+  type UnreadableAutosaveTarget,
 } from "./lib/persistence";
 import {
   AUTOSAVE_BASE_INTERVAL_MS,
@@ -217,6 +219,7 @@ import {
 } from "./lib/pdf/capacity";
 import {
   clearPdfAnnotations,
+  countPdfPageAnnotations,
   getPdfAnnotationScopeSummary,
   undoPdfAnnotationClear,
   type PdfAnnotationClearScope,
@@ -3128,6 +3131,7 @@ export function nativeExcalidrawProject(text: string, maxBytes = MAX_PROJECT_BYT
 
 export default function App() {
   const [project, setProject] = useState<ClassroomProject | null>(null);
+  const [activeClass, setActiveClass] = useState<{ block: ClassBlock; projectId: string }>();
   const [projectHydrationRevision, setProjectHydrationRevision] = useState(0);
   const [pdfBytes, setPdfBytes] = useState<Record<PdfDocumentId, Uint8Array>>({});
   const [api, setApi] = useState<ExcalidrawImperativeAPI | null>(null);
@@ -3175,6 +3179,7 @@ export default function App() {
   }, []);
   const [autosaveRecoveryDetail, setAutosaveRecoveryDetail] = useState<string | null>(null);
   const [autosaveRecoveryKind, setAutosaveRecoveryKind] = useState<AutosaveRecoveryKind | null>(null);
+  const unreadableTargetRef = useRef<UnreadableAutosaveTarget | null>();
   const libraryItemIdsRef = useRef(new Set<string>());
   const pendingClassroomTimeLibraryTransferRef = useRef<ClassroomTimeLibraryTransferIntent | null>(null);
   const libraryPersistencePromiseRef = useRef<Promise<void>>(Promise.resolve());
@@ -4578,6 +4583,7 @@ export default function App() {
     const candidateSave = saveAutosave(candidateProject, candidatePdfBytes, {
       prepared: true,
       forceOverwrite: options.forceOverwrite,
+      unreadableTarget: unreadableTargetRef.current,
       replacePdfBlobs: options.forceOverwrite,
       // Recheck after PDF/raster verification and Web Lock waiting, inside
       // the IndexedDB transaction in the same turn as its first write.
@@ -4650,6 +4656,10 @@ export default function App() {
     // intent has just advanced the generation; returning without publishing
     // would leave durable storage ahead of the live editor. A newer intent
     // remains ordered after this revision and may replace it normally.
+    if (options.forceOverwrite) {
+      unreadableTargetRef.current = undefined;
+      if (contentSize.recoveredBlock) setActiveClass({ block: contentSize.recoveredBlock, projectId: candidateProject.id });
+    }
     options.publish();
     recordActiveProjectContentSize(candidateProject.id, contentSize.totalBytes);
     return contentSize;
@@ -5033,7 +5043,12 @@ export default function App() {
         cancelled,
       )
     );
-    loadAutosave({ signal: controller.signal })
+    loadAutosave({
+      signal: controller.signal,
+      onUnreadable: (target) => {
+        if (isCurrentStartupLoad()) unreadableTargetRef.current = target;
+      },
+    })
       .then(async (loaded) => {
         if (!isCurrentStartupLoad()) return;
         let resumePdf = false;
@@ -5085,8 +5100,15 @@ export default function App() {
           clearRecentProjectSwitch();
         }
         if (loaded) {
+          const blocks = await loadClassBlocks().catch(() => null);
+          if (!isCurrentStartupLoad()) return;
+          if (!blocks) setErrorMessage("Class shortcuts could not be read. Your saved lesson is still available.");
+          const block = blocks && classBlockForProject(blocks, loaded.project.id);
+          if (block && featurePreferencesRef.current.pdf && loaded.project.scenes[loaded.project.activeSceneId]?.pdfPage) {
+            resumePdf = true;
+          }
           const framesVisible = loaded.project.slideFramesVisible !== false;
-          const loadedStartupProject = resumePdf ? loaded.project : projectForBoardStartup(loaded.project);
+          const loadedStartupProject = resumePdf ? loaded.project : projectForBoardStartup(loaded.project, Boolean(block));
           const preparedAlarms = await prepareClassroomAlarmPublication(
             loadedStartupProject,
             Date.now(),
@@ -5123,6 +5145,7 @@ export default function App() {
           skipNextAutosaveEffectRef.current = startupProject === loadedStartupProject;
           setAreSlideFramesVisible(framesVisible);
           if (resumePdf) setWorkspaceMode("pdf");
+          if (block) setActiveClass({ block, projectId: startupProject.id });
           setProject(startupProject);
           setPdfBytes(loaded.pdfBytes);
           if (!await activatePublishedClassroomAlarmReceipts(preparedAlarms.receipts)) {
@@ -5150,6 +5173,9 @@ export default function App() {
       })
       .catch((error) => {
         if (isCurrentStartupLoad() && !isAbortLikeError(error)) {
+          // Reserve undefined for normal cross-tab conflict resolution. A
+          // read failure without a fingerprint cannot replace a stored lesson.
+          unreadableTargetRef.current ??= null;
           setAutosaveRecoveryKind("unreadable");
           setAutosaveRecoveryDetail(error instanceof Error ? error.message : String(error));
           // Keep the unread autosave untouched. Showing a temporary blank
@@ -6637,16 +6663,17 @@ export default function App() {
     {
       keepOutgoingInRecents = false,
       consumeRecent,
+      createClassBlock,
       remountEditor = false,
     }: {
       keepOutgoingInRecents?: boolean;
       consumeRecent?: RecentProjectSummary;
+      createClassBlock?: ClassBlock;
       remountEditor?: boolean;
     } = {},
   ): Promise<boolean> => {
     const isCurrentOperation = () => !operation || isCurrentFileOpenOperation(operation);
     if (!isCurrentOperation()) return false;
-    finalizePendingPdfUndo();
     // A user can draw before the outgoing scene's two hydration paints have
     // completed. Fold that buffered edit into the old project before this
     // replacement starts, rather than clearing it below with the other
@@ -6655,9 +6682,11 @@ export default function App() {
       hydratedSceneIdRef.current || activeSceneIdRef.current || projectRef.current?.activeSceneId || "",
     );
     const outgoingPdfBytes = pdfBytesRef.current;
-    const parkProject = keepOutgoingInRecents && outgoingProject
+    const outgoingBlock = activeClass?.projectId === outgoingProject?.id ? activeClass?.block : undefined;
+    const preserveOutgoing = keepOutgoingInRecents || Boolean(outgoingBlock);
+    const parkProject = preserveOutgoing && outgoingProject
       && outgoingProject.id !== loaded.project.id
-      && projectNeedsSwitchProtection(outgoingProject)
+      && (outgoingBlock || projectNeedsSwitchProtection(outgoingProject))
       ? { project: outgoingProject, pdfBytes: outgoingPdfBytes }
       : undefined;
     flushAutosave(true);
@@ -6665,7 +6694,7 @@ export default function App() {
     if (!isCurrentOperation()) return false;
     const resumePdf = Boolean(consumeRecent && featurePreferencesRef.current.pdf
       && loaded.project.scenes[loaded.project.activeSceneId]?.pdfPage);
-    let startupProject = resumePdf ? loaded.project : projectForBoardStartup(loaded.project);
+    let startupProject = resumePdf ? loaded.project : projectForBoardStartup(loaded.project, Boolean(consumeRecent?.classBlock));
     const replacedAlarmIdentities = replacedClassroomTimeAlarmIdentities(
       outgoingProject ?? null,
       startupProject,
@@ -6748,6 +6777,7 @@ export default function App() {
     autosaveSavingRef.current = false;
     autosaveCoveredSnapshotRef.current = null;
     let replacementSaved = false;
+    let recoveredBlock: ClassBlock | undefined;
     let measuredReplacementBytes = 0;
     let replacementConflict: AutosaveConflictError | null = null;
     autosaveSavingRef.current = true;
@@ -6762,11 +6792,13 @@ export default function App() {
         prepared: true,
         onContentMeasured: (bytes) => { measuredReplacementBytes = bytes; },
         forceOverwrite: forceOverwriteProtectedCopy,
+        unreadableTarget: unreadableTargetRef.current,
         replacePdfBlobs: true,
         signal: operation?.signal,
         parkProject,
         consumeRecent,
-        precommitGuard: keepOutgoingInRecents ? () => {
+        createClassBlock,
+        precommitGuard: preserveOutgoing ? () => {
           if (
             pdfBytesRef.current !== outgoingPdfBytes
             || (
@@ -6780,6 +6812,7 @@ export default function App() {
         } : undefined,
       },
     ).then((contentSize) => {
+      recoveredBlock = contentSize.recoveredBlock;
       autosaveContentBytesRef.current = contentSize.totalBytes;
     });
     autosaveQueueRef.current = replacementSave;
@@ -6807,7 +6840,7 @@ export default function App() {
       }
       return false;
     }
-    if ((keepOutgoingInRecents || consumeRecent) && !replacementSaved) {
+    if ((preserveOutgoing || consumeRecent || createClassBlock) && !replacementSaved) {
       await rollbackPreparedClassroomAlarmReceipts(preparedAlarms.receipts);
       const restored = await restoreOutgoingAlarmsAfterAbandon();
       if (!isCurrentOperation()) return false;
@@ -6839,6 +6872,7 @@ export default function App() {
     // Do not enter the hydration-suppression window until this operation is
     // still current and ready to commit. A superseded archive must not leave
     // the previous editor stuck with switchingSceneRef=true.
+    finalizePendingPdfUndo();
     stopPresentationRef.current?.();
     beginSceneHydration();
     // The outgoing editor (including a temporary blank during an import)
@@ -6870,6 +6904,10 @@ export default function App() {
     // Force the editor hydration effect to run for a full replacement even
     // when its identity fields are unchanged.
     setProjectHydrationRevision((revision) => revision + 1);
+    if (replacementSaved) unreadableTargetRef.current = undefined;
+    const block = recoveredBlock ?? createClassBlock ?? consumeRecent?.classBlock
+      ?? (outgoingProject?.id === startupProject.id ? outgoingBlock : undefined);
+    setActiveClass(block ? { block, projectId: startupProject.id } : undefined);
     setProject(startupProject);
     setActiveSlideId(null);
     setSlideRotationTargetId(null);
@@ -6919,6 +6957,7 @@ export default function App() {
     }
   return true;
   }, [
+    activeClass,
     activatePublishedClassroomAlarmReceipts,
     api,
     beginSceneHydration,
@@ -7128,6 +7167,29 @@ export default function App() {
         );
         await assessAdditionalStorage(storageAdmission.requiredBytes, operation.signal);
         if (!isCurrentOperation()) return;
+        if (Object.values(currentBase.scenes).some((scene) => countPdfPageAnnotations(scene) > 0)) {
+          // Normal Open replaces every previous PDF page. Preserve handwritten
+          // work before the import can remove those sources from autosave.
+          setBusyMessage("Protecting your annotated PDF…");
+          try {
+            const { saveAutosaveHistorySnapshot, listAutosaveHistorySnapshots } = await import("./lib/autosave-history");
+            if (!isCurrentOperation()) return;
+            const saved = await saveAutosaveHistorySnapshot(
+              { project: currentBase, pdfBytes: basePdfBytes }, { signal: operation.signal },
+            );
+            if (!isCurrentOperation()) return;
+            const retained = await listAutosaveHistorySnapshots();
+            if (!isCurrentOperation()) return;
+            if (!saved.retained || !retained.some((entry) => entry.snapshotId === saved.summary.snapshotId)) {
+              throw new Error("The recovery copy could not be retained.");
+            }
+            setRecoverySnapshots(retained);
+            setRecoveryHistoryUnreadable(false);
+          } catch (error) {
+            if (isAbortLikeError(error)) throw error;
+            throw new Error("The annotated PDF was kept open because its recovery copy could not be saved. Download a backup and check local storage.", { cause: error });
+          }
+        }
         const removedAlarmIdentities = removedClassroomTimeAlarmIdentities(
           currentBase,
           nextProject,
@@ -7442,6 +7504,48 @@ export default function App() {
       .catch(() => setRecentProjectsError("Recent Projects could not be read from this browser."));
   }, []);
 
+  const openClassBlock = useCallback(async (block: ClassBlock) => {
+    if (recentProjectsBusyRef.current || busyMessage || autosaveSuspendedRef.current) {
+      setErrorMessage("Finish the current operation or resolve the autosave issue before switching classes.");
+      return;
+    }
+    recentProjectsBusyRef.current = true;
+    const operation = beginFileOpenOperation();
+    setErrorMessage(null);
+    setBusyMessage(`Opening ${block}…`);
+    try {
+      const assignments = await loadClassBlocks();
+      if (!isCurrentFileOpenOperation(operation)) return;
+      const projectId = assignments[block];
+      if (projectId && projectId === projectRef.current?.id) return;
+      const recent = projectId ? await loadRecentProject(projectId) : undefined;
+      if (!isCurrentFileOpenOperation(operation)) return;
+      if (recent && recent.summary.classBlock !== block) {
+        throw new Error("The saved class has changed. Reload before switching.");
+      }
+      // Publish one complete replacement, without an intermediate blank.
+      // A failed read, validation or write keeps the current editor intact.
+      const target = recent ?? {
+        project: { ...createBlankProject(), title: block, titleMode: "custom" as const },
+        pdfBytes: {},
+      };
+      await openLoadedProject(target, operation, false, {
+        keepOutgoingInRecents: true,
+        consumeRecent: recent?.summary,
+        createClassBlock: recent ? undefined : block,
+        remountEditor: true,
+      });
+    } catch (error) {
+      if (isCurrentFileOpenOperation(operation) && !isAbortLikeError(error)) {
+        const detail = error instanceof Error ? error.message : String(error);
+        setErrorMessage(`${block} could not be opened. Your current workspace is still open. ${detail}`);
+      }
+    } finally {
+      recentProjectsBusyRef.current = false;
+      if (isCurrentFileOpenOperation(operation)) setBusyMessage(null);
+    }
+  }, [beginFileOpenOperation, busyMessage, isCurrentFileOpenOperation, openLoadedProject]);
+
   const switchRecentProject = useCallback(async (recentId?: string) => {
     if (recentProjectsBusyRef.current || busyMessage || autosaveSuspendedRef.current) {
       setRecentProjectsError("Finish the current operation or resolve the autosave issue before switching.");
@@ -7506,7 +7610,10 @@ export default function App() {
   }, [beginFileOpenOperation, busyMessage, isCurrentFileOpenOperation, openLoadedProject, restoreParkedWorkspace]);
 
   const removeRecentProject = useCallback(async (entry: RecentProjectSummary) => {
-    if (recentProjectsBusyRef.current || !window.confirm(`Remove the saved local project “${entry.title}”?`)) return;
+    const confirmation = entry.classBlock
+      ? `Remove “${entry.title}” and reset ${entry.classBlock}? Its saved board, PDF and annotations will be deleted from this browser.`
+      : `Remove the saved local project “${entry.title}”?`;
+    if (recentProjectsBusyRef.current || !window.confirm(confirmation)) return;
     recentProjectsBusyRef.current = true;
     setRecentProjectsBusy(true);
     setRecentProjectsError(null);
@@ -8031,7 +8138,30 @@ export default function App() {
       }
 
       setBusyMessage(`Recovering “${actualRecovery.title}”…`);
-      const opened = await openLoadedProject(fallback.loaded, operation, false);
+      // Don't let the next switch overwrite a newer parked project with a
+      // recovered version of the same ID. Reuse an ordinary recent only if
+      // the entire sanitized manifest (including source hashes) is identical.
+      const recovered = fallback.loaded.project;
+      const parked = recovered.id === currentProject?.id ? undefined : await getRecentProjectSummary(recovered.id);
+      if (!isCurrentOperation()) return;
+      let consumeRecent: RecentProjectSummary | undefined;
+      if (parked) {
+        const recent = parked.classBlock ? null : await loadRecentProject(recovered.id).catch(() => null);
+        if (recent && !recent.summary.classBlock && autosaveManifestsMatch(recent.project, recovered)) {
+          consumeRecent = recent.summary;
+        } else {
+          // Preserve the recovered title when it already distinguishes this
+          // version. Give identically named or class copies an explicit label.
+          const needsLabel = parked.classBlock || parked.title === recentProjectTitle(recovered);
+          fallback.loaded.project = {
+            ...recovered,
+            id: createLocalId(),
+            ...(needsLabel ? { title: `${recentProjectTitle(recovered)} (copy)`, titleMode: "custom" as const } : {}),
+          };
+        }
+      }
+      if (!isCurrentOperation()) return;
+      const opened = await openLoadedProject(fallback.loaded, operation, false, { consumeRecent });
       if (opened && isCurrentOperation()) {
         setDismissedRecoverySnapshotId(actualRecovery.snapshotId);
         setIsRecoveryHistoryOpen(false);
@@ -8188,9 +8318,12 @@ export default function App() {
         snapshot.pdfBytes,
         {
           forceOverwrite: true, prepared: true, replacePdfBlobs: true,
+          unreadableTarget: unreadableTargetRef.current,
           onContentMeasured: (bytes) => recordMeasuredAutosave(snapshot, bytes),
         },
       ).then((contentSize) => {
+        unreadableTargetRef.current = undefined;
+        if (contentSize.recoveredBlock) setActiveClass({ block: contentSize.recoveredBlock, projectId: snapshot.project.id });
         autosaveContentBytesRef.current = contentSize.totalBytes;
       });
       autosaveQueueRef.current = replacementSave;
@@ -10659,7 +10792,7 @@ export default function App() {
     else if (isSceneChange) pendingFrameIdRef.current = null;
     if (isSceneChange) pendingCreatedFrameIdRef.current = null;
     if (needsHydration) beginSceneHydration();
-    const selectScene = createSceneNavigationProjectUpdate(sceneId);
+    const selectScene = createSceneNavigationProjectUpdate(sceneId, activeClass?.projectId === targetProject.id);
     setProject((current) => {
       const next = selectScene(current);
       if (next === current || !next) return current;
@@ -10675,7 +10808,7 @@ export default function App() {
       focusSlide(api, frameId);
       pendingFrameIdRef.current = null;
     }
-  }, [api, beginSceneHydration, commitLiveScenePersistence, commitPendingScenePersistence]);
+  }, [activeClass, api, beginSceneHydration, commitLiveScenePersistence, commitPendingScenePersistence]);
 
   const openSlide = useCallback((slide: ClassroomSlide) => {
     setActiveSlideId(slide.id);
@@ -12458,8 +12591,13 @@ export default function App() {
     }
     if (!project || !pdfScenes.length) return;
     setWorkspaceMode("pdf");
-    if (!currentScene?.pdfPage) openScene(pdfScenes[0].id);
+    if (!currentScene?.pdfPage) {
+      const lastPage = activeClass?.projectId === project.id
+        ? pdfScenes.find((scene) => scene.id === project.lastPdfSceneId) : undefined;
+      openScene((lastPage ?? pdfScenes[0]).id);
+    }
   }, [
+    activeClass,
     api,
     beginSceneHydration,
     commitLiveScenePersistence,
@@ -14808,6 +14946,8 @@ export default function App() {
           onThemePreferenceChange={setThemePreference}
           onOpenShortcutHelp={openShortcutHelp}
           onOpenRecentProjects={openRecentProjects}
+          activeClassBlock={activeClass?.projectId === project.id ? activeClass.block : undefined}
+          onOpenClassBlock={openClassBlock}
           onOpenRecoveryHistory={openRecoveryHistory}
           recoveryHistoryCount={recoverySnapshots.length}
           onRestoreFeaturePreferences={restoreFeaturePreferences}
@@ -14992,6 +15132,7 @@ export default function App() {
       )}
       {!presentation && workspaceMode === "pdf" && isPdfRailVisible && (
         <PdfPageRail
+          key={project.id}
           project={project}
           pages={pdfScenes}
           activeSceneId={project.activeSceneId}

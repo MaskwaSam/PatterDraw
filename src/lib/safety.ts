@@ -346,6 +346,9 @@ export function sanitizeProject(project: ClassroomProject): ClassroomProject {
   }
   safe.slideOrder = renumberAutomaticSlides(safe.slideOrder);
   safe.pdfPageOrder = reconcilePdfPageOrder(safe);
+  if (typeof safe.lastPdfSceneId !== "string" || !safe.pdfPageOrder.includes(safe.lastPdfSceneId)) {
+    delete safe.lastPdfSceneId;
+  }
   safe.slideFramesVisible = safe.slideFramesVisible !== false;
   safe.slideFrameAspectRatio = normalizeSlideFrameAspectRatio(
     safe.slideFrameAspectRatio,

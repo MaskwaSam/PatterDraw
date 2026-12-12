@@ -1,5 +1,6 @@
 import { createStore, get, getMany, keys, promisifyRequest } from "idb-keyval";
 import type { ClassroomProject, LoadedClassroomProject } from "../types";
+import { CLASS_BLOCKS_KEY, classBlockForProject, parseClassBlocks, type ClassBlock } from "./class-blocks";
 import { createLocalId } from "./id";
 import { assertSafeProject, sanitizeProject } from "./safety";
 
@@ -14,6 +15,7 @@ export interface RecentProjectSummary {
   version: string;
   leftAt: number;
   pdfPageCount: number;
+  classBlock?: ClassBlock;
 }
 
 export interface RecentProjectSwitch {
@@ -36,6 +38,7 @@ export function getRecentProjectSummary(id: string): Promise<RecentProjectSummar
 
 export function recentProjectEntries(
   loaded: LoadedClassroomProject,
+  classBlock?: ClassBlock,
 ): [[string, RecentProjectSummary], [string, LoadedClassroomProject]] {
   const { project } = loaded;
   const summary = {
@@ -44,6 +47,7 @@ export function recentProjectEntries(
     version: createLocalId(),
     leftAt: Date.now(),
     pdfPageCount: project.pdfPageOrder?.length ?? 0,
+    ...(classBlock ? { classBlock } : {}),
   };
   return [
     [SUMMARY_PREFIX + project.id, summary],
@@ -83,10 +87,27 @@ export async function deleteRecentProject(entry: RecentProjectSummary): Promise<
     const request = store.get(SUMMARY_PREFIX + entry.id);
     request.onsuccess = () => {
       const current = request.result as RecentProjectSummary | undefined;
-      if (!current || current.version !== entry.version) return;
-      store.delete(SUMMARY_PREFIX + entry.id);
-      store.delete(PROJECT_PREFIX + entry.id);
-      removed = true;
+      if (!current || current.version !== entry.version || current.classBlock !== entry.classBlock) return;
+      // Never let a stale Remove action clear a different lesson or leave a
+      // shortcut pointing at a missing record. Reset both in one transaction.
+      const blocksRequest = store.get(CLASS_BLOCKS_KEY);
+      blocksRequest.onsuccess = () => {
+        let blocks;
+        try {
+          blocks = parseClassBlocks(blocksRequest.result);
+        } catch {
+          store.transaction.abort();
+          return;
+        }
+        if (classBlockForProject(blocks, entry.id) !== entry.classBlock) return;
+        if (entry.classBlock) {
+          delete blocks[entry.classBlock];
+          store.put(blocks, CLASS_BLOCKS_KEY);
+        }
+        store.delete(SUMMARY_PREFIX + entry.id);
+        store.delete(PROJECT_PREFIX + entry.id);
+        removed = true;
+      };
     };
     return promisifyRequest(store.transaction).then(() => removed);
   });
