@@ -52,6 +52,8 @@ button { color: inherit; }
 .topbar-document { min-width: 0; display: flex; align-items: center; gap: 10px; }
 
 .settings-menu { position: relative; flex: 0 0 auto; }
+/* Keep the class row above the canvas input guard and phone drawers. */
+.topbar:has(.settings-menu.is-open) { z-index: 101; }
 .settings-trigger {
   width: 30px;
   height: 30px;
@@ -1092,6 +1094,8 @@ button { color: inherit; }
 .pdf-page-link:focus-visible { outline: 2px solid var(--accent); background: #2859c522; }
 .editor-host canvas.is-pdf-link-hovered { cursor: pointer !important; }
 .editor-host .excalidraw { --color-primary: #2859c5; --color-primary-darker: #204aa5; }
+/* Only the guard announces the wait while the editor is starting. */
+.editor-host[aria-busy="true"] .LoadingMessage { display: none; }
 .scene-hydration-input-guard {
   position: absolute;
   z-index: 100;
@@ -1727,6 +1731,10 @@ body:has(.app-shell.is-bottom-interface:not(.is-nav-hidden)) #patterdraw-offline
     bottom: calc(112px + var(--safe-area-bottom)) !important;
   }
 }
+/* Let a dismissible error take priority in the same corner. A pending
+   offline retry is still available when the error is dismissed. */
+body:has(.app-shell .error-toast) #patterdraw-offline-app-shell-status,
+body:has(.settings-menu.is-open) #patterdraw-offline-app-shell-status,
 body:has(.math-tools-dialog) #patterdraw-offline-app-shell-status,
 body:has(.app-shell.is-clean-fullscreen) #patterdraw-offline-app-shell-status,
 body:has(.app-shell.is-presenting) #patterdraw-offline-app-shell-status,
@@ -3801,8 +3809,6 @@ body:has(.app-shell:fullscreen.is-obs-capture-enabled) #patterdraw-offline-app-s
   .workspace-toggle { flex: 1 1 0; justify-content: center; }
   .brand-mark { display: none; }
   .settings-trigger { width: 28px; height: 28px; }
-  /* The open Settings menu must sit above the phone's PDF and slide drawers. */
-  .topbar:has(.settings-menu.is-open) { z-index: 46; }
   .settings-popover { max-height: calc(100dvh - 60px); }
   .document-title { min-width: 54px; padding-inline: 5px; }
   .save-state { font-size: 0; }
@@ -4342,16 +4348,17 @@ body:has(.app-shell:fullscreen.is-obs-capture-enabled) #patterdraw-offline-app-s
   }
 }
 
-/* Budget space for Settings, a short class title and the export chevron
-   before sizing the seven other actions in the bottom board toolbar. */
+/* Reserve space for Settings, the class title and the export chevron.
+   Board has one more action (Clear board) than PDF and Slides. */
 @media (max-width: 414px) {
-  .app-shell.is-bottom-interface .bottom-interface-bar { column-gap: 0; }
+  .app-shell.is-bottom-interface .bottom-interface-bar { column-gap: 0; --bottom-action-count: 6; }
+  .app-shell.is-bottom-interface.is-board-mode .bottom-interface-bar { --bottom-action-count: 7; }
   .app-shell.is-bottom-interface .bottom-interface-bar .document-title { padding-inline: 1px; }
-  .app-shell.is-bottom-interface.is-board-mode .bottom-interface-bar .file-actions { gap: 1px; }
-  .app-shell.is-bottom-interface.is-board-mode .bottom-interface-bar .file-actions > .topbar-action,
-  .app-shell.is-bottom-interface.is-board-mode .bottom-interface-bar .topbar-menu > .topbar-menu-trigger,
-  .app-shell.is-bottom-interface.is-board-mode .bottom-interface-bar .export-split > button:first-child {
-    width: clamp(28px, (100vw - 132px) / 7, 40px);
+  .app-shell.is-bottom-interface .bottom-interface-bar .file-actions { gap: 1px; }
+  .app-shell.is-bottom-interface .bottom-interface-bar .file-actions > .topbar-action,
+  .app-shell.is-bottom-interface .bottom-interface-bar .topbar-menu > .topbar-menu-trigger,
+  .app-shell.is-bottom-interface .bottom-interface-bar .export-split > button:first-child {
+    width: clamp(28px, (100vw - 132px) / var(--bottom-action-count), 40px);
   }
 }
 

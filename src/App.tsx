@@ -606,12 +606,14 @@ export type ClassroomTimeTickFence = {
    */
   expectedDisplayContentFingerprint?: string;
 };
+type UndoPageRecords = Pick<PdfAnnotationClearTransaction["pages"][number], "sceneId" | "retainedElements">;
 export type PendingScenePersistence = {
   sceneId: string;
   elements: readonly ExcalidrawElement[];
   appState: AppState;
   files: BinaryFiles;
   preserveDeleted?: boolean;
+  undoPage?: UndoPageRecords;
 };
 
 /**
@@ -633,14 +635,12 @@ export function preservePendingScenePersistence(
 
 export function preserveDeletedForPendingPdfUndo(
   pending: PendingScenePersistence | null,
-  affectedPageIds: readonly string[] | undefined,
+  pages: readonly UndoPageRecords[] | undefined,
 ): PendingScenePersistence | null {
-  if (
-    !pending
-    || pending.preserveDeleted === true
-    || !affectedPageIds?.includes(pending.sceneId)
-  ) return pending;
-  return { ...pending, preserveDeleted: true };
+  if (!pending) return null;
+  const undoPage = pages?.find((page) => page.sceneId === pending.sceneId);
+  if (undoPage === pending.undoPage) return pending;
+  return { ...pending, undoPage };
 }
 
 export type SceneHydrationSnapshot = {
@@ -783,6 +783,7 @@ function projectAfterPdfUndo(
     : undoPdfPageDelete(project, pdfBytes, pending.transaction, options);
 }
 
+const NATIVE_IMAGE_NOT_ADDED = "This image was not added.";
 const IMAGE_CAPACITY_MESSAGE =
   "This image change would make the project too large to save. Your existing work is unchanged. Remove an image or a PDF page, or start a separate project.";
 
@@ -1498,7 +1499,7 @@ function serializedSceneFromChange(
   elements: readonly ExcalidrawElement[],
   appState: AppState,
   files: BinaryFiles,
-  preserveDeleted = false,
+  { preserveDeleted, undoPage }: Pick<PendingScenePersistence, "preserveDeleted" | "undoPage">,
 ): SerializedScene {
   const exported = JSON.parse(serializeAsJSON(elements, appState, files, "local")) as {
     elements: readonly Record<string, unknown>[];
@@ -1511,22 +1512,18 @@ function serializedSceneFromChange(
   delete exported.appState.theme;
   delete exported.appState.gridModeEnabled;
   canonicalizePersistedWrapperTool(exported.appState);
-  if (preserveDeleted) {
-    // Excalidraw's local serializer intentionally removes tombstones and
-    // files referenced only by them. Annotation clear/undo needs those exact
-    // records for collision checks and must not orphan tombstone-owned files.
-    // A forced capture (for example opening Clear and then cancelling) must
-    // not bring a native-deleted photo back into a full workbook. Retain
-    // existing Undo records and deleted duplicates sharing a live file.
-    // Excalidraw still owns native history for newly deleted photos.
-    const retainedImageIds = previous.pdfPage
-      ? new Set(previous.elements.filter((element) => element.type === "image" && element.isDeleted).map((element) => element.id))
-      : null;
+  if (preserveDeleted || undoPage) {
+    // Only a pending Clear snapshot can require an otherwise unreferenced
+    // image. Previous saves may contain a deleted duplicate whose live twin
+    // has since been removed. Native Undo keeps its own files in the editor.
+    const retainedImageIds = undoPage && new Set(undoPage.retainedElements
+      .filter(({ element }) => element.type === "image" && element.isDeleted)
+      .map(({ id }) => id));
     const preserved = preserveDeletedSceneRecords(
-      retainedImageIds ? elements.filter((element) => (
-        element.type !== "image" || !element.isDeleted || retainedImageIds.has(element.id)
+      elements.filter((element) => (
+        element.type !== "image" || !element.isDeleted || retainedImageIds?.has(element.id)
           || (element.fileId && Object.hasOwn(exported.files || {}, element.fileId))
-      )) : elements,
+      )),
       files,
       exported.elements,
       exported.files || {},
@@ -3163,7 +3160,7 @@ export function projectWithPendingScene(
     namedElements,
     pending.appState,
     classroomSafeScene.files,
-    pending.preserveDeleted === true,
+    pending,
   );
   if (
     serializedValuesEqual(slideOrder, current.slideOrder)
@@ -3982,7 +3979,17 @@ export default function App() {
   const bucketFillActiveRef = useRef(false);
   const preparedLassoSelectionRef = useRef<LassoInitialSelection | null>(null);
   useLayoutEffect(() => {
-    const guard = installSafeClipboardReadGuard();
+    const guard = installSafeClipboardReadGuard(() => {
+      // Menu Paste starts reading before either native image insertion or
+      // onPaste sees the payload. A round trip to this page is a new load.
+      const projectId = projectRef.current?.id;
+      const sceneId = hydratedSceneIdRef.current;
+      const generation = sceneHydrationGenerationRef.current;
+      return () => !!projectId && !!sceneId && sceneOperationMountedRef.current
+        && !switchingSceneRef.current && generation === sceneHydrationGenerationRef.current
+        && projectId === projectRef.current?.id && sceneId === hydratedSceneIdRef.current
+        && sceneId === projectRef.current?.activeSceneId;
+    }, () => setErrorMessage("The clipboard could not be read. Use Ctrl/⌘+V to paste directly."));
     safeClipboardReadGuardRef.current = guard.installed;
     return () => {
       safeClipboardReadGuardRef.current = false;
@@ -4314,7 +4321,7 @@ export default function App() {
     );
     pendingScenePersistenceRef.current = preserveDeletedForPendingPdfUndo(
       adopted.pending,
-      pendingPdfAnnotationClearTransaction(pendingPdfUndoRef.current)?.affectedPageIds,
+      pendingPdfAnnotationClearTransaction(pendingPdfUndoRef.current)?.pages,
     );
     bufferedHydrationChangeRef.current = adopted.buffered;
     if (scenePersistenceTimerRef.current !== null) {
@@ -4426,9 +4433,6 @@ export default function App() {
     ) return committed;
     const scene = committed.scenes[sceneId];
     if (!scene) return committed;
-    const preserveDeletedForUndo = pendingPdfAnnotationClearTransaction(
-      pendingPdfUndoRef.current,
-    )?.affectedPageIds.includes(sceneId) === true;
     // Destructive controls can run before Excalidraw's debounced onChange
     // reaches pendingScenePersistenceRef. Capture the editor synchronously,
     // but send it through the same canonicalization, slide detachment,
@@ -4444,7 +4448,7 @@ export default function App() {
         api.getFiles(),
         transientDarkPdfFileIdsRef.current,
       ),
-      preserveDeleted: preserveDeleted || preserveDeletedForUndo,
+      preserveDeleted,
     };
     return commitPendingScenePersistence();
   }, [api, commitPendingScenePersistence]);
@@ -5707,7 +5711,9 @@ export default function App() {
   }, [api]);
 
   const loadSceneIntoEditor = useCallback((scene: SerializedScene) => {
-    if (!api) return;
+    // In-place actions such as PDF rotation also enter here directly.
+    // The readiness effect below will load the latest scene after startup.
+    if (!api || api.getAppState().isLoading) return;
     const hydrationGeneration = beginSceneHydration();
     const sceneId = scene.id;
     // Snapshot first: a stored scene can intentionally share the same live
@@ -5930,6 +5936,18 @@ export default function App() {
 
   useLayoutEffect(() => {
     if (!api || !project) return;
+    // A fresh editor publishes its API before restoring initialData. That
+    // library-only restore replaces the canvas with an empty scene. Keep
+    // input and persistence blocked until it finishes, then let this effect
+    // hydrate the latest requested page, even if the user navigated meanwhile.
+    if (api.getAppState().isLoading) {
+      const unsubscribe = api.onChange((_elements, state) => {
+        if (state.isLoading) return;
+        unsubscribe();
+        setProjectHydrationRevision((revision) => revision + 1);
+      });
+      return unsubscribe;
+    }
     const scene = project.scenes[project.activeSceneId];
     if (scene) loadSceneIntoEditor(scene);
   }, [api, project?.id, project?.activeSceneId, projectHydrationRevision, loadSceneIntoEditor]);
@@ -5986,18 +6004,25 @@ export default function App() {
     setActiveSlideId(slide.id);
   }, [project?.slideOrder]);
 
+  // Direct projections (including clock edits) must protect exactly the
+  // same Clear records as the debounced save, even on a different page.
+  const projectWithCurrentUndo = useCallback((
+    current: ClassroomProject | null,
+    change: PendingScenePersistence,
+    clearedSlides: readonly ClassroomSlide[] = [],
+  ) => projectWithPendingScene(current, preserveDeletedForPendingPdfUndo(
+    change, pendingPdfAnnotationClearTransaction(pendingPdfUndoRef.current)?.pages,
+  )!, clearedSlides), []);
+
   // Project the very same file set as autosave, including retained Undo
   // tombstones, shared files and the original light PDF background. The
   // editor file cache also contains unused images, which cost no save space.
   const checkImageEdit = useCallback((change: PendingScenePersistence) => {
     const pending = pendingPdfUndoRef.current;
-    const projected = projectWithPendingScene(projectRef.current, {
-      ...change,
-      preserveDeleted: pendingPdfAnnotationClearTransaction(pending)?.affectedPageIds.includes(change.sceneId),
-    }, clearedBoardSlidesRef.current);
+    const projected = projectWithCurrentUndo(projectRef.current, change, clearedBoardSlidesRef.current);
     if (!projected) throw new Error("The current project is unavailable.");
     assertImageEditFits(projected, pdfBytesRef.current, pending);
-  }, []);
+  }, [projectWithCurrentUndo]);
 
   const addCheckedImageFiles = useCallback((
     added: BinaryFileData[],
@@ -6027,6 +6052,11 @@ export default function App() {
   } | null>(null);
   const handleChange = useCallback<NonNullable<ExcalidrawProps["onChange"]>>((elements, appState, files) => {
     if (autosavePageExitRef.current) return;
+    if (api && appState.errorMessage === NATIVE_IMAGE_NOT_ADDED) {
+      // Our file hook already reported this failure or cancelled a stale
+      // image. Remove only its native modal and still save the cleanup.
+      api.updateScene({ appState: { errorMessage: null }, captureUpdate: CaptureUpdateAction.NEVER });
+    }
     if (nativeZenModeRef.current !== appState.zenModeEnabled) {
       nativeZenModeRef.current = appState.zenModeEnabled;
       setIsNativeZenMode(appState.zenModeEnabled);
@@ -7957,7 +7987,7 @@ export default function App() {
         scrollY: 0,
         zoom: { value: 1 as AppState["zoom"]["value"] },
       };
-      const candidate = projectWithPendingScene(current, {
+      const candidate = projectWithCurrentUndo(current, {
         sceneId: pending.sceneId,
         elements,
         appState,
@@ -8968,7 +8998,7 @@ export default function App() {
       reconciled.addedFiles,
       reconciled.orphanedFileIds,
     );
-    const projected = projectWithPendingScene(baseProject, {
+    const projected = projectWithCurrentUndo(baseProject, {
       sceneId,
       elements: reconciled.elements,
       appState: api.getAppState(),
@@ -9208,7 +9238,7 @@ export default function App() {
         reconciled.addedFiles,
         reconciled.orphanedFileIds,
       );
-      const projected = projectWithPendingScene(baseProject, {
+      const projected = projectWithCurrentUndo(baseProject, {
         sceneId,
         elements: reconciled.elements,
         appState,
@@ -9570,7 +9600,7 @@ export default function App() {
         y: element.y + 24,
       })) as ExcalidrawElement[];
       const elements = [...api.getSceneElementsIncludingDeleted(), ...duplicated];
-      const candidate = projectWithPendingScene(baseProject, {
+      const candidate = projectWithCurrentUndo(baseProject, {
         sceneId,
         elements,
         appState: api.getAppState(),
@@ -9639,7 +9669,7 @@ export default function App() {
           now,
           renderContext,
         );
-        const candidate = projectWithPendingScene(baseProject, {
+        const candidate = projectWithCurrentUndo(baseProject, {
           sceneId,
           elements,
           appState: api.getAppState(),
@@ -9712,7 +9742,7 @@ export default function App() {
             ? newElementWith(element, { isDeleted: true })
             : element
         ));
-        const candidate = projectWithPendingScene(baseProject, {
+        const candidate = projectWithCurrentUndo(baseProject, {
           sceneId,
           elements,
           appState: api.getAppState(),
@@ -10061,7 +10091,7 @@ export default function App() {
         const pendingFiles = isActive
           ? persistentFilesForScene(scene, files, transientDarkPdfFileIdsRef.current)
           : files;
-        const updatedProject = projectWithPendingScene(nextProject, {
+        const updatedProject = projectWithCurrentUndo(nextProject, {
           sceneId: scene.id,
           elements: reconciled.elements,
           appState: isActive ? api.getAppState() : scene.appState as unknown as AppState,
@@ -14751,24 +14781,35 @@ export default function App() {
 
   const generateNativeImageFileId = useCallback<NonNullable<ExcalidrawProps["generateIdForFile"]>>(
     async (file) => {
-      const projectId = projectRef.current?.id;
-      const sceneId = activeSceneIdRef.current;
-      const hydrationGeneration = sceneHydrationGenerationRef.current;
-      if (!projectId || !sceneId || switchingSceneRef.current) {
-        throw new DOMException("The canvas changed before the image was ready.", "AbortError");
+      const operation = beginSceneOperation();
+      const cancelled = () => new DOMException(NATIVE_IMAGE_NOT_ADDED, "AbortError");
+      if (!operation) throw cancelled();
+      // A failed native insertion finalizes the editor's *current* tool.
+      // Cancel at the page transition, while input is fenced, so a late
+      // decoder cannot discard the next page's pending image or drawing.
+      let onAbort: (() => void) | undefined;
+      try {
+        const fileId = await new Promise<string>((resolve, reject) => {
+          onAbort = () => reject(cancelled());
+          operation.signal.addEventListener("abort", onAbort, { once: true });
+          void generateSafeLocalImageFileId(file, operation.signal).then(resolve, reject);
+        });
+        if (!isCurrentSceneOperation(operation)) throw cancelled();
+        return fileId;
+      } catch (error) {
+        if (!isCurrentSceneOperation(operation) || isAbortLikeError(error)) throw cancelled();
+        // Preflight and full decode failures both need a dismissible warning.
+        const reason = error instanceof Error && error.message
+          ? error.message.replace(/^A persisted (image|SVG) /, "This $1 ")
+          : "Choose a different local image.";
+        setErrorMessage(reason);
+        throw new Error(NATIVE_IMAGE_NOT_ADDED, { cause: error });
+      } finally {
+        if (onAbort) operation.signal.removeEventListener("abort", onAbort);
+        finishSceneOperation(operation);
       }
-      const fileId = await generateSafeLocalImageFileId(file);
-      if (
-        switchingSceneRef.current
-        || projectRef.current?.id !== projectId
-        || activeSceneIdRef.current !== sceneId
-        || sceneHydrationGenerationRef.current !== hydrationGeneration
-      ) {
-        throw new DOMException("The canvas changed before the image was ready.", "AbortError");
-      }
-      return fileId;
     },
-    [],
+    [beginSceneOperation, finishSceneOperation, isCurrentSceneOperation],
   );
 
   const handleEditorKeyDownCapture = useCallback((event: ReactKeyboardEvent<HTMLDivElement>) => {

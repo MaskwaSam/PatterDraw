@@ -2810,13 +2810,17 @@ describe("destructive scene persistence", () => {
       sceneId: "pdf-page-b",
     } as unknown as PendingScene;
 
-    const promoted = preserveDeletedForPendingPdfUndo(affected, ["pdf-page-a"]);
+    const pages = [{ sceneId: "pdf-page-a", retainedElements: [] }];
+    const promoted = preserveDeletedForPendingPdfUndo(affected, pages);
 
     expect(promoted).not.toBe(affected);
-    expect(promoted?.preserveDeleted).toBe(true);
-    expect(preserveDeletedForPendingPdfUndo(promoted, ["pdf-page-a"])).toBe(promoted);
-    expect(preserveDeletedForPendingPdfUndo(unrelated, ["pdf-page-a"])).toBe(unrelated);
+    expect(promoted?.undoPage).toBe(pages[0]);
+    expect(preserveDeletedForPendingPdfUndo(promoted, pages)).toBe(promoted);
+    expect(preserveDeletedForPendingPdfUndo(unrelated, pages)).toBe(unrelated);
     expect(preserveDeletedForPendingPdfUndo(affected, undefined)).toBe(affected);
+    expect(preserveDeletedForPendingPdfUndo(promoted, undefined)?.undoPage).toBeUndefined();
+    expect(preserveDeletedForPendingPdfUndo({ ...affected, preserveDeleted: true }, pages)?.undoPage)
+      .toBe(pages[0]);
   });
 
   it("retains tombstones in z-order and their otherwise orphaned local files", () => {

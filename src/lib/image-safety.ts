@@ -841,25 +841,24 @@ export async function inspectLocalImageBlob(
   return parseImageBytes(mimeType, bytes, encodedBytes, budget, signal);
 }
 
-/** Resize a preflighted local image. WebP encoders may fall back to PNG. */
-export async function rasterizeLocalImageForInsertion(
+const LOCAL_IMAGE_DECODE_ERROR = "This image could not be decoded. Choose another image.";
+
+// Keep the decoded pixels alive only for the operation that needs them.
+// A readable JPEG frame header alone does not prove there is an image.
+async function withDecodedLocalRaster<T>(
   source: Blob,
-  width: number,
-  height: number,
-  signal?: AbortSignal,
-  preflight?: LocalImageRasterInfo,
-): Promise<{ blob: Blob; width: number; height: number }> {
+  preflight: LocalImageRasterInfo | undefined,
+  signal: AbortSignal | undefined,
+  use: (drawable: ImageBitmap | HTMLImageElement, rotated: boolean) => T | Promise<T>,
+): Promise<T> {
   throwIfAborted(signal);
-  if (!new Set(["image/gif", "image/jpeg", "image/png", "image/webp"]).has(source.type)) {
-    throw new Error("The local image cannot be prepared for insertion.");
-  }
-  const outputType = source.type === "image/jpeg" || source.type === "image/webp" ? source.type : "image/png";
-  let safeWidth = Math.max(1, Math.floor(width));
-  let safeHeight = Math.max(1, Math.floor(height));
   let drawable: ImageBitmap | HTMLImageElement;
   let releaseDrawable: () => void;
   if (typeof globalThis.createImageBitmap === "function") {
-    const bitmap = await globalThis.createImageBitmap(source);
+    const bitmap = await globalThis.createImageBitmap(source).catch(() => {
+      throwIfAborted(signal);
+      throw new Error(LOCAL_IMAGE_DECODE_ERROR);
+    });
     drawable = bitmap;
     releaseDrawable = () => bitmap.close();
   } else {
@@ -889,7 +888,7 @@ export async function rasterizeLocalImageForInsertion(
           finish(signal?.reason instanceof Error ? signal.reason : abortError());
         };
         image.onload = () => finish();
-        image.onerror = () => finish(new Error("This browser could not prepare the local image."));
+        image.onerror = () => finish(new Error(LOCAL_IMAGE_DECODE_ERROR));
         signal?.addEventListener("abort", onAbort, { once: true });
         image.src = objectUrl;
       });
@@ -906,6 +905,7 @@ export async function rasterizeLocalImageForInsertion(
   }
   try {
     throwIfAborted(signal);
+    let rotated = false;
     if (preflight) {
       const decodedWidth = "naturalWidth" in drawable ? drawable.naturalWidth : drawable.width;
       const decodedHeight = "naturalHeight" in drawable ? drawable.naturalHeight : drawable.height;
@@ -915,9 +915,32 @@ export async function rasterizeLocalImageForInsertion(
         if (decodedWidth !== preflight.height || decodedHeight !== preflight.width) {
           throw new Error("The local image has invalid decoded dimensions.");
         }
-        [safeWidth, safeHeight] = [safeHeight, safeWidth];
+        rotated = true;
       }
     }
+    return await use(drawable, rotated);
+  } finally {
+    releaseDrawable();
+  }
+}
+
+/** Resize a preflighted local image. WebP encoders may fall back to PNG. */
+export async function rasterizeLocalImageForInsertion(
+  source: Blob,
+  width: number,
+  height: number,
+  signal?: AbortSignal,
+  preflight?: LocalImageRasterInfo,
+): Promise<{ blob: Blob; width: number; height: number }> {
+  throwIfAborted(signal);
+  if (!new Set(["image/gif", "image/jpeg", "image/png", "image/webp"]).has(source.type)) {
+    throw new Error("The local image cannot be prepared for insertion.");
+  }
+  const outputType = source.type === "image/jpeg" || source.type === "image/webp" ? source.type : "image/png";
+  let safeWidth = Math.max(1, Math.floor(width));
+  let safeHeight = Math.max(1, Math.floor(height));
+  return withDecodedLocalRaster(source, preflight, signal, async (drawable, rotated) => {
+    if (rotated) [safeWidth, safeHeight] = [safeHeight, safeWidth];
     const canvas = document.createElement("canvas");
     canvas.width = safeWidth;
     canvas.height = safeHeight;
@@ -935,9 +958,7 @@ export async function rasterizeLocalImageForInsertion(
     });
     throwIfAborted(signal);
     return { blob, width: safeWidth, height: safeHeight };
-  } finally {
-    releaseDrawable();
-  }
+  });
 }
 
 /**
@@ -1015,6 +1036,11 @@ export async function generateSafeLocalImageFileId(
       .includes(EXCALIDRAW_SVG_PAYLOAD_MARKER)
   ) {
     throw new Error("The local SVG contains unsupported embedded scene data.");
+  }
+  if (info.mimeType !== "image/svg+xml") {
+    // Excalidraw can continue with the original bytes when its resize fails.
+    // Reject here, before it has a file ID to commit to the scene or history.
+    await withDecodedLocalRaster(file, info, signal, () => undefined);
   }
   const contentDigest = await sha256Hex(bytes);
   throwIfAborted(signal);

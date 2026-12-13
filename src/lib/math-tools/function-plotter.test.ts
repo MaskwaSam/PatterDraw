@@ -115,6 +115,22 @@ describe("safe local function plotter", () => {
     ["abs(x)^(1/21)", -1, "272.00 264.00"],
     ["abs(x^(1/21))", -1, "272.00 264.00"],
     ["(x^2)^0.005", -1, "272.00 264.00"],
+    ["(x*x)^0.005", -1, "272.00 264.00"],
+    ["(x*x*(x-0.3))^0.01", 0, "184.00 484.00"],
+    ["(x^2*(x-0.3))^0.01", 0, "184.00 484.00"],
+    ["(abs(x)*(x-0.3))^0.01", 0, "184.00 484.00"],
+    ["((x*x/2)*(x-0.3))^0.01", 0, "184.00 484.00"],
+    ["((x*x+1)*(x-0.3))^0.01", 0, "184.00 484.00"],
+    ["(((x-0.25)^2)*((x-0.75)^2))^0.01", 0, "162.00 484.00"],
+    ["((3*x-0.9)*(x*x))^0.01", 0, "184.00 484.00"],
+    ["sqrt(x*x)^0.01", -1, "272.00 264.00"],
+    ["(3*x-0.9)^0.01", 0, "184.00 484.00"],
+    ["(3*(x-0.3))^0.01", 0, "184.00 484.00"],
+    ["(2*x-0.4-0.2)^0.01", 0, "184.00 484.00"],
+    ["(x/2-3/20)^0.01", 0, "184.00 484.00"],
+    ["((3*x-0.9)*(3*x-0.9))^0.005", 0, "184.00 484.00"],
+    ["(3*x-0.9)^0.01+0.1", 0, "184.00 440.00"],
+    ["(x-0.3)^0.01", -1, "338.00 264.00"],
     ["x^0.01", 0, "52.00 484.00"],
     ["(x-0.123)^(1/21)+0.1", -1, "299.06 242.00"],
     ["(x-0.123)^0.01", 0, "106.12 484.00"],
@@ -124,6 +140,38 @@ describe("safe local function plotter", () => {
     expect(path.match(/M /g)).toHaveLength(1);
     expect(path).toContain(root);
   });
+
+  it("keeps a positive minimum above the axis even when it is very small", () => {
+    const expression = "((3*x-0.9)^2+1e-20)^0.005";
+    const { evaluator } = compileFunctionExpression(expression);
+    expect(evaluator(0.3)).toBeCloseTo(10 ** -0.1, 10);
+    const { asset } = createFunctionPlotAsset({ ...DEFAULT_FUNCTION_PLOT, expression, xMin: 0, xMax: 1, yMin: 0, yMax: 1 });
+    const path = new DOMParser().parseFromString(asset.svg, "image/svg+xml").querySelector('[data-part="function"]')!.getAttribute("d")!;
+    expect(path).not.toContain("184.00 484.00");
+  });
+
+  it("keeps both endpoints of the two disjoint real intervals in a product", () => {
+    const expression = "((x-0.25)*(x-0.75))^0.01";
+    const { asset } = createFunctionPlotAsset({ ...DEFAULT_FUNCTION_PLOT, expression, xMin: 0, xMax: 1, yMin: 0, yMax: 1 });
+    const path = new DOMParser().parseFromString(asset.svg, "image/svg+xml").querySelector('[data-part="function"]')!.getAttribute("d")!;
+    expect(path.match(/M /g)).toHaveLength(2);
+    expect(path).toContain("162.00 484.00");
+    expect(path).toContain("382.00 484.00");
+  });
+
+  it.each([
+    "0.1/x", "0.1/(3*x-0.9)", "0.1/(x*x)", "0.1/(x*x)^0.005",
+    "0.1/((x-0.121)*(x-0.121))^0.005", "0.1*((x-0.121)^2)^-0.005",
+    "-abs(0.1/((x-0.121)^2)^0.005)+0.2",
+  ])(
+    "keeps the pole in %s even when two tails clip to the same pixel",
+    (expression) => {
+      const { asset } = createFunctionPlotAsset({ ...DEFAULT_FUNCTION_PLOT, expression, xMin: -1, yMin: -1, xMax: 1, yMax: 1 });
+      const path = new DOMParser().parseFromString(asset.svg, "image/svg+xml").querySelector('[data-part="function"]')!.getAttribute("d")!;
+      expect(path.match(/M /g)).toHaveLength(2);
+      expect(path).not.toMatch(/NaN|Infinity/);
+    },
+  );
 
   it("draws both halves of the cube root continuously through the origin", () => {
     const plot = createFunctionPlotAsset({ ...DEFAULT_FUNCTION_PLOT, expression: "x^(1/3)" });

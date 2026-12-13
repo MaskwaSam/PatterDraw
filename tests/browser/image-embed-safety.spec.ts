@@ -351,6 +351,89 @@ test("dropped photos respect EXIF orientation and reject incomplete files before
   });
 });
 
+for (const [method, damage] of [
+  ["Image tool", "missing pixels"],
+  ["Image tool", "short header"],
+  ["paste", "missing pixels"],
+] as const) {
+  test(`an incomplete JPEG via ${method} leaves the editor and backup usable (${damage})`, async ({ page }) => {
+    // Exercise the native editor's file-input chooser in automated browsers.
+    await page.addInitScript(() => { Reflect.deleteProperty(window, "showOpenFilePicker"); });
+    const errors: string[] = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    await page.goto("/", { waitUntil: "domcontentloaded" });
+    const editor = page.locator(".editor-host .excalidraw");
+    await expect(editor).toBeVisible({ timeout: DEVELOPMENT_EDITOR_MOUNT_TIMEOUT });
+    await expect(page.getByTestId("scene-hydration-input-guard")).toHaveCount(0);
+    const draw = async (x: number) => {
+      await page.getByTestId("toolbar-rectangle").check({ force: true });
+      await page.mouse.move(x, 280);
+      await page.mouse.down();
+      await page.mouse.move(x + 135, 363, { steps: 5 });
+      await page.mouse.up();
+      await page.getByTestId("toolbar-selection").check({ force: true });
+    };
+    const savedTypes = async () => (await autosavedSceneElements(page)).map((element) => element.type);
+    await draw(390);
+    await expect.poll(savedTypes).toEqual(["rectangle"]);
+    const jpeg = rasterBytes("image/jpeg", 240, 120);
+    const frame = jpeg.indexOf(Buffer.from([0xff, 0xc0]));
+    expect(frame).toBeGreaterThan(0);
+    const truncated = jpeg.subarray(0, damage === "short header" ? 12 : frame + 19);
+    // Wait for the packaged app's own installation notice and its dismissal
+    // timer to finish before pinning a notice for the whole warning cycle.
+    // The development server does not mount an installer.
+    const offlineNotice = page.locator("#patterdraw-offline-app-shell-status");
+    await expect(offlineNotice).toHaveCount(0, { timeout: 90_000 });
+    await page.evaluate(() => {
+      const notice = document.createElement("div");
+      notice.id = "patterdraw-offline-app-shell-status";
+      Object.assign(notice.style, { position: "fixed", right: "16px", bottom: "16px" });
+      notice.setAttribute("role", "status");
+      notice.textContent = "Offline classroom tools are ready.";
+      document.body.append(notice);
+    });
+    await expect(offlineNotice).toBeVisible();
+    const canvas = page.locator("canvas.excalidraw__canvas.interactive");
+    await canvas.click({ position: { x: 620, y: 390 } });
+    if (method === "Image tool") {
+      const file = page.waitForEvent("filechooser", { timeout: 12_000 });
+      await page.getByTestId("toolbar-image").check({ force: true });
+      await (await file).setFiles({ name: "incomplete.jpg", mimeType: "image/jpeg", buffer: truncated });
+    } else {
+      await canvas.evaluate((target, bytes) => {
+        const transfer = new DataTransfer();
+        transfer.items.add(new File([new Uint8Array(bytes)], "incomplete.jpg", { type: "image/jpeg" }));
+        target.dispatchEvent(new ClipboardEvent("paste", {
+          clipboardData: transfer, bubbles: true, cancelable: true,
+        }));
+      }, Array.from(truncated));
+    }
+    const warning = page.getByRole("alert").filter({
+      hasText: damage === "short header" ? /image has invalid local data/i : /image could not be decoded/i,
+    });
+    await expect(warning).toBeVisible({ timeout: 8_000 });
+    await expect(offlineNotice).toBeHidden({ timeout: 2_000 });
+    await warning.getByRole("button", { name: "Dismiss" }).click({ timeout: 5_000 });
+    await expect(warning).toHaveCount(0, { timeout: 5_000 });
+    await expect(offlineNotice).toBeVisible();
+    await draw(880);
+    await expect.poll(savedTypes).toEqual(["rectangle", "rectangle"]);
+    await expect(page.getByText("Saved locally", { exact: true })).toBeVisible();
+    const download = page.waitForEvent("download", { timeout: 15_000 });
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    const archive = unzipSync(new Uint8Array(await downloadBytes(await download)));
+    const project = JSON.parse(strFromU8(archive["project.json"]));
+    const scene = project.scenes[project.activeSceneId];
+    expect(scene.elements.map((element: { type: string }) => element.type)).toEqual(["rectangle", "rectangle"]);
+    expect(Object.keys(scene.files)).toHaveLength(0);
+    await page.reload();
+    await expect(editor).toBeVisible({ timeout: DEVELOPMENT_EDITOR_MOUNT_TIMEOUT });
+    await expect.poll(savedTypes).toEqual(["rectangle", "rectangle"]);
+    expect(errors).toEqual([]);
+  });
+}
+
 test("preflights native images and persists PNG/JPEG without unsafe MIME loss", async ({ page }) => {
   const externalRequests: string[] = [];
   const runtimeErrors: string[] = [];

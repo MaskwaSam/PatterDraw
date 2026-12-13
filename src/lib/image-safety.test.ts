@@ -163,6 +163,7 @@ describe("offline persisted image safety", () => {
       "scene-bearing.png",
       { type: "image/png" },
     ))).rejects.toThrow(/embedded scene data/i);
+    vi.stubGlobal("createImageBitmap", vi.fn(async () => ({ width: 1, height: 1, close: vi.fn() })));
     await expect(generateSafeLocalImageFileId(new File(
       [blobPart(ordinaryPng)],
       "ordinary-metadata.png",
@@ -207,11 +208,34 @@ describe("offline persisted image safety", () => {
   });
 
   it("generates stable IDs after preflight using the canonical MIME", async () => {
+    vi.stubGlobal("createImageBitmap", vi.fn(async () => ({ width: 1, height: 1, close: vi.fn() })));
     const bytes = dataUrlBytes(jpeg());
     const jpegFile = new File([blobPart(bytes)], "classroom.jpeg", { type: "image/jpeg" });
     const jpgFile = new File([blobPart(bytes)], "classroom.jpg", { type: "image/jpg" });
     await expect(generateSafeLocalImageFileId(jpegFile))
       .resolves.toBe(await generateSafeLocalImageFileId(jpgFile));
+  });
+
+  it("rejects a JPEG with a readable frame but no decodable pixels before assigning a native ID", async () => {
+    const file = new File([blobPart(dataUrlBytes(jpeg()))], "truncated.jpg", { type: "image/jpeg" });
+    const decode = vi.fn().mockRejectedValue(new DOMException("Missing scan", "InvalidStateError"));
+    vi.stubGlobal("createImageBitmap", decode);
+    await expect(inspectLocalImageBlob(file)).resolves.toMatchObject({ width: 1, height: 1 });
+    await expect(generateSafeLocalImageFileId(file)).rejects.toThrow(/could not be decoded/i);
+    expect(decode).toHaveBeenCalledOnce();
+  });
+
+  it("honours native photo rotation, rejects unexpected sizes and releases decoded pixels", async () => {
+    const bytes = dataUrlBytes(jpeg());
+    bytes[10] = 2;
+    const file = new File([blobPart(bytes)], "phone.jpg", { type: "image/jpeg" });
+    const close = vi.fn();
+    vi.stubGlobal("createImageBitmap", vi.fn()
+      .mockResolvedValueOnce({ width: 1, height: 2, close })
+      .mockResolvedValueOnce({ width: 2, height: 2, close }));
+    await expect(generateSafeLocalImageFileId(file)).resolves.toEqual(expect.any(String));
+    await expect(generateSafeLocalImageFileId(file)).rejects.toThrow(/decoded dimensions/i);
+    expect(close).toHaveBeenCalledTimes(2);
   });
 
   it("rejects an oversized intrinsic image before any browser decode", async () => {

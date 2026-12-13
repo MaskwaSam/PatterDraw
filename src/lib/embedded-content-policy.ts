@@ -99,7 +99,10 @@ export interface SafeClipboardReadGuard {
  * not dispatch a DOM paste event. Filter unsafe HTML from that API while
  * retaining plain text and real local image blobs for the normal paste path.
  */
-export function installSafeClipboardReadGuard(): SafeClipboardReadGuard {
+export function installSafeClipboardReadGuard(
+  captureTarget: () => () => boolean = () => () => true,
+  onReadFailure?: () => void,
+): SafeClipboardReadGuard {
   const clipboard = typeof navigator === "undefined" ? undefined : navigator.clipboard;
   if (!clipboard || typeof clipboard.read !== "function") {
     return { installed: false, restore: () => undefined };
@@ -111,52 +114,80 @@ export function installSafeClipboardReadGuard(): SafeClipboardReadGuard {
     ? clipboard.readText.bind(clipboard)
     : undefined;
   const guardedRead = async (): Promise<ClipboardItems> => {
-    const items = await originalRead();
-    return Promise.all(items.map(async (item) => {
-      const blockedTypes = new Set<string>();
-      const withoutBlockedTypes = (): ClipboardItem => ({
-        types: item.types.filter((type) => !blockedTypes.has(type)),
-        getType: (type: string) => blockedTypes.has(type)
-          ? Promise.reject(new DOMException("Clipboard type is blocked by the offline content policy.", "NotAllowedError"))
-          : item.getType(type),
-        presentationStyle: item.presentationStyle,
-      }) as ClipboardItem;
-
-      if (item.types.includes("text/plain")) {
+    const isCurrent = captureTarget();
+    const checkedItem = (
+      data: Map<string, Blob>,
+      presentationStyle: ClipboardItem["presentationStyle"] = "unspecified",
+    ): ClipboardItem => ({
+      types: [...data.keys()],
+      presentationStyle,
+      getType: async (type: string) => {
+        if (!isCurrent()) throw new DOMException("The canvas changed during Paste.", "AbortError");
+        const blob = data.get(type);
+        if (!blob) throw new DOMException("Clipboard type is blocked by the offline content policy.", "NotAllowedError");
+        return blob;
+      },
+    }) as ClipboardItem;
+    let items: ClipboardItems;
+    try {
+      items = await originalRead();
+    } catch (error) {
+      // Keep the text fallback inside this request. If Excalidraw retries
+      // itself it can open an error dialog with the previous page's state.
+      if (!isCurrent()) return [];
+      if (originalReadText) {
         try {
-          const plainBlob = await item.getType("text/plain");
-          if (plainBlob.size > MAX_CLIPBOARD_TEXT_BYTES) throw new Error("Clipboard text is too large.");
-          assertImportTextBytes(
-            await plainBlob.text(),
-            MAX_CLIPBOARD_TEXT_BYTES,
-            "Clipboard text",
-          );
+          const value = await originalReadText();
+          if (!isCurrent() || !value) return [];
+          assertImportTextBytes(value, MAX_CLIPBOARD_TEXT_BYTES, "Clipboard text");
+          const blob = Object.assign(new Blob([value], { type: "text/plain" }), { text: async () => value });
+          return [checkedItem(new Map([["text/plain", blob]]))];
         } catch {
-          blockedTypes.add("text/plain");
+          if (!isCurrent()) return [];
         }
       }
-
-      if (item.types.includes("text/html")) {
+      if (!onReadFailure) throw error;
+      onReadFailure();
+      return [];
+    }
+    if (!isCurrent()) return [];
+    const checked = await Promise.all(items.map(async (item) => {
+      // Finish all formats before giving the editor any of them. In a
+      // mixed paste a slow PNG must not leave old text on a new canvas.
+      const data = new Map<string, Blob>();
+      for (const type of item.types) {
+        if (!isCurrent()) break;
+        const text = type === "text/plain" || type === "text/html";
+        if (!text && !isSafeLocalImageClipboardType(type)) continue;
         try {
-          const htmlBlob = await item.getType("text/html");
-          if (htmlBlob.size > MAX_CLIPBOARD_TEXT_BYTES) throw new Error("Clipboard HTML is too large.");
-          const html = await htmlBlob.text();
-          assertImportTextBytes(html, MAX_CLIPBOARD_TEXT_BYTES, "Clipboard HTML");
-          const hasImageFile = item.types.some(isSafeLocalImageClipboardType);
-          if (clipboardHtmlContainsBlockedContent(html, hasImageFile)) {
-            blockedTypes.add("text/html");
+          const blob = await item.getType(type);
+          if (!text) {
+            data.set(type, blob);
+            continue;
           }
+          if (blob.size > MAX_CLIPBOARD_TEXT_BYTES) continue;
+          const value = await blob.text();
+          assertImportTextBytes(value, MAX_CLIPBOARD_TEXT_BYTES, type === "text/html" ? "Clipboard HTML" : "Clipboard text");
+          // Excalidraw reads .text() again. Reuse exactly the checked text
+          // without another asynchronous file read or mutating the source.
+          data.set(type, Object.assign(blob.slice(0, blob.size, blob.type), { text: async () => value }));
         } catch {
-          blockedTypes.add("text/html");
+          // An unavailable or invalid format cannot be handed to the editor.
         }
       }
-
-      return blockedTypes.size ? withoutBlockedTypes() : item;
+      const html = data.get("text/html");
+      if (html && clipboardHtmlContainsBlockedContent(
+        await html.text(), Array.from(data.keys()).some(isSafeLocalImageClipboardType),
+      )) data.delete("text/html");
+      return checkedItem(data, item.presentationStyle);
     }));
+    return isCurrent() ? checked : [];
   };
   const guardedReadText = originalReadText
     ? async (): Promise<string> => {
+      const isCurrent = captureTarget();
       const text = await originalReadText();
+      if (!isCurrent()) return "";
       assertImportTextBytes(text, MAX_CLIPBOARD_TEXT_BYTES, "Clipboard text");
       return text;
     }

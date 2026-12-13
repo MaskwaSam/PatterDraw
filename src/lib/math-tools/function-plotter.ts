@@ -2,12 +2,18 @@ import { escapeMathSvgText, mathSvgToDataUrl } from "./svg";
 import type { FunctionPlotMathToolMetadata, MathToolAsset } from "./types";
 
 type Fraction = { numerator: bigint; denominator: bigint };
+type Linear = { slope: Fraction; intercept: Fraction };
 type Evaluator = ((x: number) => number) & {
   exact?: Fraction;
   // Track a proven endpoint through powers, absolute values and continuous
   // affine operations. Never infer continuity from sampled points alone.
-  linear?: { slope: number; intercept: number };
-  rootX?: number;
+  linear?: Linear;
+  endpoints?: readonly number[];
+  // A product can inherit roots from either factor when both are known
+  // to be continuous on their real domains. A variable divisor is excluded.
+  continuousOnDomain?: boolean;
+  // Unlike a continuous endpoint, a denominator zero must split the path.
+  breaks?: readonly number[];
 };
 type Token = { type: "identifier" | "number" | "operator" | "paren"; value: string };
 
@@ -130,41 +136,94 @@ function combineFractions(left: Fraction | undefined, operator: string, right: F
   }
 }
 
-function annotateArithmetic(result: Evaluator, left: Evaluator, operator: string, right: Evaluator) {
-  result.exact = combineFractions(left.exact, operator, right.exact);
-  if (left.linear && right.linear && (operator === "+" || operator === "-")) {
-    const sign = operator === "+" ? 1 : -1;
-    result.linear = {
-      slope: left.linear.slope + sign * right.linear.slope,
-      intercept: left.linear.intercept + sign * right.linear.intercept,
-    };
-  }
-  // Adding a line to a steep root keeps the same continuous endpoint.
-  // A variable denominator, in contrast, can create a pole there.
-  if (operator !== "/") {
-    if (left.linear) result.rootX = right.rootX;
-    else if (right.linear) result.rootX = left.rootX;
-  }
-  const variable = right.exact ? left : left.exact ? right : undefined;
-  if (!variable || variable.exact || (operator === "/" && variable === right)) return;
-  const constant = (variable === left ? right : left)(0);
-  if (!Number.isFinite(constant) || (operator === "/" && constant === 0)) return;
-  result.rootX = variable.rootX;
-  if (!variable.linear) return;
-  const { slope, intercept } = variable.linear;
-  switch (operator) {
-    case "+": result.linear = { slope, intercept: intercept + constant }; break;
-    case "-": result.linear = variable === left
-      ? { slope, intercept: intercept - constant }
-      : { slope: -slope, intercept: constant - intercept }; break;
-    case "*": result.linear = { slope: slope * constant, intercept: intercept * constant }; break;
-    case "/": result.linear = { slope: slope / constant, intercept: intercept / constant }; break;
-  }
+const ZERO = { numerator: 0n, denominator: 1n };
+const ONE = { numerator: 1n, denominator: 1n };
+
+function negateFraction(value: Fraction): Fraction {
+  return { numerator: -value.numerator, denominator: value.denominator };
 }
 
-function rootEndpoint(base: Evaluator) {
-  const x = base.linear ? -base.linear.intercept / base.linear.slope : base.rootX;
-  return x !== undefined && Number.isFinite(x) && base(x) === 0 ? x : undefined;
+function asLinear(value: Evaluator): Linear | undefined {
+  return value.linear ?? (value.exact && { slope: ZERO, intercept: value.exact });
+}
+
+function linearArithmetic(left: Evaluator, operator: string, right: Evaluator): Linear | undefined {
+  const a = asLinear(left);
+  const b = asLinear(right);
+  if (!a || !b) return;
+  let slope: Fraction | undefined;
+  let intercept: Fraction | undefined;
+  if (operator === "+" || operator === "-") {
+    slope = combineFractions(a.slope, operator, b.slope);
+    intercept = combineFractions(a.intercept, operator, b.intercept);
+  } else {
+    // Scaling by a constant preserves a line. A variable divisor can
+    // introduce a pole even where both operands have the same zero.
+    const factor = right.exact ?? (operator === "*" ? left.exact : undefined);
+    if (!factor) return;
+    const line = right.exact ? a : b;
+    slope = combineFractions(line.slope, operator, factor);
+    intercept = combineFractions(line.intercept, operator, factor);
+  }
+  return slope && intercept && { slope, intercept };
+}
+
+function linearZero({ slope, intercept }: Linear): number | undefined {
+  const zero = combineFractions(negateFraction(intercept), "/", slope);
+  return zero && Number(zero.numerator) / Number(zero.denominator);
+}
+
+function zerosOf(value: Evaluator): number[] {
+  // An endpoint may have been translated vertically. Only an actual zero
+  // can become the domain boundary of a surrounding fractional power.
+  if (value.linear) {
+    const x = linearZero(value.linear);
+    return x !== undefined && value(x) === 0 ? [x] : [];
+  }
+  return value.endpoints?.filter((x) => value(x) === 0) ?? [];
+}
+
+function combinedBreaks(left: Evaluator, right: Evaluator, extra: readonly number[] = []) {
+  if (!extra.length && !right.breaks) return left.breaks;
+  return [...new Set([...(left.breaks ?? []), ...(right.breaks ?? []), ...extra])];
+}
+
+function isContinuousFactor(value: Evaluator) {
+  return !!(value.exact || value.linear || value.continuousOnDomain);
+}
+
+function arithmetic(raw: Evaluator, left: Evaluator, operator: string, right: Evaluator): Evaluator {
+  raw.exact = combineFractions(left.exact, operator, right.exact);
+  if (raw.exact) return raw;
+  const line = linearArithmetic(left, operator, right);
+  if (line) {
+    // 3 * 0.3 - 0.9 is slightly negative in binary arithmetic. Correct only
+    // the exact rational zero of this subexpression, before applying powers
+    // or adding an offset. Nearby inputs retain their true domain.
+    const root = linearZero(line);
+    const result: Evaluator = root === undefined ? raw : (x) => {
+      const y = raw(x);
+      return x === root && Number.isFinite(y) ? 0 : y;
+    };
+    result.linear = line;
+    return result;
+  }
+  raw.breaks = combinedBreaks(left, right, operator === "/" ? zerosOf(right) : []);
+  if (operator !== "/" || right.exact?.numerator) {
+    raw.continuousOnDomain = isContinuousFactor(left) && isContinuousFactor(right);
+    if (raw.continuousOnDomain) {
+      // x*x, x^2 and abs(x) can each multiply another factor with its
+      // own root. Keep translated endpoints too, but never a missing value.
+      const candidates = [...(left.endpoints ?? []), ...(right.endpoints ?? [])];
+      if (operator === "*") {
+        if (left.linear) candidates.push(...zerosOf(left));
+        if (right.linear) candidates.push(...zerosOf(right));
+      }
+      raw.endpoints = [...new Set(candidates)].filter((x) => Number.isFinite(raw(x)));
+    } else if (asLinear(left) && operator !== "/") raw.endpoints = right.endpoints;
+    else if (asLinear(right)) raw.endpoints = left.endpoints;
+  }
+  return raw;
 }
 
 class Parser {
@@ -184,7 +243,7 @@ class Parser {
       const right = this.term();
       const previous = left;
       left = operator === "+" ? (x) => previous(x) + right(x) : (x) => previous(x) - right(x);
-      annotateArithmetic(left, previous, operator, right);
+      left = arithmetic(left, previous, operator, right);
     }
     return left;
   }
@@ -196,7 +255,7 @@ class Parser {
       const right = this.unary();
       const previous = left;
       left = operator === "*" ? (x) => previous(x) * right(x) : (x) => previous(x) / right(x);
-      annotateArithmetic(left, previous, operator, right);
+      left = arithmetic(left, previous, operator, right);
     }
     return left;
   }
@@ -206,7 +265,11 @@ class Parser {
     if (!this.matchOperator("^")) return left;
     // Powers bind before the leading sign, but the exponent can itself be signed.
     const right = this.unary();
-    if (!right.exact) return (x) => left(x) ** right(x);
+    if (!right.exact) {
+      const result: Evaluator = (x) => left(x) ** right(x);
+      result.breaks = combinedBreaks(left, right);
+      return result;
+    }
     const { numerator, denominator } = right.exact;
     const exponent = Number(numerator) / Number(denominator);
     const sign = denominator % 2n === 0n ? Number.NaN : numerator % 2n === 0n ? 1 : -1;
@@ -215,7 +278,11 @@ class Parser {
       return base < 0 ? sign * ((-base) ** exponent) : base ** exponent;
     };
     result.exact = combineFractions(left.exact, "^", right.exact);
-    if (numerator > 0n) result.rootX = rootEndpoint(left);
+    result.breaks = combinedBreaks(left, right, numerator < 0n ? zerosOf(left) : []);
+    if (numerator > 0n) {
+      result.endpoints = zerosOf(left);
+      result.continuousOnDomain = isContinuousFactor(left);
+    }
     return result;
   }
 
@@ -224,9 +291,11 @@ class Parser {
     if (this.matchOperator("-")) {
       const value = this.unary();
       const negate: Evaluator = (x) => -value(x);
-      if (value.exact) negate.exact = { ...value.exact, numerator: -value.exact.numerator };
-      if (value.linear) negate.linear = { slope: -value.linear.slope, intercept: -value.linear.intercept };
-      negate.rootX = value.rootX;
+      if (value.exact) negate.exact = negateFraction(value.exact);
+      if (value.linear) negate.linear = { slope: negateFraction(value.linear.slope), intercept: negateFraction(value.linear.intercept) };
+      negate.endpoints = value.endpoints;
+      negate.continuousOnDomain = value.continuousOnDomain;
+      negate.breaks = value.breaks;
       return negate;
     }
     return this.power();
@@ -245,7 +314,7 @@ class Parser {
     }
     if (token.type === "identifier") {
       this.index += 1;
-      if (token.value === "x") return Object.assign((x: number) => x, { linear: { slope: 1, intercept: 0 } });
+      if (token.value === "x") return Object.assign((x: number) => x, { linear: { slope: ONE, intercept: ZERO } });
       if (token.value === "pi") return () => Math.PI;
       if (token.value === "e") return () => Math.E;
       if (!Object.hasOwn(FUNCTIONS, token.value)) throw new Error(`Unknown function or constant "${token.value}".`);
@@ -254,8 +323,12 @@ class Parser {
       const argument = this.expression();
       if (!this.matchParen(")")) throw new Error(`Close the ${token.value} parentheses.`);
       const result: Evaluator = (x) => operation(argument(x));
+      result.breaks = argument.breaks;
+      if (["abs", "sqrt", "cbrt"].includes(token.value)) {
+        result.continuousOnDomain = isContinuousFactor(argument);
+      }
       if (token.value === "abs") {
-        result.rootX = argument.rootX ?? rootEndpoint(argument);
+        result.endpoints = argument.endpoints ?? zerosOf(argument);
         if (argument.exact) {
           const { numerator, denominator } = argument.exact;
           result.exact = { numerator: numerator < 0n ? -numerator : numerator, denominator };
@@ -263,7 +336,7 @@ class Parser {
       }
       if (token.value === "sqrt" || token.value === "cbrt") {
         result.exact = combineFractions(argument.exact, "^", { numerator: 1n, denominator: token.value === "sqrt" ? 2n : 3n });
-        result.rootX = rootEndpoint(argument);
+        result.endpoints = zerosOf(argument);
       }
       return result;
     }
@@ -362,6 +435,10 @@ function curvePath(
   yFor: (value: number) => number,
 ): string {
   const path: string[] = [];
+  const inWindow = (x: number) => xMin <= x && x <= xMax;
+  const breaks = new Set(evaluate.breaks?.filter(inWindow));
+  const endpoints = (evaluate.endpoints ?? []).filter((x) => inWindow(x) && !breaks.has(x));
+  const landmarks = [...new Set([...endpoints, ...breaks])];
   let previousEnd = "";
   let budget = 8192;
   // A periodic curve can land on zero at every endpoint *and* midpoint.
@@ -421,7 +498,7 @@ function curvePath(
         || (y0 > probeY && probeY > midY && midY > y1));
     // A continuous root can span many vertical pixels even between adjacent
     // doubles. Its monotone tail lies entirely within this sub-pixel column.
-    const rootTail = (x0 === evaluate.rootX || x1 === evaluate.rootX)
+    const rootTail = (endpoints.includes(x0) || endpoints.includes(x1))
       && xFor(x1) - xFor(x0) < 0.001 && Number.isFinite(y0) && Number.isFinite(y1)
       && ((y0 <= probeY && probeY <= midY && midY <= y1)
         || (y0 >= probeY && probeY >= midY && midY >= y1));
@@ -444,24 +521,34 @@ function curvePath(
     };
     const start = clipped(x0, y0);
     const end = clipped(x1, y1);
-    if (start === end) return;
+    // A pole may clip both branches to the same rounded boundary point.
+    if (!Number.isFinite(y0)) previousEnd = "";
+    if (start === end) {
+      if (!Number.isFinite(y1)) previousEnd = "";
+      return;
+    }
     if (start !== previousEnd) path.push(`M ${start}`);
     path.push(`L ${end}`);
-    previousEnd = end;
+    previousEnd = Number.isFinite(y1) ? end : "";
   };
-  let x = xMin;
-  let y = evaluate(x);
-  for (let index = 1; index < SAMPLE_COUNT; index += 1) {
-    const nextX = xMin + index / (SAMPLE_COUNT - 1) * (xMax - xMin);
-    const nextY = evaluate(nextX);
-    // Sample a translated root exactly even when it falls between grid points.
-    const root = evaluate.rootX;
-    if (root !== undefined && x < root && root < nextX) {
-      const rootY = evaluate(root);
-      segment(x, y, root, rootY, 0);
-      segment(root, rootY, nextX, nextY, 0);
-    } else segment(x, y, nextX, nextY, 0);
-    x = nextX;
+  // Insert the proven endpoints and breaks as knots, replacing any interior grid
+  // sample in the same subpixel column. Evaluating both 0.3 and its next
+  // representable neighbour can otherwise split a single steep tail.
+  const knots = [xMin];
+  for (let index = 1; index < SAMPLE_COUNT - 1; index += 1) {
+    const x = xMin + index / (SAMPLE_COUNT - 1) * (xMax - xMin);
+    if (!landmarks.some((root) => Math.abs(xFor(root) - xFor(x)) < 0.001)) knots.push(x);
+  }
+  knots.push(xMax);
+  if (landmarks.length) {
+    knots.push(...landmarks.filter((x) => xMin < x && x < xMax));
+    knots.sort((a, b) => a - b);
+  }
+  let y = evaluate(xMin);
+  for (let index = 1; index < knots.length; index += 1) {
+    const nextY = evaluate(knots[index]);
+    segment(knots[index - 1], y, knots[index], nextY, 0);
+    if (breaks.has(knots[index])) previousEnd = "";
     y = nextY;
   }
   if (!path.length) throw new Error("Found no visible curve. Check the domain or try a narrower x range.");

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   assertClipboardTextPayloadsWithinLimit,
   clipboardElementsContainBlockedContent,
@@ -185,6 +185,43 @@ describe("embedded content policy", () => {
       expect(item.types).toEqual([]);
       guard.restore();
     } finally {
+      if (descriptor) Object.defineProperty(navigator, "clipboard", descriptor);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
+  });
+
+  it("keeps the text fallback and its errors in the originating scene load", async () => {
+    const descriptor = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    const read = vi.fn(async () => { throw new Error("Use text instead"); });
+    const readText = vi.fn(async () => "Today's example");
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { read, readText } });
+    let generation = 0;
+    const failed = vi.fn();
+    const guard = installSafeClipboardReadGuard(() => {
+      const started = generation;
+      return () => generation === started;
+    }, failed);
+    try {
+      const pending = navigator.clipboard.read();
+      generation++;
+      await expect(pending).resolves.toEqual([]);
+      expect(readText).not.toHaveBeenCalled();
+      readText.mockImplementationOnce(async () => {
+        generation++;
+        throw new Error("Previous page");
+      });
+      await expect(navigator.clipboard.read()).resolves.toEqual([]);
+      expect(failed).not.toHaveBeenCalled();
+      const [item] = await navigator.clipboard.read();
+      expect(item.types).toEqual(["text/plain"]);
+      expect(await (await item.getType("text/plain")).text()).toBe("Today's example");
+      generation++;
+      await expect(item.getType("text/plain")).rejects.toMatchObject({ name: "AbortError" });
+      readText.mockRejectedValueOnce(new Error("No clipboard permission"));
+      await expect(navigator.clipboard.read()).resolves.toEqual([]);
+      expect(failed).toHaveBeenCalledOnce();
+    } finally {
+      guard.restore();
       if (descriptor) Object.defineProperty(navigator, "clipboard", descriptor);
       else Reflect.deleteProperty(navigator, "clipboard");
     }
