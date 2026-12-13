@@ -3568,6 +3568,7 @@ export default function App() {
   const classroomTimePointerActiveRef = useRef(false);
   const classroomTimeSchedulerRunningRef = useRef(false);
   const classroomTimeAsyncOperationGenerationRef = useRef(0);
+  const pendingClassroomTimeControlRef = useRef<ClassroomTimeSchedulerPublicationFence | null>(null);
   const classroomTimeStagedTransactionIdsRef = useRef(new Set<string>());
   const classroomTimeSchedulerIndexRef = useRef<ClassroomTimeSchedulerIndex>(
     createClassroomTimeSchedulerIndex(null),
@@ -9418,6 +9419,7 @@ export default function App() {
       try {
         operationFence = beginClassroomTimeAsyncOperation();
         if (!operationFence) return;
+        pendingClassroomTimeControlRef.current = operationFence;
         const alarmEnabled = (
           selection.metadata.kind === "timer"
           || selection.metadata.kind === "pomodoro"
@@ -9553,6 +9555,10 @@ export default function App() {
           }
         }
         setErrorMessage(error instanceof Error ? error.message : String(error));
+      } finally {
+        if (pendingClassroomTimeControlRef.current === operationFence) {
+          pendingClassroomTimeControlRef.current = null;
+        }
       }
     })();
   }, [
@@ -10280,6 +10286,18 @@ export default function App() {
       const ticked = tickClassroomTimeWidgets(liveElements, now, renderContext);
       if (ticked === liveElements) return;
       const files = api.getFiles();
+      // A clock may redraw while a control waits for audio or the alarm lock.
+      // Advance its expected content only from an intact pre-tick scene to this
+      // exact renderer output. A real edit or a newer operation still wins.
+      const pendingControl = pendingClassroomTimeControlRef.current;
+      if (pendingControl && isCurrentClassroomTimeAsyncOperation(pendingControl, true)) {
+        pendingControl.elementContentFingerprint = classroomTimeOperationSceneSignature(
+          currentProject.scenes[activeSceneId],
+          ticked,
+          files,
+          transientDarkPdfFileIdsRef.current,
+        ).elementContentFingerprint;
+      }
       classroomTimeTickFenceRef.current.push({
         sceneId: activeSceneId,
         elementFingerprint: classroomTimeElementFingerprint(ticked),
@@ -10311,6 +10329,7 @@ export default function App() {
     api,
     deliverClassroomAlarmBatch,
     flushAutosave,
+    isCurrentClassroomTimeAsyncOperation,
     pausePublishedClassroomAlarmIdentities,
     rollbackPreparedClassroomAlarmReceipts,
     stageProjectMutationForAutosave,

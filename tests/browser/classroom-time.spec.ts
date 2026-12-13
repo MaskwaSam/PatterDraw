@@ -1571,6 +1571,78 @@ test("renders a device-only Calendar row in the visual PDF snapshot without arch
   expect(pdfInkPixels(withDevice)).toBeGreaterThan(pdfInkPixels(baseline) + 20);
 });
 
+async function startDashboardAcrossClockRedraw(page: Page, editBoard: boolean) {
+  await openWidgetDialog(page, "dashboard");
+  await addOpenWidget(page, "dashboard");
+  const initial = await waitForOnlyWidget(page, "dashboard");
+  expect(initial.timerRuntime?.status).toBe("idle");
+  const overlay = page.getByTestId("classroom-time-overlay");
+  await installAlarmWriteLockGate(page);
+  try {
+    await overlay.getByRole("button", { name: "Start", exact: true }).click();
+    await expect.poll(() => alarmWriteLockRequestCount(page)).toBe(1);
+    if (editBoard) {
+      const bounds = await page.locator(".editor-host").boundingBox();
+      if (!bounds) throw new Error("The dashboard board is unavailable.");
+      await page.locator(".editor-host .excalidraw").focus();
+      await page.keyboard.press("r");
+      await expect(page.getByTestId("toolbar-rectangle")).toBeChecked({ timeout: 6_000 });
+      await page.mouse.move(bounds.x + 330, bounds.y + 240);
+      await page.mouse.down();
+      await page.mouse.move(bounds.x + 410, bounds.y + 320, { steps: 8 });
+      await page.mouse.up();
+      await expect.poll(() => savedBoardRectangles(page), { timeout: 15_000 }).toBe(1);
+    }
+    const clock = await liveWidgetRoleText(page, "dashboard-clock-primary");
+    expect(clock).toBeTruthy();
+    await expect.poll(async () => {
+      const next = await liveWidgetRoleText(page, "dashboard-clock-primary");
+      return Boolean(next && next !== clock);
+    }, { timeout: 10_000 }).toBe(true);
+  } finally {
+    await releaseAlarmWriteLockGate(page);
+  }
+  // A second write must have activated or rolled back the staged alarm.
+  await expect.poll(() => alarmWriteLockRequestCount(page)).toBeGreaterThanOrEqual(2);
+  return initial.ownerId;
+}
+
+async function savedBoardRectangles(page: Page) {
+  return activeScene(await autosavedProject(page))?.elements.filter((element) => (
+    !element.isDeleted && element.type === "rectangle" && !element.customData?.classroomTimeWidget
+  )).length;
+}
+
+async function dashboardAlarms(page: Page) {
+  const registry = await localStorageJson<{
+    jobs?: Array<Record<string, unknown>>;
+    stagedTransactions?: unknown[];
+  }>(page, ALARM_REGISTRY_KEY);
+  return { jobs: registry?.jobs ?? [], staged: registry?.stagedTransactions?.length ?? 0 };
+}
+
+test("a dashboard clock redraw cannot cancel Start while the alarm write is pending", async ({ page }) => {
+  const ownerId = await startDashboardAcrossClockRedraw(page, false);
+  await expect.poll(async () => (await waitForOnlyWidget(page, "dashboard")).timerRuntime?.status,
+    { timeout: 10_000 }).toBe("running");
+  const running = await waitForOnlyWidget(page, "dashboard");
+  await expect.poll(() => dashboardAlarms(page)).toEqual({
+    jobs: [expect.objectContaining({
+      ownerId, target: "timer", deadlineMs: running.timerRuntime?.deadlineMs, deliveryState: "pending",
+    })],
+    staged: 0,
+  });
+  await expect(page.getByTestId("classroom-time-overlay")
+    .getByRole("button", { name: "Pause", exact: true })).toBeVisible();
+});
+
+test("a dashboard clock redraw cannot hide a board edit during Start", async ({ page }) => {
+  await startDashboardAcrossClockRedraw(page, true);
+  await expect.poll(() => dashboardAlarms(page)).toEqual({ jobs: [], staged: 0 });
+  expect((await waitForOnlyWidget(page, "dashboard")).timerRuntime?.status).toBe("idle");
+  expect(await savedBoardRectangles(page)).toBe(1);
+});
+
 test("rekeys and pauses Dashboard duplicates, paste, and library transfer while preserving calendar events", async ({ context, page }) => {
   test.setTimeout(120_000);
   await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: new URL(page.url()).origin });
