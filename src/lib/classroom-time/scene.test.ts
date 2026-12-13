@@ -961,6 +961,40 @@ describe("classroom time widget duplication and freezing", () => {
     expect(metadata(sourceShell).ownerId).toBe("source-owner");
   });
 
+  it.each(["calendar", "dashboard"] as const)("detaches only project labels from a %s, including stale and deleted rows", (kind) => {
+    const now = new Date(2026, 7, 19, 10).getTime();
+    const owner = "detach-one";
+    const base = createDefaultClassroomTimeWidgetMetadata(kind, owner);
+    if (base.kind !== "calendar" && base.kind !== "dashboard") throw new Error("Expected a calendar.");
+    const created = create(kind, owner, {
+      now,
+      metadata: { ...base, calendar: { ...base.calendar, view: "agenda" } },
+      renderContext: { calendarEventsByOwner: { [owner]: [
+        { date: "2026-08-19", label: "Private title", note: "Private note", color: "#BE123C" },
+        { date: "2026-08-20", label: "Private extra", color: "#BE123C" },
+      ] } },
+    });
+    const row = created.elements.find((e) => e.type === "text" && e.text.includes("Private title"));
+    if (!row) throw new Error("Expected a live device event.");
+    const other = create("clock", "other-owner").elements;
+    const input = [
+      ...other, ...created.elements,
+      { ...row, id: "stale-copy" }, { ...row, id: "removed-copy", isDeleted: true },
+    ] as ExcalidrawElement[];
+    const project = createClassroomCalendarStoreV1("project", [
+      { ...calendarEvent("project-public", "2026-08-19", "Public lesson"), note: "Bring rulers" },
+    ]);
+    for (const store of [undefined, project]) {
+      const frozen = ungroupClassroomTimeWidget(input, owner, now, store);
+      expect(JSON.stringify(frozen)).not.toMatch(/Private|#BE123C/);
+      expect(frozen.filter((e) => e.type === "text" && !e.isDeleted && e.text.includes("Public lesson — Bring rulers")))
+        .toHaveLength(store ? 1 : 0);
+      expect(frozen.some((e) => classroomTimeWidgetOwnerId(e) === owner)).toBe(false);
+      other.forEach((e, index) => expect(frozen[index]).toBe(e));
+    }
+    expect(JSON.stringify(input)).toContain("Private note");
+  });
+
   it("materializes once and removes live metadata when explicitly ungrouped", () => {
     const created = createClassroomTimeWidgetScene({
       metadata: timerMetadata("freeze-owner", 1_000, 60_000),

@@ -1500,6 +1500,42 @@ test("keeps all project events plus device events and round-trips the Calendar a
   expect(reopenedDeviceRecord?.store?.events ?? []).toEqual([]);
 });
 
+test("converting a calendar keeps project rows and never turns a device reminder into project text", async ({ page }) => {
+  const dialog = await openWidgetDialog(page, "calendar");
+  await dialog.getByRole("button", { name: "Calendar", exact: true }).click();
+  await dialog.getByRole("combobox", { name: "View", exact: true }).selectOption({ label: "Agenda" });
+  await dialog.getByRole("switch", { name: "Show weekends" }).check();
+  for (const [layer, title, note] of [
+    ["This project", "Public lesson", "Bring rulers"],
+    ["This device", "Private reminder", "Private note"],
+  ]) {
+    await dialog.getByRole("combobox", { name: "Save to", exact: true }).selectOption({ label: layer });
+    await dialog.getByLabel("Date", { exact: true }).fill("2026-09-08");
+    await dialog.getByLabel("Title", { exact: true }).fill(title);
+    await dialog.getByLabel("Optional note", { exact: true }).fill(note);
+    await dialog.getByRole("button", { name: "Add event", exact: true }).click();
+    await expect(dialog.getByText(layer === "This device"
+      ? "Event saved on this device." : "Event added to this project.", { exact: true })).toBeVisible();
+  }
+  await addOpenWidget(page, "calendar");
+  await waitForOnlyWidget(page, "calendar");
+  await expect.poll(() => liveSceneContainsText(page, "Private reminder")).toBe(true);
+  await page.getByRole("button", { name: "More classroom time actions" }).click();
+  await page.getByRole("menuitem", { name: "Convert to ordinary elements" }).click();
+  const project = await waitForWidgetCount(page, 0);
+  expect(JSON.stringify(project)).not.toMatch(/Private reminder|Private note/);
+  await expect.poll(() => liveSceneContainsText(page, "Private reminder")).toBe(false);
+  expect(await liveSceneContainsText(page, "Public lesson — Bring rulers")).toBe(true);
+  const download = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  const json = strFromU8(unzipSync(await downloadBytes(await download))["project.json"]);
+  expect(json).not.toMatch(/Private reminder|Private note/);
+  expect(json).toContain("Public lesson — Bring rulers");
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await expect.poll(() => liveSceneContainsText(page, "Public lesson — Bring rulers")).toBe(true);
+  expect(await liveSceneContainsText(page, "Private reminder")).toBe(false);
+});
+
 test("renders a device-only Calendar row in the visual PDF snapshot without archiving its title", async ({ page }) => {
   test.setTimeout(120_000);
   const deviceTitle = "PRIVATE_DEVICE_PDF_EVENT";
@@ -1625,6 +1661,199 @@ async function dashboardAlarms(page: Page) {
     stagedTransactions?: unknown[];
   }>(page, ALARM_REGISTRY_KEY);
   return { jobs: registry?.jobs ?? [], staged: registry?.stagedTransactions?.length ?? 0 };
+}
+
+async function startTestDashboard(page: Page) {
+  await openWidgetDialog(page, "dashboard");
+  await addOpenWidget(page, "dashboard");
+  const overlay = page.getByTestId("classroom-time-overlay");
+  await overlay.getByRole("button", { name: "Start", exact: true }).click();
+  await expect.poll(() => dashboardAlarms(page)).toEqual({
+    jobs: [expect.objectContaining({ target: "timer", deliveryState: "pending" })], staged: 0,
+  });
+  const original = await dashboardAlarms(page);
+  const deadlineMs = original.jobs[0].deadlineMs;
+  if (typeof deadlineMs !== "number") throw new Error("Missing timer deadline.");
+  await expect.poll(async () => (await waitForOnlyWidget(page, "dashboard")).timerRuntime)
+    .toMatchObject({ status: "running", deadlineMs });
+  return { overlay, original, deadlineMs };
+}
+
+test("two rapid minute adjustments extend one running timer twice across a delayed write", async ({ page }) => {
+  const { overlay, deadlineMs } = await startTestDashboard(page);
+  const add = overlay.getByRole("button", { name: "Add one minute" });
+  await installAlarmWriteLockGate(page);
+  try {
+    await add.click();
+    await expect.poll(() => alarmWriteLockRequestCount(page)).toBe(1);
+    await add.click();
+    await waitForDashboardClockTick(page);
+    expect(await alarmWriteLockRequestCount(page)).toBe(1);
+  } finally {
+    await releaseAlarmWriteLockGate(page);
+  }
+  const extended = deadlineMs + 120_000;
+  const expected = { jobs: [expect.objectContaining({ deliveryState: "pending", deadlineMs: extended })], staged: 0 };
+  await expect.poll(() => dashboardAlarms(page), { timeout: 10_000 }).toEqual(expected);
+  await expect.poll(async () => (await waitForOnlyWidget(page, "dashboard")).timerRuntime)
+    .toMatchObject({ status: "running", deadlineMs: extended });
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await expect(page.locator(".editor-host .excalidraw")).toBeVisible();
+  expect((await waitForOnlyWidget(page, "dashboard")).timerRuntime).toMatchObject({ status: "running", deadlineMs: extended });
+  expect(await dashboardAlarms(page)).toEqual(expected);
+});
+
+for (const failure of ["quota", "lost confirmation", "committed without confirmation", "read error"]) {
+  test("a minute adjustment handles " + failure + " without detaching the alarm", async ({ page }) => {
+    const { overlay, original, deadlineMs } = await startTestDashboard(page);
+    await page.evaluate(({ key, failure }) => {
+      const write = Storage.prototype.setItem;
+      const read = Storage.prototype.getItem;
+      const before = localStorage.getItem(key);
+      const fail = () => { throw new DOMException("Interrupted alarm storage", "QuotaExceededError"); };
+      let attempted = false;
+      Storage.prototype.getItem = function (name) {
+        if (this === localStorage && name === key && failure === "read error") fail();
+        return read.call(this, name);
+      };
+      Storage.prototype.setItem = function (name, value) {
+        if (this === localStorage && name === key) {
+          if (failure === "quota") fail();
+          if (failure === "lost confirmation" || failure === "committed without confirmation") {
+            if (!attempted) {
+              attempted = true;
+              write.call(this, name, value);
+              fail();
+            }
+            if (value === before && failure === "committed without confirmation") fail();
+          }
+        }
+        return write.call(this, name, value);
+      };
+    }, { key: ALARM_REGISTRY_KEY, failure });
+    await overlay.getByRole("button", { name: "Add one minute" }).click();
+    const confirmed = failure === "committed without confirmation";
+    if (!confirmed) {
+      await expect(page.locator(".error-toast")).toContainText("Could not confirm the extra minute");
+    }
+    const expectedDeadline = deadlineMs + (confirmed ? 60_000 : 0);
+    const expected = { status: "running", deadlineMs: expectedDeadline };
+    await expect.poll(async () => (await waitForOnlyWidget(page, "dashboard")).timerRuntime).toMatchObject(expected);
+    if (failure !== "read error") {
+      expect(await dashboardAlarms(page)).toEqual(confirmed ? {
+        jobs: [expect.objectContaining({ deadlineMs: expectedDeadline, deliveryState: "pending" })], staged: 0,
+      } : original);
+    }
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await expect(page.locator(".editor-host .excalidraw")).toBeVisible();
+    expect((await waitForOnlyWidget(page, "dashboard")).timerRuntime).toMatchObject(expected);
+    expect(await dashboardAlarms(page)).toEqual(confirmed ? {
+      jobs: [expect.objectContaining({ deadlineMs: expectedDeadline, deliveryState: "pending" })], staged: 0,
+    } : original);
+  });
+}
+
+test("a drawing made while adding a minute preserves the original running alarm", async ({ page }) => {
+  const { overlay, original, deadlineMs } = await startTestDashboard(page);
+  await installAlarmWriteLockGate(page);
+  try {
+    await overlay.getByRole("button", { name: "Add one minute" }).click();
+    await expect.poll(() => alarmWriteLockRequestCount(page)).toBe(1);
+    expect(await dashboardAlarms(page)).toEqual(original);
+    await drawDuringAlarmWrite(page);
+  } finally {
+    await releaseAlarmWriteLockGate(page);
+  }
+  await expect.poll(() => dashboardAlarms(page), { timeout: 8_000 }).toEqual(original);
+  expect((await waitForOnlyWidget(page, "dashboard")).timerRuntime).toMatchObject({ status: "running", deadlineMs });
+  expect(await savedBoardRectangles(page)).toBe(1);
+});
+
+test("Reset supersedes a delayed minute adjustment and its queued clicks", async ({ page }) => {
+  const { overlay, deadlineMs } = await startTestDashboard(page);
+  await installAlarmWriteLockGate(page);
+  try {
+    const add = overlay.getByRole("button", { name: "Add one minute" });
+    await add.click();
+    await expect.poll(() => alarmWriteLockRequestCount(page)).toBe(1);
+    await add.click();
+    expect((await waitForOnlyWidget(page, "dashboard")).timerRuntime)
+      .toMatchObject({ status: "running", deadlineMs });
+    await overlay.getByRole("button", { name: "Reset", exact: true }).click();
+  } finally {
+    await releaseAlarmWriteLockGate(page);
+  }
+  await expect.poll(() => dashboardAlarms(page)).toEqual({ jobs: [], staged: 0 });
+  await expect.poll(async () => (await waitForOnlyWidget(page, "dashboard")).timerRuntime)
+    .toMatchObject({ status: "idle" });
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await expect(page.locator(".editor-host .excalidraw")).toBeVisible();
+  expect((await waitForOnlyWidget(page, "dashboard")).timerRuntime).toMatchObject({ status: "idle" });
+  expect(await dashboardAlarms(page)).toEqual({ jobs: [], staged: 0 });
+});
+
+test("a refused extension still alerts at the original deadline without reloading", async ({ page }) => {
+  const dialog = await openWidgetDialog(page, "timer");
+  await dialog.getByRole("button", { name: "Timer", exact: true }).click();
+  await dialog.getByLabel("Timer minutes", { exact: true }).fill("0");
+  await dialog.getByLabel("Timer seconds", { exact: true }).fill("8");
+  await addOpenWidget(page, "timer");
+  const overlay = page.getByTestId("classroom-time-overlay");
+  await overlay.getByRole("button", { name: "Start", exact: true }).click();
+  await expect.poll(() => dashboardAlarms(page)).toEqual({
+    jobs: [expect.objectContaining({ deliveryState: "pending" })], staged: 0,
+  });
+  const original = await dashboardAlarms(page);
+  await page.evaluate((key) => {
+    const write = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (name, value) {
+      if (this === localStorage && name === key) {
+        Storage.prototype.setItem = write;
+        throw new DOMException("Insufficient storage for this change", "QuotaExceededError");
+      }
+      return write.call(this, name, value);
+    };
+  }, ALARM_REGISTRY_KEY);
+  await overlay.getByRole("button", { name: "Add one minute" }).click();
+  await expect(page.locator(".error-toast")).toContainText("Could not confirm the extra minute");
+  await page.locator(".error-toast").getByRole("button", { name: "Dismiss" }).click();
+  expect(await dashboardAlarms(page)).toEqual(original);
+  await expect(page.getByRole("alert").filter({ hasText: "Time is up" })).toBeVisible({ timeout: 15_000 });
+  await expect.poll(async () => (await waitForOnlyWidget(page, "timer")).runtime?.status).toBe("completed");
+  await expect.poll(() => dashboardAlarms(page)).toEqual({ jobs: [], staged: 0 });
+});
+
+for (const dismissal of ["Cancel", "Escape"]) {
+  test(dismissal + " retires a pending Customize save without discarding a newer draft", async ({ page }) => {
+    const { overlay, original, deadlineMs } = await startTestDashboard(page);
+    const dialog = page.getByRole("dialog", { name: "Customize Classroom Dashboard" });
+    const customize = overlay.getByRole("button", { name: "Customize" });
+    await customize.click();
+    await dialog.getByRole("button", { name: "Timer", exact: true }).click();
+    await dialog.getByLabel("Timer minutes", { exact: true }).fill("1");
+    await dialog.getByLabel("Timer seconds", { exact: true }).fill("17");
+    await installAlarmWriteLockGate(page);
+    const label = dialog.getByLabel("Widget label", { exact: true });
+    const save = dialog.getByRole("button", { name: "Save changes" });
+    try {
+      await save.click();
+      await expect.poll(() => alarmWriteLockRequestCount(page)).toBe(1);
+      await expect(save).toBeDisabled({ timeout: 5_000 });
+      await expect(dialog.getByLabel("Timer minutes", { exact: true })).toBeDisabled();
+      if (dismissal === "Escape") await page.keyboard.press("Escape");
+      else await dialog.getByRole("button", { name: "Cancel" }).click();
+      await expect(dialog).toHaveCount(0);
+      await customize.click();
+      await label.fill("Second unsaved lesson");
+    } finally {
+      await releaseAlarmWriteLockGate(page);
+    }
+    await waitForDashboardClockTick(page);
+    await expect(label).toHaveValue("Second unsaved lesson", { timeout: 5_000 });
+    expect(await dashboardAlarms(page)).toEqual(original);
+    expect((await waitForOnlyWidget(page, "dashboard")).timerRuntime).toMatchObject({ status: "running", deadlineMs });
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+  });
 }
 
 test("a dashboard clock redraw cannot cancel Start while the alarm write is pending", async ({ page }) => {

@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -63,7 +64,7 @@ export interface ClassroomTimeDialogProps {
     event: ClassroomCalendarEventDraft,
   ) => Promise<ClassroomCalendarEventCreateResult>;
   onRestoreDefaults: (kind: ClassroomTimeWidgetKind) => ClassroomTimeWidgetMetadataV1;
-  onSubmit: (metadata: ClassroomTimeWidgetMetadataV1) => void;
+  onSubmit: (metadata: ClassroomTimeWidgetMetadataV1, signal: AbortSignal) => Promise<void> | void;
   onTestAlarm: (tone: ClassroomAlarmTone) => void;
   onUseAsDefault: (metadata: ClassroomTimeWidgetMetadataV1) => void;
   returnFocusRef?: RefObject<HTMLElement>;
@@ -326,13 +327,33 @@ export function ClassroomTimeDialog({
   returnFocusRef,
 }: ClassroomTimeDialogProps) {
   const firstControlRef = useRef<HTMLInputElement>(null);
+  const pendingSave = useRef<AbortController | null>(null);
+  const [saving, setSaving] = useState(false);
+  useLayoutEffect(() => () => pendingSave.current?.abort(), []);
+  const cancel = () => {
+    pendingSave.current?.abort();
+    onCancel();
+  };
   const dialogRef = useModalDialog<HTMLElement>({
     initialFocusRef: firstControlRef,
-    onClose: onCancel,
+    onClose: cancel,
     restoreFocus: true,
     returnFocusRef,
   });
   const [metadata, setMetadata] = useState(() => cloneMetadata(initialMetadata));
+  const submit = async () => {
+    if (pendingSave.current) return;
+    const controller = new AbortController();
+    pendingSave.current = controller;
+    setSaving(true);
+    try {
+      const result = onSubmit(metadata, controller.signal);
+      if (result) await result;
+    } finally {
+      pendingSave.current = null;
+      if (!controller.signal.aborted) setSaving(false);
+    }
+  };
   const sections = useMemo(() => availableSections(metadata.kind), [metadata.kind]);
   const [section, setSection] = useState<InspectorSection>(sections[0]);
   const [savedDefault, setSavedDefault] = useState(false);
@@ -442,7 +463,7 @@ export function ClassroomTimeDialog({
   };
 
   return (
-    <div className="classroom-time-dialog-backdrop" role="presentation" onMouseDown={onCancel}>
+    <div className="classroom-time-dialog-backdrop" role="presentation" onMouseDown={cancel}>
       <section
         ref={dialogRef}
         className="classroom-time-dialog"
@@ -459,7 +480,7 @@ export function ClassroomTimeDialog({
             <h2 id="classroom-time-dialog-title">{mode === "update" ? "Customize" : "Add"} {KIND_LABELS[metadata.kind]}</h2>
             <p id="classroom-time-dialog-help">Widgets and project events are saved in this PatterDraw project. Alarm sound and new-widget defaults stay on this device; device events are not added to project files.</p>
           </div>
-          <button type="button" aria-label="Close classroom time settings" onClick={onCancel}>×</button>
+          <button type="button" aria-label="Close classroom time settings" onClick={cancel}>×</button>
         </header>
 
         <div
@@ -482,6 +503,7 @@ export function ClassroomTimeDialog({
             <button
               type="button"
               className="classroom-time-secondary-button"
+              disabled={saving}
               onClick={() => setMetadata(updateAppearance(
                 metadata,
                 readableClassroomTimeAppearance(metadata.appearance, previewAppearance.theme),
@@ -495,13 +517,14 @@ export function ClassroomTimeDialog({
             <button
               key={candidate}
               type="button"
+              disabled={saving}
               aria-current={section === candidate ? "page" : undefined}
               onClick={() => setSection(candidate)}
             >{candidate[0].toUpperCase() + candidate.slice(1)}</button>
           ))}
         </nav>
 
-        <div className="classroom-time-dialog-body">
+        <fieldset className="classroom-time-dialog-body" disabled={saving} aria-busy={saving}>
           {section === "appearance" ? (
             <div className="classroom-time-settings-section" data-testid="classroom-time-appearance-settings">
               <h3>Appearance</h3>
@@ -630,25 +653,25 @@ export function ClassroomTimeDialog({
               {!Object.values(metadata.panels).some(Boolean) ? <p className="classroom-time-field-error" role="alert">Keep at least one dashboard panel on.</p> : null}
             </div>
           ) : null}
-        </div>
+        </fieldset>
 
         <footer className="classroom-time-dialog-actions">
-          <span role="status" aria-live="polite">{savedDefault ? "Saved as the default for new widgets." : ""}</span>
-          <button type="button" onClick={() => {
+          <span role="status" aria-live="polite">{saving ? "Saving changes…" : savedDefault ? "Saved as the default for new widgets." : ""}</span>
+          <button type="button" disabled={saving} onClick={() => {
             const restored = onRestoreDefaults(metadata.kind);
             setMetadata(cloneMetadata(restored));
             setSavedDefault(false);
           }}>Restore defaults</button>
-          <button type="button" onClick={() => {
+          <button type="button" disabled={saving} onClick={() => {
             onUseAsDefault(metadata);
             setSavedDefault(true);
           }}>Use as default</button>
-          <button type="button" onClick={onCancel}>Cancel</button>
+          <button type="button" onClick={cancel}>Cancel</button>
           <button
             type="button"
             className="is-primary"
-            disabled={!!timeZoneError || (metadata.kind === "dashboard" && !Object.values(metadata.panels).some(Boolean))}
-            onClick={() => onSubmit(metadata)}
+            disabled={saving || !!timeZoneError || (metadata.kind === "dashboard" && !Object.values(metadata.panels).some(Boolean))}
+            onClick={() => void submit()}
           >{mode === "update" ? "Save changes" : `Add ${KIND_LABELS[metadata.kind]}`}</button>
         </footer>
       </section>

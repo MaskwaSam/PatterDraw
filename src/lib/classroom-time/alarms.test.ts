@@ -19,6 +19,7 @@ import {
   createClassroomAlarmJob,
   createEmptyClassroomAlarmRegistry,
   dueClassroomAlarmJobs,
+  extendPendingClassroomAlarm,
   hasClassroomAlarmCancellationTombstone,
   hasClassroomAlarmDeliveredGeneration,
   hasClassroomAlarmDeliveredTombstone,
@@ -151,6 +152,52 @@ function switchableAudioContext() {
 }
 
 describe("classroom alarm registry", () => {
+  it("extends exactly one pending job in one write, then publishes against the verified alarm", async () => {
+    const storage = mapStorage();
+    const original = job();
+    const second = job({ id: "other", ownerId: "other-widget" });
+    const next = job({ createdAtMs: START + 1, deadlineMs: original.deadlineMs + 60_000 });
+    await startClassroomAlarmJobs([original, second], START, storage);
+    const write = vi.spyOn(storage, "setItem");
+    const publish = vi.fn(() => {
+      expect(readClassroomAlarmRegistry(storage).jobs).toContainEqual(next);
+    });
+    const result = await extendPendingClassroomAlarm(original, next, START + 1, () => {
+      expect(readClassroomAlarmRegistry(storage).jobs).toContainEqual(original);
+      return publish;
+    }, storage);
+    expect(result.status).toBe("persisted");
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(publish).toHaveBeenCalledOnce();
+    expect(result.registry.stagedTransactions).toBeUndefined();
+    expect(result.registry.jobs).toHaveLength(2);
+    expect(result.registry.jobs).toContainEqual(second);
+
+    // A later click prepared against the old scene cannot replace a newer
+    // generation, even when it proposes a still later deadline.
+    const stale = await extendPendingClassroomAlarm(original, {
+      ...next, createdAtMs: START + 2,
+    }, START + 2, () => publish, storage);
+    expect(stale.status).toBe("rolled-back");
+    expect(readClassroomAlarmRegistry(storage)).toEqual(result.registry);
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(publish).toHaveBeenCalledOnce();
+  });
+
+  it("preserves both timers if preparing or publishing a minute adjustment fails", async () => {
+    const storage = mapStorage();
+    const original = job();
+    const second = job({ id: "other", ownerId: "other-widget" });
+    const next = job({ createdAtMs: START + 1, deadlineMs: original.deadlineMs + 60_000 });
+    const before = await startClassroomAlarmJobs([original, second], START, storage);
+    const fail = () => { throw new Error("Board changed"); };
+    for (const prepare of [fail, () => fail]) {
+      const result = await extendPendingClassroomAlarm(original, next, START + 1, prepare, storage);
+      expect(result.status).toBe("rolled-back");
+      expect(readClassroomAlarmRegistry(storage)).toEqual(before.registry);
+    }
+  });
+
   it("strictly validates jobs and registries", () => {
     const valid = job();
     expect(parseClassroomAlarmJob(valid)).toEqual(valid);

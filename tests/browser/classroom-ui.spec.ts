@@ -10438,6 +10438,54 @@ test("Math panel keeps separate fractional number lines and a reordered annotate
   expect(blue).toBeGreaterThan(100);
 });
 
+for (const workspace of ["board", "PDF"]) {
+  test("equations insert, edit and persist as standalone MathJax images on a " + workspace, async ({ page }) => {
+    if (workspace === "PDF") await openTestPdf(page);
+    type MathProject = {
+      activeSceneId: string;
+      scenes: Record<string, {
+        elements: Array<{ id: string; fileId: string; isDeleted: boolean; customData?: { classroomLatex?: { source: string } } }>;
+        files: Record<string, { dataURL: string }>;
+      }>;
+    };
+    const equation = (project: MathProject | undefined) => {
+      const scene = project?.scenes[project.activeSceneId];
+      const images = scene?.elements.filter((el) => !el.isDeleted && el.customData?.classroomLatex);
+      if (!scene || images?.length !== 1) return null;
+      const image = images[0];
+      const svg = Buffer.from(scene.files[image.fileId].dataURL.split(",")[1], "base64").toString();
+      return { id: image.id, source: image.customData?.classroomLatex?.source, svg };
+    };
+    const saved = async () => equation(await keyvalValue<MathProject>(page, "patterdraw:autosave:project:v1"));
+    let id: string | undefined;
+    for (const source of ["x", "x^2+12x+36", "\\frac{1}{2}", "\\sqrt{2}", "1+1=2", "\\pi"]) {
+      await page.getByRole("button", { name: "Insert", exact: true }).click();
+      await page.getByRole("menuitem", { name: /Equation/ }).click();
+      const dialog = page.getByRole("dialog", { name: id ? "Edit equation" : "Insert equation" });
+      await dialog.getByLabel("LaTeX", { exact: true }).fill(source);
+      await dialog.getByRole("img", { name: "Preview of " + source, exact: true })
+        .evaluate((image: HTMLImageElement) => image.decode());
+      await dialog.getByRole("button", { name: id ? "Update equation" : "Insert equation" }).click();
+      await expect(dialog).toHaveCount(0, { timeout: 10_000 });
+      await expect.poll(saved).toMatchObject({ source });
+      const result = await saved();
+      expect(result?.svg).toContain("<path");
+      expect(result?.svg).not.toMatch(/<use\b|(?:xlink:)?href=/);
+      if (id) expect(result?.id).toBe(id);
+      id = result?.id;
+    }
+    const last = await saved();
+    const download = page.waitForEvent("download");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    const bytes = await downloadBytes(await download);
+    expect(equation(JSON.parse(strFromU8(unzipSync(bytes)["project.json"])))).toEqual(last);
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await expect(page.locator(".editor-host .excalidraw")).toBeVisible();
+    await expect(page.getByTestId("scene-hydration-input-guard")).toHaveCount(0);
+    expect(await saved()).toEqual(last);
+  });
+}
+
 test("Math panel cancels a pending unit circle and commits repeated activation only once", async ({ page }) => {
   const open = page.getByTestId("topbar-math");
   const panel = page.getByRole("dialog", { name: "Math tools", exact: true });

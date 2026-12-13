@@ -125,7 +125,9 @@ function mathJaxConfiguration(): Record<string, unknown> {
       font: "mathjax-newcm",
       fontPath: "[fonts]/%%FONT%%-font",
     },
-    svg: { fontCache: "local" },
+    // Persisted images must stand alone. Emit paths for each glyph so the
+    // preview and the saved image use the same SVG without href references.
+    svg: { fontCache: "none" },
     options: {
       enableMenu: false,
       enableExplorer: false,

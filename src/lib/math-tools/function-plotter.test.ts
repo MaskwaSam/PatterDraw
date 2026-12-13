@@ -40,6 +40,71 @@ describe("safe local function plotter", () => {
     expect(endpointPath("((x^2-1)*(x+3))^0.01")).toContain("162.00 374.00 M 382.00 374.00");
   });
 
+  it.each([
+    ["((x-sqrt(2))*(x+sqrt(2)))^0.01", "(x^2-2)^0.01"],
+    ["(x^3-1)^0.01", "((x-1)*(x^2+x+1))^0.01"],
+    ["(x*x*x-1)^0.01", "(x^3-1)^0.01"],
+    ["(x^2*x-1)^0.01", "(x^3-1)^0.01"],
+    ["(x*x^2-1)^0.01", "(x^3-1)^0.01"],
+    ["((x+1)*(x+1)*(x+1)-2)^0.01", "((x+1)^3-2)^0.01"],
+    ["(x^(1/2)-1)^0.01", "(sqrt(x)-1)^0.01"],
+    ["(x^0.5-1)^0.01", "(sqrt(x)-1)^0.01"],
+    ["(x^(2/3)-1)^0.01", "(cbrt(x)^2-1)^0.01"],
+    ["(x^2-1)^0.01+pi/4", "(x^2-1)^0.01+0.7853981633974483"],
+    ["(x^2-1)^0.01+e/2", "(x^2-1)^0.01+1.3591409142295225"],
+  ])("preserves the same branch endpoints for %s and %s", (expression, equivalent) => {
+    const boundaries = (source: string) => endpointPath(source).split("M ").slice(1).map((branch) => {
+      const points = branch.trim().split(" L ");
+      return [points[0], points.at(-1)];
+    });
+    expect(boundaries(expression)).toEqual(boundaries(equivalent));
+  });
+
+  it.each([
+    ["(sqrt(x)-1)^0.01", 1],
+    ["(x^(1/3)+1)^0.01", -1],
+    ["(x*x*x*x*x-2)^0.01", 2 ** 0.2],
+    ["((x+0.25)^5-3)^0.01", 3 ** 0.2 - 0.25],
+    ["((2*x+1)^7-2)^0.01", (2 ** (1 / 7) - 1) / 2],
+    ["((2*x+1)^(1/3)-1.5)^0.01", 1.1875],
+    ["(2*x^3-4)^0.01", Math.cbrt(2)],
+    ["(x^3+3)^0.01", -Math.cbrt(3)],
+    ["(cbrt(x)-0.5)^0.01", 0.125],
+    ["(x-pi/3)^0.01", Math.PI / 3],
+  ] as const)("starts %s at its real boundary, even between sample points", (expression, root) => {
+    const path = endpointPath(expression);
+    expect(path.match(/M /g)).toHaveLength(1);
+    expect(path.startsWith("M " + (272 + 110 * root).toFixed(2) + " 374.00 ")).toBe(true);
+  });
+
+  it("reaches both intercepts of a shifted sixth power without drawing back into the gap", () => {
+    const path = endpointPath("((2*x+1)^6-2)^0.01");
+    expect(path).toContain("155.26 374.00 M 278.74 374.00");
+  });
+
+  it("keeps a translated root just beyond the origin outside the domain at zero", () => {
+    const source = "((x+1)^3-1.0000000000000002)^0.01";
+    expect(compileFunctionExpression(source).evaluator(0)).toBeNaN();
+    expect(endpointPath(source)).toMatch(/^M 272\.00 374\.00 /);
+  });
+
+  it.each([1_000_000, 1_000_000_000_000])("retains a thin interior peak when the scale is %i", (scale) => {
+    const path = endpointPath("sqrt(1-" + scale + "*abs(sin(x)))");
+    expect(path).toContain("272.00 264.00");
+    expect(path.match(/M /g)).toHaveLength(1);
+  });
+
+  it("keeps missing points and poles separate from finite translated roots", () => {
+    for (const base of ["x-sqrt(2)", "x^3-1", "x^3+3", "sqrt(x)-1", "x*x*x-1", "x^0.5-1"]) {
+      const hole = endpointPath("(" + base + ")/(" + base + ")");
+      expect(hole.match(/M /g), base).toHaveLength(2);
+      expect(endpointPath("0.1/abs(" + base + ")^0.01").match(/M /g), base).toHaveLength(2);
+    }
+    expect(endpointPath("1/((x^3-1)^0.01+pi/4)")).toMatch(/^M 382\.00 233\.94 /);
+    expect(endpointPath("(sqrt(x)+1)^0.01")).not.toContain("382.00 374.00");
+    expect(compileFunctionExpression("(-8)^(sqrt(2)/3)").evaluator(0)).toBeNaN();
+  });
+
   it("keeps an expanded quadratic's exact positive minimum above the axis", () => {
     const expression = "(x^2-0.6*x+0.09000000000000000001)^0.005";
     const { evaluator } = compileFunctionExpression(expression);

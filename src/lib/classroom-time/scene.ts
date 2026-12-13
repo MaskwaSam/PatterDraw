@@ -2008,17 +2008,27 @@ export function ungroupClassroomTimeWidget(
   elements: readonly ExcalidrawElement[],
   ownerId: string,
   now = Date.now(),
-  renderContext: ClassroomTimeRenderContext = {},
+  projectCalendar?: ClassroomProjectCalendarStoreV1 | null,
+  boardTheme: ClassroomTimeBoardTheme = "light",
 ): readonly ExcalidrawElement[] {
   if (!isClassroomTimeId(ownerId)) return elements;
-  const materialized = tickClassroomTimeWidgets(elements, now, renderContext);
-  let changed = false;
-  const ungrouped = materialized.map((element) => {
-    if (classroomTimeWidgetOwnerId(element) !== ownerId) return element;
-    changed = true;
-    return stripClassroomMarker(element, ownerId, now);
+  const owned = elements.filter((element) => classroomTimeWidgetOwnerId(element) === ownerId);
+  if (!owned.length) return elements;
+  // Once markers are stripped even deleted labels are ordinary project text.
+  // Rebuild just this widget from the project layer before crossing that boundary.
+  const renderContext = { ...projectOnlyPersistenceRenderContext(owned, projectCalendar, now), boardTheme };
+  const prepared = tombstoneTransientCalendarLabels(owned, renderContext, now);
+  const reconciled = reconcileClassroomTimeWidgets(prepared, { now, renderContext });
+  const detached = new Map(scrubDeletedCalendarLabelText(reconciled.elements, now).map((element) =>
+    [element.id, stripClassroomMarker(element, ownerId, now)] as const));
+  const ungrouped = elements.map((element) => {
+    const replacement = detached.get(element.id);
+    if (!replacement) return element;
+    detached.delete(element.id);
+    return replacement;
   });
-  return changed ? ungrouped : elements;
+  // A device event may have displaced a project row from the live layout.
+  return [...ungrouped, ...detached.values()];
 }
 
 export function materializeClassroomTimeWidgetsForExport(

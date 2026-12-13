@@ -5,6 +5,12 @@ type Fraction = { numerator: bigint; denominator: bigint };
 type Polynomial = { a: Fraction; b: Fraction; c: Fraction };
 type Evaluator = ((x: number) => number) & {
   exact?: Fraction;
+  // An x-independent value may be irrational. It must never be used to
+  // infer an exact rational exponent or a negative base's real branch.
+  constant?: number;
+  preimages?: (levels: readonly number[]) => readonly number[];
+  // scale * (x - origin)^degree, for repeated factors such as (x+1)^2*(x+1).
+  powerTerm?: { scale: number; origin: number; degree: number };
   // A polynomial a*x² + b*x + c has known real zeros. Other points,
   // such as the endpoint of a shifted root, can be finite and nonzero.
   polynomial?: Polynomial;
@@ -178,6 +184,22 @@ function decimal(value: Fraction): number {
   return Number(value.numerator) / Number(value.denominator);
 }
 
+function constantValue(value: Evaluator) {
+  return value.exact ? decimal(value.exact) : value.constant;
+}
+
+// Work backwards through a chain of invertible operations, e.g. solve
+// sqrt(2x+1) = 3 by solving 2x+1 = 9. Batch levels so nested even powers
+// cannot generate an exponential tree of calls.
+function invert(input: Evaluator, step: (level: number) => number | number[]) {
+  const inner = input.preimages;
+  if (!inner) return;
+  return (levels: readonly number[]) => {
+    const values = [...new Set(levels.flatMap(step).filter(Number.isFinite))];
+    return values.length && values.length <= 32 ? inner(values) : [];
+  };
+}
+
 function polynomialZeros({ a, b, c }: Polynomial): number[] | undefined {
   if (!a.numerator) {
     if (!b.numerator) return [];
@@ -255,6 +277,16 @@ function withPolynomial(raw: Evaluator, polynomial: Polynomial): Evaluator {
     return value;
   };
   result.polynomial = polynomial;
+  if (!leading && slope) {
+    result.preimages = (levels) => levels.map((y) => (y - intercept) / slope);
+    if (roots?.length === 1) result.powerTerm = { origin: roots[0], scale: slope, degree: 1 };
+  } else if (leading && h !== undefined && k !== undefined) {
+    if (height?.numerator === 0n) result.powerTerm = { origin: h, scale: leading, degree: 2 };
+    result.preimages = (levels) => levels.flatMap((y) => {
+      const offset = Math.sqrt((y - k) / leading);
+      return Number.isFinite(offset) ? [h - offset, h + offset] : [];
+    });
+  }
   result.zeros = roots?.filter((x) => result(x) === 0);
   result.continuousOnDomain = true;
   const landmarks = [...(result.zeros ?? [])];
@@ -262,6 +294,16 @@ function withPolynomial(raw: Evaluator, polynomial: Polynomial): Evaluator {
   if (h !== undefined) landmarks.push(h);
   result.endpoints = [...new Set(landmarks)].filter((x) => Number.isFinite(result(x)));
   return result;
+}
+
+function productTerm(left: Evaluator, right: Evaluator) {
+  const p = left.powerTerm;
+  const q = right.powerTerm;
+  if (!p || !q || p.origin !== q.origin) return;
+  const degree = p.degree + q.degree;
+  const scale = p.scale * q.scale;
+  if (!Number.isSafeInteger(degree) || !Number.isFinite(scale) || !scale) return;
+  return { origin: p.origin, scale, degree };
 }
 
 function zerosOf(value: Evaluator): readonly number[] {
@@ -274,7 +316,7 @@ function combinedBreaks(left: Evaluator, right: Evaluator, extra: readonly numbe
 }
 
 function isContinuousFactor(value: Evaluator) {
-  return !!(value.exact || value.polynomial || value.continuousOnDomain);
+  return value.constant !== undefined || !!(value.exact || value.polynomial || value.continuousOnDomain);
 }
 
 // A translated endpoint is still a point on the curve, even if its y-value
@@ -284,17 +326,85 @@ function finiteEndpoints(result: Evaluator, ...inputs: Evaluator[]) {
   return [...candidates].filter((x) => !result.breaks?.includes(x) && Number.isFinite(result(x)));
 }
 
+function shiftedRoots(raw: Evaluator, variable: Evaluator, preimages: NonNullable<Evaluator["preimages"]>) {
+  return [...new Set(preimages([0]))].flatMap((x) => {
+    if (!Number.isFinite(x)) return [];
+    const y = raw(x);
+    if (y === 0) return [x];
+    // A nearby crossing can round onto an existing landmark with a
+    // different value, e.g. (x-0.123)^(1/21)+0.1 at exactly x=0.123.
+    if (!Number.isFinite(y) || variable.endpoints?.includes(x)) return [];
+    // A real inverse (such as the cube root of 3) can fall between doubles.
+    // Accept rounding only at a verified crossing, never by y-tolerance.
+    // A translation can make x tiny while its inner argument is near 1.
+    // Use enough precision to move the argument on both sides of the root.
+    const step = Math.max(1, Math.abs(x)) * Number.EPSILON * 8;
+    const a = raw(x - step);
+    const b = raw(x + step);
+    if (!Number.isFinite(a) || !Number.isFinite(b) || !((a < 0 && b > 0) || (b < 0 && a > 0))) return [];
+    if (x !== 0) return [x];
+    // Subtracting an offset when inverting can wipe out the entire
+    // coordinate. Refine on the side that crosses, preserving raw(0).
+    let near = 0;
+    let far = Math.sign(a) === Math.sign(y) ? step : -step;
+    for (let i = 0; i < 56; i += 1) {
+      const mid = (near + far) / 2;
+      if (mid === near || mid === far) break;
+      const value = raw(mid);
+      if (!Number.isFinite(value)) return [];
+      if (value === 0) return [mid];
+      if (Math.sign(value) === Math.sign(y)) near = mid;
+      else far = mid;
+    }
+    return [far];
+  });
+}
+
 function arithmetic(raw: Evaluator, left: Evaluator, operator: string, right: Evaluator): Evaluator {
   raw.exact = combineFractions(left.exact, operator, right.exact);
   if (raw.exact) return raw;
   const polynomial = polynomialArithmetic(left, operator, right);
   if (polynomial) return withPolynomial(raw, polynomial);
-  raw.breaks = combinedBreaks(left, right, operator === "/" ? zerosOf(right) : []);
-  raw.continuousOnDomain = isContinuousFactor(left) && isContinuousFactor(right);
-  if (raw.continuousOnDomain) raw.endpoints = finiteEndpoints(raw, left, right);
-  else if (asPolynomial(left) && operator !== "/") raw.endpoints = finiteEndpoints(raw, right);
-  else if (asPolynomial(right)) raw.endpoints = finiteEndpoints(raw, left);
-  return raw;
+  const a = constantValue(left);
+  const b = constantValue(right);
+  if (a !== undefined && b !== undefined) {
+    const value = raw(0);
+    if (Number.isFinite(value)) raw.constant = value;
+    return raw;
+  }
+  const scalar = b ?? a;
+  const variable = b !== undefined ? left : right;
+  let preimages: Evaluator["preimages"];
+  if (scalar !== undefined) {
+    if (operator === "+") preimages = invert(variable, (y) => y - scalar);
+    if (operator === "-") preimages = invert(variable, (y) => b !== undefined ? y + scalar : scalar - y);
+    if (operator === "*" && scalar) preimages = invert(variable, (y) => y / scalar);
+    if (operator === "/" && b) preimages = invert(left, (y) => y * b);
+  }
+  const roots = preimages && (operator === "+" || operator === "-")
+    ? shiftedRoots(raw, variable, preimages) : [];
+  const result: Evaluator = roots.length ? (x) => roots.includes(x) ? 0 : raw(x) : raw;
+  result.preimages = preimages;
+  if (operator === "*") {
+    const term = productTerm(left, right);
+    if (term) {
+      const { scale, origin, degree } = term;
+      result.powerTerm = term;
+      result.preimages = (levels) => levels.flatMap((level) => {
+        const y = level / scale;
+        const offset = Math.abs(y) ** (1 / degree);
+        if (degree % 2) return [origin + Math.sign(y) * offset];
+        return y < 0 ? [] : [origin - offset, origin + offset];
+      });
+    }
+  }
+  result.breaks = combinedBreaks(left, right, operator === "/" ? zerosOf(right) : []);
+  result.continuousOnDomain = isContinuousFactor(left) && isContinuousFactor(right);
+  if (result.continuousOnDomain) result.endpoints = finiteEndpoints(result, left, right);
+  else if (asPolynomial(left) && operator !== "/") result.endpoints = finiteEndpoints(result, right);
+  else if (asPolynomial(right)) result.endpoints = finiteEndpoints(result, left);
+  if (roots.length) result.endpoints = [...new Set([...(result.endpoints ?? []), ...roots])];
+  return result;
 }
 
 class Parser {
@@ -339,6 +449,9 @@ class Parser {
     if (!right.exact) {
       const result: Evaluator = (x) => left(x) ** right(x);
       result.breaks = combinedBreaks(left, right);
+      if (constantValue(left) !== undefined && constantValue(right) !== undefined && Number.isFinite(result(0))) {
+        result.constant = result(0);
+      }
       return result;
     }
     const { numerator, denominator } = right.exact;
@@ -349,12 +462,24 @@ class Parser {
       return base < 0 ? sign * ((-base) ** exponent) : base ** exponent;
     };
     result.exact = combineFractions(left.exact, "^", right.exact);
+    if (!result.exact && constantValue(left) !== undefined && Number.isFinite(result(0))) result.constant = result(0);
     if (!result.exact && denominator === 1n) {
       if (numerator === 1n) return left;
       if (numerator === 2n) {
         const squared = polynomialArithmetic(left, "*", left);
         if (squared) return withPolynomial(result, squared);
       }
+      if (numerator > 0n && left.powerTerm) {
+        const { origin, scale, degree } = left.powerTerm;
+        result.powerTerm = { origin, scale: scale ** exponent, degree: degree * exponent };
+      }
+    }
+    if (!result.exact && numerator > 0n) {
+      result.preimages = invert(left, (y) => {
+        const root = Math.abs(y) ** (1 / exponent);
+        if (denominator % 2n === 0n) return y < 0 ? [] : root;
+        return numerator % 2n ? Math.sign(y) * root : y < 0 ? [] : [-root, root];
+      });
     }
     result.breaks = combinedBreaks(left, right, numerator < 0n ? zerosOf(left) : []);
     if (numerator !== 0n) {
@@ -370,6 +495,9 @@ class Parser {
       const value = this.unary();
       const negate: Evaluator = (x) => -value(x);
       if (value.exact) negate.exact = negateFraction(value.exact);
+      if (value.constant !== undefined) negate.constant = -value.constant;
+      if (value.powerTerm) negate.powerTerm = { ...value.powerTerm, scale: -value.powerTerm.scale };
+      negate.preimages = invert(value, (y) => -y);
       if (value.polynomial) {
         const { a, b, c } = value.polynomial;
         negate.polynomial = { a: negateFraction(a), b: negateFraction(b), c: negateFraction(c) };
@@ -397,8 +525,10 @@ class Parser {
     if (token.type === "identifier") {
       this.index += 1;
       if (token.value === "x") return withPolynomial((x) => x, { a: ZERO, b: ONE, c: ZERO });
-      if (token.value === "pi") return () => Math.PI;
-      if (token.value === "e") return () => Math.E;
+      if (token.value === "pi" || token.value === "e") {
+        const value = token.value === "pi" ? Math.PI : Math.E;
+        return Object.assign(() => value, { constant: value });
+      }
       if (!Object.hasOwn(FUNCTIONS, token.value)) throw new Error(`Unknown function or constant "${token.value}".`);
       const operation = FUNCTIONS[token.value];
       if (!this.matchParen("(")) throw new Error(`${token.value} must be followed by parentheses.`);
@@ -406,17 +536,20 @@ class Parser {
       if (!this.matchParen(")")) throw new Error(`Close the ${token.value} parentheses.`);
       const result: Evaluator = (x) => operation(argument(x));
       result.breaks = argument.breaks;
+      if (constantValue(argument) !== undefined && Number.isFinite(result(0))) result.constant = result(0);
       if (token.value !== "tan") {
         result.continuousOnDomain = isContinuousFactor(argument);
         result.endpoints = finiteEndpoints(result, argument);
       }
       if (token.value === "abs") {
+        result.preimages = invert(argument, (y) => y < 0 ? [] : [-y, y]);
         if (argument.exact) {
           const { numerator, denominator } = argument.exact;
           result.exact = { numerator: numerator < 0n ? -numerator : numerator, denominator };
         }
       }
       if (token.value === "sqrt" || token.value === "cbrt") {
+        result.preimages = invert(argument, (y) => token.value === "sqrt" ? (y < 0 ? [] : y * y) : y ** 3);
         result.exact = combineFractions(argument.exact, "^", { numerator: 1n, denominator: token.value === "sqrt" ? 2n : 3n });
       }
       return result;
@@ -531,6 +664,16 @@ function curvePath(
     const midX = (x0 + x1) / 2;
     const midY = evaluate(midX);
     const probeY = evaluate(x0 + (x1 - x0) * probeFraction);
+    // Rounding an adjacent input onto a boundary can draw a false return
+    // into the gap. Only stop at machine precision, with a finite sample
+    // on the opposite side. An interior peak can be much thinner than a pixel.
+    if (Number.isNaN(midY) && Number.isNaN(probeY)
+      && x1 - x0 <= 32 * Number.EPSILON * Math.max(1, Math.abs(x0), Math.abs(x1))
+      && ((Number.isNaN(y0) && endpoints.includes(x1) && Number.isFinite(evaluate(x1 + (x1 - x0))))
+        || (Number.isNaN(y1) && endpoints.includes(x0) && Number.isFinite(evaluate(x0 - (x1 - x0)))))) {
+      previousEnd = "";
+      return;
+    }
     const above = Math.min(y0, probeY, midY, y1) > yMax;
     const below = Math.max(y0, probeY, midY, y1) < yMin;
     if (above || below || ![y0, probeY, midY, y1].some(Number.isFinite)) {

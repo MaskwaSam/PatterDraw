@@ -1023,6 +1023,7 @@ export async function mutateClassroomAlarmRegistryState(
   mutate: (current: ClassroomAlarmRegistryV1) => ClassroomAlarmRegistryStateV1,
   storage: ClassroomAlarmStorage | null = browserStorage(),
   attempts = 3,
+  preparePublication?: () => () => void,
 ): Promise<ClassroomAlarmRegistryWriteResult> {
   const applyMutation = (current: ClassroomAlarmRegistryV1): ClassroomAlarmRegistryV1 => {
     const state = mutate({
@@ -1063,7 +1064,25 @@ export async function mutateClassroomAlarmRegistryState(
         return { registry: latest.registry, status: "rolled-back" as const, error: latest.error };
       }
       const next = applyMutation(latest.registry);
-      const write = writeAlarmRegistryCas(storage, latest, next);
+      // Keep the fence check, durable activation and visible adjustment in
+      // one lock turn. A retry must prepare against the latest scene again.
+      const publish = preparePublication?.();
+      let write = writeAlarmRegistryCas(storage, latest, next);
+      if (publish && write.status === "indeterminate") {
+        // A write can take effect even if both its acknowledgement and the
+        // attempt to restore the stage fail. Require an exact read-back.
+        const confirmed = readRawAlarmRegistry(storage);
+        if (confirmed.error === undefined && confirmed.raw === JSON.stringify(next)) {
+          write = { registry: next, status: "persisted" };
+        }
+      }
+      if (publish && write.status === "persisted") {
+        try {
+          publish();
+        } catch (error) {
+          return rollbackAlarmRegistryWrite(storage, latest, error);
+        }
+      }
       if (write.status !== "conflicted") return write;
       latest = readRawAlarmRegistry(storage);
     }
@@ -1665,6 +1684,39 @@ export async function startClassroomAlarmJobs(
   storage: ClassroomAlarmStorage | null = browserStorage(),
   options: ClassroomAlarmStartOptions = {},
 ): Promise<ClassroomAlarmRegistryWriteResult> {
+  return writePendingClassroomAlarmJobs(requestedJobs, nowMs, storage, options);
+}
+
+/**
+ * A minute adjustment replaces one known pending generation in one write.
+ * Until it succeeds, the original job stays deliverable even if the tab
+ * closes, an edit supersedes the request, or the device runs out of space.
+ */
+export async function extendPendingClassroomAlarm(
+  original: ClassroomAlarmJobV1,
+  replacement: ClassroomAlarmJobV1,
+  nowMs: number,
+  preparePublication: () => () => void,
+  storage: ClassroomAlarmStorage | null = browserStorage(),
+): Promise<ClassroomAlarmRegistryWriteResult> {
+  const previous = parseClassroomAlarmJob(original);
+  if (!previous || previous.deliveryState !== "pending" || previous.id !== replacement.id
+    || !jobMatchesAlarmIdentity(previous, replacement)
+    || replacement.deadlineMs <= previous.deadlineMs || replacement.deadlineMs > previous.deadlineMs + 60_000) {
+    throw new RangeError("Invalid classroom alarm extension.");
+  }
+  return writePendingClassroomAlarmJobs([replacement], nowMs, storage, { preservePendingDelivery: true }, {
+    previous, preparePublication,
+  });
+}
+
+async function writePendingClassroomAlarmJobs(
+  requestedJobs: readonly ClassroomAlarmJobV1[],
+  nowMs: number,
+  storage: ClassroomAlarmStorage | null,
+  options: ClassroomAlarmStartOptions,
+  extension?: { previous: ClassroomAlarmJobV1; preparePublication: () => () => void },
+): Promise<ClassroomAlarmRegistryWriteResult> {
   const { preservePendingDelivery } = normalizeClassroomAlarmStartOptions(options);
   const parsedJobs = requestedJobs.map(parseClassroomAlarmJob);
   if (parsedJobs.length === 0
@@ -1717,6 +1769,11 @@ export async function startClassroomAlarmJobs(
       deliveredTombstones,
       cancellationTombstones,
     };
+    if (extension && !jobs.some((candidate) => (
+      exactPristinePendingAlarmJobMatch(candidate, extension.previous)
+    ))) {
+      throw new RangeError("The original classroom alarm is no longer pending.");
+    }
     for (const job of requested) {
       if (jobs.some((candidate) => candidate.id === job.id
         && !jobMatchesAlarmIdentity(candidate, job))) {
@@ -1769,7 +1826,7 @@ export async function startClassroomAlarmJobs(
       deliveredTombstones,
       cancellationTombstones,
     };
-  }, storage);
+  }, storage, 3, extension?.preparePublication);
 }
 
 export async function startClassroomAlarmJob(
@@ -2356,6 +2413,16 @@ export async function stageClassroomAlarmTransaction(
       stagedTransactions: [...existingTransactions, transaction],
     };
   }, storage);
+  if (mode === "trusted-start" && stagedTransaction && result.status === "indeterminate") {
+    // If the stage reached disk but the raw rollback failed, release only
+    // our exact stage. A newer transaction must remain untouched.
+    const rollback = await rollbackClassroomAlarmTransaction(
+      transactionReceipt(stagedTransaction), nowMs, storage,
+    );
+    if (rollback.status === "persisted") {
+      return { ...result, status: "rolled-back", registry: rollback.registry, receipt: null };
+    }
+  }
   return {
     ...result,
     receipt: result.status === "persisted" && stagedTransaction

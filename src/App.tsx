@@ -414,6 +414,7 @@ import {
   stageCancelledClassroomAlarmReceipt,
   stageRecoveredClassroomAlarmJobs,
   stageSchedulerClassroomAlarmJobs,
+  extendPendingClassroomAlarm,
   stageTrustedClassroomAlarmJobs,
   testClassroomAlarmTone,
   upsertClassroomCalendarEvent,
@@ -591,6 +592,12 @@ type ClassroomTimeDialogState = {
   mode: "insert" | "update";
   metadata: ClassroomTimeWidgetMetadataV1;
   anchorId?: string;
+};
+type PendingMinuteAdjustments = {
+  anchorId: string;
+  target: ClassroomTimeOverlayTarget;
+  queued: number;
+  fence: ClassroomTimeSchedulerPublicationFence | null;
 };
 export type ClassroomTimeAlarmNotice = {
   jobs: readonly ClassroomAlarmJobV1[];
@@ -3584,6 +3591,7 @@ export default function App() {
   const classroomTimeSchedulerRunningRef = useRef(false);
   const classroomTimeAsyncOperationGenerationRef = useRef(0);
   const pendingClassroomTimeControlRef = useRef<ClassroomTimeSchedulerPublicationFence | null>(null);
+  const pendingMinuteAdjustmentsRef = useRef<PendingMinuteAdjustments | null>(null);
   const classroomTimeStagedTransactionIdsRef = useRef(new Set<string>());
   const classroomTimeSchedulerIndexRef = useRef<ClassroomTimeSchedulerIndex>(
     createClassroomTimeSchedulerIndex(null),
@@ -6370,13 +6378,8 @@ export default function App() {
             elements,
             ungroupedOwnerId,
             now,
-            classroomTimeRenderContext(
-              elements,
-              currentProject.projectCalendar,
-              EMPTY_DEVICE_CLASSROOM_CALENDAR,
-              now,
-              editorThemeRef.current,
-            ),
+            currentProject.projectCalendar,
+            editorThemeRef.current,
           )
         : elements;
       const previousElements = persistedAlarmScene.elements as unknown as readonly ExcalidrawElement[];
@@ -9196,10 +9199,9 @@ export default function App() {
     }
   }, [isCurrentClassroomTimeAsyncOperation, pauseUnauthorizedLiveClassroomTimeWidgets]);
 
-  const submitClassroomTimeWidget = useCallback((metadata: ClassroomTimeWidgetMetadataV1) => {
+  const submitClassroomTimeWidget = useCallback(async (metadata: ClassroomTimeWidgetMetadataV1, signal: AbortSignal) => {
     if (!api || !classroomTimeDialog) return;
-    void (async () => {
-      try {
+    try {
       if (classroomTimeDialog.mode === "update") {
         const operationFence = beginClassroomTimeAsyncOperation();
         if (!operationFence) return;
@@ -9251,9 +9253,15 @@ export default function App() {
         if (!await applyClassroomTimeWidgetEdit(
           operationFence,
           cancelledIdentities,
-          () => prepareLiveClassroomTimeWidgetUpdate(safeMetadata.ownerId, safeMetadata),
+          () => {
+            // Cancel, Escape or unmount can retire this draft while another
+            // tab holds the alarm lock. Check before cancelling the old job.
+            signal.throwIfAborted();
+            return prepareLiveClassroomTimeWidgetUpdate(safeMetadata.ownerId, safeMetadata);
+          },
         )) return;
-        setClassroomTimeDialog(null);
+        if (signal.aborted) return;
+        setClassroomTimeDialog((current) => current === classroomTimeDialog ? null : current);
         showClassroomTimeConfirmationToast(
           cancelledIdentities.length
             ? "Classroom time widget updated. Changed alarms are paused until you press Start."
@@ -9322,10 +9330,9 @@ export default function App() {
       flushAutosave(true);
       setClassroomTimeDialog(null);
       showClassroomTimeConfirmationToast(`${metadata.label || "Classroom time widget"} added.`);
-      } catch (error) {
-        setErrorMessage(error instanceof Error ? error.message : String(error));
-      }
-    })();
+    } catch (error) {
+      if (!signal.aborted) setErrorMessage(error instanceof Error ? error.message : String(error));
+    }
   }, [
     api,
     beginClassroomTimeAsyncOperation,
@@ -9473,13 +9480,36 @@ export default function App() {
       : selectedClassroomTime;
     if (!selection) return;
     setClassroomTimeActiveTarget(target);
-    void (async () => {
+    // An extension replaces one precise alarm generation. A second click
+    // must read the first one's published deadline after activation, without
+    // invalidating its in-flight transaction. Reset, a scene change or any
+    // other superseding operation retires the remaining clicks.
+    const stillCurrent = (batch: PendingMinuteAdjustments) => {
+      const fence = batch.fence;
+      return pendingMinuteAdjustmentsRef.current === batch && fence
+        && sceneOperationMountedRef.current && !switchingSceneRef.current
+        && fence.project?.id === projectRef.current?.id
+        && fence.activeSceneId === hydratedSceneIdRef.current
+        && fence.hydrationGeneration === sceneHydrationGenerationRef.current
+        && fence.operationGeneration === classroomTimeAsyncOperationGenerationRef.current;
+    };
+    const pending = pendingMinuteAdjustmentsRef.current;
+    if (command === "add-minute" && pending?.anchorId === selection.anchorId
+      && pending.target === target && stillCurrent(pending)) {
+      pending.queued += 1;
+      return;
+    }
+    const batch: PendingMinuteAdjustments | null = command === "add-minute"
+      ? { anchorId: selection.anchorId, target, queued: 0, fence: null } : null;
+    pendingMinuteAdjustmentsRef.current = batch;
+    const execute = async () => {
       let operationFence: ClassroomTimeSchedulerPublicationFence | null = null;
       let stagedReceipt: ClassroomAlarmTransactionReceiptV1 | null = null;
       let stagedIdentity: ClassroomAlarmIdentity | null = null;
       try {
         operationFence = beginClassroomTimeAsyncOperation();
         if (!operationFence) return;
+        if (batch) batch.fence = operationFence;
         pendingClassroomTimeControlRef.current = operationFence;
         const alarmEnabled = (
           selection.metadata.kind === "timer"
@@ -9546,6 +9576,29 @@ export default function App() {
             () => prepareLiveClassroomTimeWidgetUpdate(selection.ownerId, metadata),
             nowMs,
           )) return;
+        } else if (descriptor && command === "add-minute") {
+          const previous = activeClassroomTimeAlarmDescriptors(currentProject.id, [anchor])
+            .find((candidate) => candidate.id === descriptor.id);
+          if (!previous) throw new Error("The original classroom alarm is no longer running.");
+          const fence = operationFence;
+          const adjustment = await extendPendingClassroomAlarm(
+            classroomAlarmJobFromDescriptor(previous),
+            classroomAlarmJobFromDescriptor(descriptor),
+            nowMs,
+            () => {
+              if (!isCurrentClassroomTimeAsyncOperation(fence, true)) {
+                throw new Error("This timer adjustment was superseded.");
+              }
+              return prepareLiveClassroomTimeWidgetUpdate(selection.ownerId, metadata);
+            },
+          );
+          if (adjustment.status !== "persisted") {
+            if (!isCurrentClassroomTimeAsyncOperation(fence, true)) return;
+            throw new Error("Could not confirm the extra minute. Check the timer before relying on its alarm.");
+          }
+          setClassroomTimeAlarmNotice((current) => (
+            classroomTimeAlarmNoticeAfterSupersedingJob(current, descriptor.id)
+          ));
         } else if (descriptor) {
           const reservedJob = classroomAlarmJobFromDescriptor(descriptor);
           const reservation = await stageTrustedClassroomAlarmJobs(
@@ -9553,12 +9606,7 @@ export default function App() {
             nowMs,
           );
           if (reservation.status !== "persisted" || !reservation.receipt) {
-            try {
-              await cancelClassroomAlarmIdentitiesWithReceipt([identity], Date.now());
-            } catch {
-              // The UI has not published the requested running generation.
-            }
-            pausePublishedClassroomAlarmIdentities([identity]);
+            if (!isCurrentClassroomTimeAsyncOperation(operationFence, true)) return;
             throw new Error("The classroom alarm could not be scheduled on this device.");
           }
           stagedReceipt = reservation.receipt;
@@ -9571,7 +9619,7 @@ export default function App() {
             return;
           }
         }
-        if (!mustCancel) {
+        if (!mustCancel && !(descriptor && command === "add-minute")) {
           const publish = prepareLiveClassroomTimeWidgetUpdate(selection.ownerId, metadata);
           publish();
         }
@@ -9593,6 +9641,7 @@ export default function App() {
             classroomTimeAlarmNoticeAfterSupersedingJob(current, publishedReceipt.stagedJobs[0].id)
           ));
         }
+        return true;
       } catch (error) {
         if (
           stagedReceipt
@@ -9608,6 +9657,16 @@ export default function App() {
         if (pendingClassroomTimeControlRef.current === operationFence) {
           pendingClassroomTimeControlRef.current = null;
         }
+      }
+    };
+    void (async () => {
+      try {
+        while (await execute()) {
+          if (!batch || !batch.queued || !stillCurrent(batch)) break;
+          batch.queued -= 1;
+        }
+      } finally {
+        if (pendingMinuteAdjustmentsRef.current === batch) pendingMinuteAdjustmentsRef.current = null;
       }
     })();
   }, [
@@ -9710,13 +9769,7 @@ export default function App() {
             throw new Error("That classroom time widget is no longer available.");
           }
           const elements = action === "convert"
-            ? ungroupClassroomTimeWidget(live, ownerId, now, classroomTimeRenderContext(
-                api.getSceneElements(),
-                baseProject.projectCalendar,
-                EMPTY_DEVICE_CLASSROOM_CALENDAR,
-                now,
-                editorThemeRef.current,
-              ))
+            ? ungroupClassroomTimeWidget(live, ownerId, now, baseProject.projectCalendar, editorThemeRef.current)
             : live.map((element) => (
                 !element.isDeleted && classroomTimeWidgetOwnerId(element) === ownerId
                   ? newElementWith(element, { isDeleted: true })
@@ -15931,6 +15984,7 @@ export default function App() {
       ) : null}
       {classroomTimeDialog && !presentation && !featurePreferences.obsCaptureArea ? (
         <ClassroomTimeDialog
+          key={classroomTimeDialog.metadata.ownerId}
           metadata={classroomTimeDialog.metadata}
           mode={classroomTimeDialog.mode}
           boardTheme={editorTheme}
