@@ -3086,24 +3086,27 @@ export function pauseUnauthorizedClassroomTimeWidgetsInProject(
 }
 
 /**
- * A dark, auto-themed clock is rendered back into a light shell for storage.
- * That conversion assigns a fresh file ID and updates generated labels. Only
- * compare canonical scenes here, after private calendar data has been removed.
- * A real change anywhere in the scene still commits the complete new snapshot.
+ * Re-serializing a scene during a class switch can regenerate its time labels
+ * even without an editor change. Compare only canonical scenes, after private
+ * calendar data has been removed. Keep deadlines, widget metadata, geometry,
+ * lesson content and files in the comparison.
  */
-function onlyClockDisplayChanged(previous: SerializedScene, next: SerializedScene): boolean {
+function onlyTimeDisplayChanged(previous: SerializedScene, next: SerializedScene): boolean {
   if (previous.elements.length !== next.elements.length) return false;
   const elements = next.elements as unknown as readonly ExcalidrawElement[];
-  const clocks = new Set<string>();
+  const widgets = new Map<string, ClassroomTimeWidgetMetadataV1["kind"]>();
   const files = { ...next.files };
   for (const [index, element] of elements.entries()) {
     if (element.isDeleted || element.type !== "image" || !element.fileId) continue;
-    const clock = classroomTimeWidgetMetadata(element);
-    if (clock?.kind !== "clock" || clock.appearance.theme !== "auto") continue;
+    const widget = classroomTimeWidgetMetadata(element);
+    if (!widget || widget.kind === "calendar") continue;
     const before = previous.elements[index];
     const oldId = before.fileId;
     if (typeof oldId !== "string" || before.id !== element.id || before.isDeleted) return false;
     if (oldId !== element.fileId) {
+      // An Auto widget displayed in dark mode can regenerate an identical
+      // light shell with a fresh file ID when saved.
+      if (widget.appearance.theme !== "auto") return false;
       const oldFile = previous.files[oldId];
       const newFile = next.files[element.fileId];
       if (!oldFile || !newFile || Object.hasOwn(next.files, oldId) || Object.hasOwn(previous.files, element.fileId)
@@ -3112,16 +3115,21 @@ function onlyClockDisplayChanged(previous: SerializedScene, next: SerializedScen
       delete files[element.fileId];
       files[oldId] = oldFile;
     }
-    clocks.add(clock.ownerId);
+    widgets.set(widget.ownerId, widget.kind);
   }
-  if (!clocks.size) return false;
+  if (!widgets.size) return false;
   const comparable = elements.map((element, index) => {
     if (element.isDeleted || !element.customData?.classroomTimeWidget) return element;
     const ownerId = classroomTimeWidgetOwnerId(element);
-    if (!ownerId || !clocks.has(ownerId)) return element;
+    const kind = ownerId && widgets.get(ownerId);
+    if (!kind) return element;
     const before = previous.elements[index];
     const role = classroomTimeWidgetRole(element);
-    const timeLabel = role === "primary-value" || role === "date" || role === "weekday" || role === "secondary-value";
+    const timeLabel = kind === "dashboard"
+      ? role === "dashboard-clock-primary" || role === "dashboard-clock-secondary"
+        || role === "dashboard-timer-primary" || role === "dashboard-pomodoro-primary"
+      : role === "primary-value"
+        || (kind === "clock" && (role === "date" || role === "weekday" || role === "secondary-value"));
     return {
       ...element,
       version: before.version, versionNonce: before.versionNonce, updated: before.updated,
@@ -3164,7 +3172,7 @@ export function projectWithPendingScene(
   );
   if (
     serializedValuesEqual(slideOrder, current.slideOrder)
-    && (serializedValuesEqual(scene, previousScene) || onlyClockDisplayChanged(previousScene, scene))
+    && (serializedValuesEqual(scene, previousScene) || onlyTimeDisplayChanged(previousScene, scene))
   ) return current;
   return {
     ...current,

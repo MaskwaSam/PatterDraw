@@ -16,21 +16,12 @@ async function linkedPdf() {
   return Buffer.from(await pdf.save());
 }
 
-async function linkCenter(page: Page) {
-  const link = page.locator(".pdf-page-link");
-  await expect(link).toHaveCount(1);
-  await expect(page.getByTestId("scene-hydration-input-guard")).toHaveCount(0);
-  await expect(page.getByTestId("pdf-link-overlay")).toBeVisible();
-  const rect = await link.boundingBox();
-  if (!rect) throw new Error("No link bounds");
-  return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
-}
-
-async function fixturePoint(page: Page, x: number, y: number, width: number, height: number) {
+async function measureLink(page: Page, x: number, y: number, width: number, height: number) {
   // Find the paper in the rendered bitmap, independently of the link overlay
   // and viewport metadata (which Excalidraw omits from portable archives).
   return page.evaluate(({ x, y, width, height }) => {
-    const canvas = document.querySelector<HTMLCanvasElement>("canvas.excalidraw__canvas.static")!;
+    const canvas = document.querySelector<HTMLCanvasElement>("canvas.excalidraw__canvas.static");
+    if (!canvas?.width || !canvas.height) return null;
     const pixels = canvas.getContext("2d")!.getImageData(0, 0, canvas.width, canvas.height).data;
     let widest = 0, left = 0, top = 0, bottom = 0;
     for (let row = 0; row < canvas.height; row += 1) {
@@ -47,10 +38,22 @@ async function fixturePoint(page: Page, x: number, y: number, width: number, hei
         }
       }
     }
-    if (widest < 200 || bottom - top < 200) throw new Error("Rendered fixture paper is not ready");
+    if (widest < 200 || bottom - top < 200) return null;
     const box = canvas.getBoundingClientRect();
-    return { x: box.x + (left + x / width * widest) * box.width / canvas.width,
-      y: box.y + (top + y / height * (bottom - top + 1)) * box.height / canvas.height };
+    const point = {
+      x: box.x + (left + x / width * widest) * box.width / canvas.width,
+      y: box.y + (top + y / height * (bottom - top + 1)) * box.height / canvas.height,
+    };
+    // A sharper raster can replace the first paint after reload. Compare the
+    // overlay in this same frame and retain the exact paper point we checked.
+    const links = document.querySelectorAll(".pdf-page-link");
+    if (links.length !== 1 || document.querySelector(".scene-hydration-input-guard")) return null;
+    const link = links[0].getBoundingClientRect();
+    if (!link.width || !link.height) return null;
+    return {
+      point,
+      distance: Math.hypot(point.x - (link.x + link.width / 2), point.y - (link.y + link.height / 2)),
+    };
   }, { x, y, width, height });
 }
 
@@ -63,15 +66,19 @@ test("PDF web links require selection clicks and survive zoom, rotation, reorder
   await page.getByLabel("Open project file").setInputFiles({ name: "linked.pdf", mimeType: "application/pdf", buffer: await linkedPdf() });
   await expect(page.locator("#pdf-page-rail .pdf-page-item")).toHaveCount(2);
   await page.getByTestId("toolbar-selection").check({ force: true });
-  const point = await linkCenter(page);
   let fixtureCenter = { x: 215, y: 384.5, width: 612, height: 792 };
   const openLink = async () => {
-    const target = await linkCenter(page);
+    await expect(page.locator(".pdf-page-link")).toHaveCount(1);
+    await expect(page.getByTestId("scene-hydration-input-guard")).toHaveCount(0);
+    await expect(page.getByTestId("pdf-link-overlay")).toBeVisible();
+    let expected: { x: number; y: number } | undefined;
     await expect.poll(async () => {
-      const expected = await fixturePoint(page, fixtureCenter.x, fixtureCenter.y, fixtureCenter.width, fixtureCenter.height);
-      return Math.hypot(expected.x - target.x, expected.y - target.y);
-    }).toBeLessThan(2);
-    const expected = await fixturePoint(page, fixtureCenter.x, fixtureCenter.y, fixtureCenter.width, fixtureCenter.height);
+      const sample = await measureLink(page, fixtureCenter.x, fixtureCenter.y, fixtureCenter.width, fixtureCenter.height);
+      if (!sample) return Number.POSITIVE_INFINITY;
+      expected = sample.point;
+      return sample.distance;
+    }, { message: "The PDF link must align with the rendered paper within 2 pixels" }).toBeLessThan(2);
+    if (!expected) throw new Error("Rendered fixture paper is not ready");
     const popupPromise = context.waitForEvent("page", { timeout: 15_000 });
     await page.mouse.click(expected.x, expected.y);
     const popup = await popupPromise;
@@ -79,8 +86,9 @@ test("PDF web links require selection clicks and survive zoom, rotation, reorder
     await popup.waitForLoadState();
     expect(await popup.evaluate(() => ({ opener: window.opener, referrer: document.referrer }))).toEqual({ opener: null, referrer: "" });
     await popup.close();
+    return expected;
   };
-  await openLink();
+  const point = await openLink();
 
   await page.mouse.move(point.x, point.y);
   await page.mouse.down();

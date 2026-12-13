@@ -138,6 +138,7 @@ const {
   activateClassroomAlarmTransaction,
   activeClassroomTimeAlarmDescriptors,
   advanceExpiredClassroomTimeWidget,
+  applyClassroomTimeControl,
   cancelClassroomAlarmIdentitiesWithReceipt,
   createClassroomCalendarStoreV1,
   createDefaultClassroomTimeWidgetMetadata,
@@ -748,6 +749,54 @@ describe("bounded Classroom Time scheduler index", () => {
 });
 
 describe("Classroom Time persistence and alarm display boundaries", () => {
+  for (const [kind, target] of [
+    ["dashboard", null],
+    ["dashboard", "timer"],
+    ["dashboard", "pomodoro"],
+    ["timer", "timer"],
+    ["pomodoro", "pomodoro"],
+  ] as const) {
+    it(`keeps the outgoing ${kind} snapshot stable across a ${target ?? "clock"} tick while preserving edits`, () => {
+      const now = Date.parse("2026-09-14T15:02:10Z");
+      const time = vi.spyOn(Date, "now").mockReturnValue(now);
+      try {
+        const blank = createBlankProject();
+        const scene = blank.scenes[blank.activeSceneId];
+        const idle = createDefaultClassroomTimeWidgetMetadata(kind, "period-owner");
+        const metadata = target ? applyClassroomTimeControl(idle, target, "start", now) : idle;
+        const created = createClassroomTimeWidgetScene({
+          metadata, x: 32, y: 40, now, createId: idSequence("period"),
+        });
+        const pending = {
+          sceneId: scene.id,
+          elements: created.elements,
+          files: Object.fromEntries(created.files.map((file) => [file.id, file])),
+          appState: scene.appState as unknown as Parameters<typeof projectWithPendingScene>[1]["appState"],
+        };
+        const outgoing = projectWithPendingScene(blank, pending)!;
+        time.mockReturnValue(now + 3_000);
+        const ticked = tickClassroomTimeWidgets(created.elements, now + 3_000);
+        expect(ticked).not.toBe(created.elements);
+        expect(projectWithPendingScene(outgoing, pending)).toBe(outgoing);
+        expect(projectWithPendingScene(outgoing, { ...pending, elements: ticked })).toBe(outgoing);
+
+        const updated = applyClassroomTimeControl(metadata, target ?? "timer", target ? "pause" : "start", now + 3_000);
+        const change = (patch: Record<string, unknown>) => projectWithPendingScene(outgoing, {
+          ...pending,
+          elements: ticked.map((element) => element.id === created.anchorId ? { ...element, ...patch } : element),
+        })?.scenes[scene.id].elements.find((element) => element.id === created.anchorId);
+        expect(change({ customData: { classroomTimeWidget: updated } })?.customData)
+          .toEqual({ classroomTimeWidget: updated });
+        expect(change({ x: 204 })?.x).toBe(204);
+        expect(change({ index: "a8" })?.index).toBe("a8");
+        const panned = projectWithPendingScene(outgoing, { ...pending, appState: { ...pending.appState, scrollY: 55 } });
+        expect(panned?.scenes[scene.id].appState.scrollY).toBe(55);
+      } finally {
+        time.mockRestore();
+      }
+    });
+  }
+
   it("treats a dark Auto clock repaint as idle but keeps changes to the clock and other work", () => {
     const blank = createBlankProject();
     const scene = blank.scenes[blank.activeSceneId];

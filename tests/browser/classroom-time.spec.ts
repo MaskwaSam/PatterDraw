@@ -1571,6 +1571,15 @@ test("renders a device-only Calendar row in the visual PDF snapshot without arch
   expect(pdfInkPixels(withDevice)).toBeGreaterThan(pdfInkPixels(baseline) + 20);
 });
 
+async function waitForDashboardClockTick(page: Page) {
+  const clock = await liveWidgetRoleText(page, "dashboard-clock-primary");
+  expect(clock).toBeTruthy();
+  await expect.poll(async () => {
+    const next = await liveWidgetRoleText(page, "dashboard-clock-primary");
+    return Boolean(next && next !== clock);
+  }, { timeout: 10_000 }).toBe(true);
+}
+
 async function startDashboardAcrossClockRedraw(page: Page, editBoard: boolean) {
   await openWidgetDialog(page, "dashboard");
   await addOpenWidget(page, "dashboard");
@@ -1593,12 +1602,7 @@ async function startDashboardAcrossClockRedraw(page: Page, editBoard: boolean) {
       await page.mouse.up();
       await expect.poll(() => savedBoardRectangles(page), { timeout: 15_000 }).toBe(1);
     }
-    const clock = await liveWidgetRoleText(page, "dashboard-clock-primary");
-    expect(clock).toBeTruthy();
-    await expect.poll(async () => {
-      const next = await liveWidgetRoleText(page, "dashboard-clock-primary");
-      return Boolean(next && next !== clock);
-    }, { timeout: 10_000 }).toBe(true);
+    await waitForDashboardClockTick(page);
   } finally {
     await releaseAlarmWriteLockGate(page);
   }
@@ -1641,6 +1645,50 @@ test("a dashboard clock redraw cannot hide a board edit during Start", async ({ 
   await expect.poll(() => dashboardAlarms(page)).toEqual({ jobs: [], staged: 0 });
   expect((await waitForOnlyWidget(page, "dashboard")).timerRuntime?.status).toBe("idle");
   expect(await savedBoardRectangles(page)).toBe(1);
+});
+
+test("class blocks can switch while the dashboard ticks during a delayed save", async ({ page }) => {
+  const choose = async (name: string) => {
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    await page.getByRole("dialog", { name: "Settings", exact: true })
+      .getByRole("button", { name, exact: true }).click();
+  };
+  const title = page.getByRole("textbox", { name: "Project title", exact: true });
+  await choose("B1");
+  await expect(title).toHaveValue("B1");
+  await expect(page.getByTestId("scene-hydration-input-guard")).toHaveCount(0);
+  await openWidgetDialog(page, "dashboard");
+  await addOpenWidget(page, "dashboard");
+  const dashboard = await waitForOnlyWidget(page, "dashboard");
+  await waitForDashboardClockTick(page);
+  const lockName = "patterdraw:autosave:mutation:v1";
+  const release = await page.evaluateHandle(async (name) => {
+    let unlock!: () => void;
+    const held = new Promise<void>((resolve) => { unlock = resolve; });
+    await new Promise<void>((resolve, reject) => {
+      void navigator.locks.request(name, () => { resolve(); return held; }).catch(reject);
+    });
+    return unlock;
+  }, lockName);
+  try {
+    await choose("B2");
+    await expect.poll(() => page.evaluate(async (name) => (
+      (await navigator.locks.query()).pending?.some((lock) => lock.name === name)
+    ), lockName), { timeout: 10_000 }).toBe(true);
+    await waitForDashboardClockTick(page);
+    // A resize notification can serialize the outgoing scene again.
+    await page.evaluate(() => window.dispatchEvent(new Event("resize")));
+    await waitForDashboardClockTick(page);
+  } finally {
+    await release.evaluate((unlock) => unlock());
+    await release.dispose();
+  }
+  await expect(title).toHaveValue("B2", { timeout: 15_000 });
+  await expect(page.getByTestId("scene-hydration-input-guard")).toHaveCount(0);
+  expect(liveWidgetAnchors(await autosavedProject(page))).toHaveLength(0);
+  await choose("B1");
+  await expect(title).toHaveValue("B1");
+  expect(await waitForOnlyWidget(page, "dashboard")).toEqual(dashboard);
 });
 
 test("rekeys and pauses Dashboard duplicates, paste, and library transfer while preserving calendar events", async ({ context, page }) => {
