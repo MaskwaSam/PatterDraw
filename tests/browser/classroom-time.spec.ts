@@ -1753,6 +1753,198 @@ for (const failure of ["quota", "lost confirmation", "committed without confirma
   });
 }
 
+function interruptAlarmReads(key: string) {
+  const get = Storage.prototype.getItem;
+  Storage.prototype.getItem = function (name) {
+    if (this === localStorage && name === key) throw new DOMException("Storage unavailable", "InvalidStateError");
+    return get.call(this, name);
+  };
+  (window as Window & { restoreAlarmReads?: () => void }).restoreAlarmReads = () => {
+    Storage.prototype.getItem = get;
+  };
+}
+
+async function restoreAlarmReads(page: Page) {
+  await page.evaluate(() => (window as Window & { restoreAlarmReads?: () => void }).restoreAlarmReads?.());
+}
+
+for (const scenario of ["reload", "another tab", "external removal"] as const) {
+  test("unreadable alarm storage during " + scenario + " waits for a verified registry", async ({ page, context }) => {
+    const { original, deadlineMs } = await startTestDashboard(page);
+    const expected = { status: "running", deadlineMs };
+    const widget = async () => (await waitForOnlyWidget(page, "dashboard")).timerRuntime;
+    // Use a static, same-origin document so a second copy of the editor
+    // cannot claim jobs or compete for the autosave.
+    const other = await context.newPage();
+    await other.goto("/geogon/manifest.json");
+    await page.bringToFront();
+    if (scenario === "reload") {
+      await page.addInitScript(interruptAlarmReads, ALARM_REGISTRY_KEY);
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await expect(page.locator(".editor-host .excalidraw")).toBeVisible();
+    } else {
+      await page.evaluate(interruptAlarmReads, ALARM_REGISTRY_KEY);
+      await other.evaluate((key) => {
+        const registry = JSON.parse(localStorage.getItem(key)!);
+        registry.revision += 1;
+        localStorage.setItem(key, JSON.stringify(registry));
+      }, ALARM_REGISTRY_KEY);
+    }
+    await waitForDashboardClockTick(page);
+    expect(await widget()).toMatchObject(expected);
+    expect(await dashboardAlarms(other)).toEqual(original);
+    const warning = page.locator(".error-toast").filter({ hasText: "Cannot verify classroom alarms" });
+    await expect(warning).toBeVisible({ timeout: 5_000 });
+    if (scenario === "external removal") {
+      await other.evaluate((key) => localStorage.removeItem(key), ALARM_REGISTRY_KEY);
+      await waitForDashboardClockTick(page);
+    }
+    await restoreAlarmReads(page);
+    await expect(warning).toHaveCount(0, { timeout: 5_000 });
+    if (scenario === "external removal") {
+      await expect.poll(widget).toMatchObject({ status: "paused" });
+      expect(await dashboardAlarms(page)).toEqual({ jobs: [], staged: 0 });
+    } else {
+      expect(await widget()).toMatchObject(expected);
+      expect(await dashboardAlarms(page)).toEqual(original);
+    }
+    await other.close();
+  });
+}
+
+async function verifyInterruptedStart(page: Page, failFirstWrite: boolean) {
+  await openWidgetDialog(page, "dashboard");
+  await addOpenWidget(page, "dashboard");
+  await installAlarmActivationLockGate(page);
+  await page.getByTestId("classroom-time-overlay").getByRole("button", { name: "Start", exact: true }).click();
+  await expect.poll(() => alarmActivationLockRequestCount(page)).toBe(1);
+  await expect.poll(async () => (await waitForOnlyWidget(page, "dashboard")).timerRuntime?.status).toBe("running");
+  const staged = await dashboardAlarms(page);
+  expect(staged).toMatchObject({ jobs: [{ deliveryState: "staged" }], staged: 1 });
+  const { deadlineMs, ownerId, id } = staged.jobs[0];
+  // A navigation releases the held lock with no activation. On this next
+  // load the registry becomes readable only after the local lesson appears.
+  await page.addInitScript(interruptAlarmReads, ALARM_REGISTRY_KEY);
+  await page.reload({ waitUntil: "domcontentloaded" });
+  const warning = page.locator(".error-toast").filter({ hasText: "Cannot verify classroom alarms" });
+  await expect(warning).toBeVisible({ timeout: 15_000 });
+  await expect(page.locator(".editor-host .excalidraw")).toBeVisible();
+  const probe = await page.evaluateHandle(({ key, fail }) => {
+    const write = Storage.prototype.setItem;
+    let refused = 0;
+    if (fail) {
+      Storage.prototype.setItem = function (name, value) {
+        if (this === localStorage && name === key && JSON.parse(value).jobs?.[0]?.deliveryState === "pending") {
+          Storage.prototype.setItem = write;
+          refused += 1;
+          throw new DOMException("Storage briefly full", "QuotaExceededError");
+        }
+        return write.call(this, name, value);
+      };
+    }
+    return () => refused;
+  }, { key: ALARM_REGISTRY_KEY, fail: failFirstWrite });
+  await restoreAlarmReads(page);
+  await expect.poll(() => dashboardAlarms(page), { timeout: 10_000 }).toEqual({
+    jobs: [expect.objectContaining({ deadlineMs, ownerId, id, deliveryState: "pending" })], staged: 0,
+  });
+  await expect(warning).toHaveCount(0);
+  expect(await probe.evaluate((refusals) => refusals())).toBe(failFirstWrite ? 1 : 0);
+  await probe.dispose();
+  expect((await waitForOnlyWidget(page, "dashboard")).timerRuntime).toMatchObject({ deadlineMs, status: "running" });
+}
+
+test("a deferred startup activates only the matching alarm interrupted during Start", async ({ page }) => {
+  await verifyInterruptedStart(page, false);
+});
+
+test("a deferred startup retries the exact interrupted Start after a failed write", async ({ page }) => {
+  await verifyInterruptedStart(page, true);
+});
+
+test("an unverified Pomodoro cannot auto-start a break after another tab removes the alarm", async ({ page, context }) => {
+  const dialog = await openWidgetDialog(page, "pomodoro");
+  await dialog.getByRole("button", { name: "Pomodoro", exact: true }).click();
+  await dialog.getByLabel("Focus minutes", { exact: true }).fill("1");
+  await dialog.getByRole("switch", { name: "Auto-start breaks", exact: true }).check();
+  await addOpenWidget(page, "pomodoro");
+  await page.getByTestId("classroom-time-overlay").getByRole("button", { name: "Start", exact: true }).click();
+  const runtime = async () => (await waitForOnlyWidget(page, "pomodoro")).runtime;
+  await expect.poll(runtime).toMatchObject({ status: "running", phase: "focus" });
+  await expect.poll(async () => (await dashboardAlarms(page)).jobs[0]?.deliveryState).toBe("pending");
+  const other = await context.newPage();
+  await other.goto("/geogon/manifest.json");
+  await page.bringToFront();
+  await page.evaluate(interruptAlarmReads, ALARM_REGISTRY_KEY);
+  await other.evaluate((key) => localStorage.removeItem(key), ALARM_REGISTRY_KEY);
+  const warning = page.locator(".error-toast").filter({ hasText: "Cannot verify classroom alarms" });
+  await expect(warning).toBeVisible({ timeout: 5_000 });
+  // Simulate the end of the focus phase. The first verification read still
+  // fails, but the rest of the same scheduler tick can now access storage.
+  await page.evaluate((key) => {
+    const now = Date.now.bind(Date);
+    Date.now = () => now() + 61_000;
+    const interrupted = Storage.prototype.getItem;
+    Storage.prototype.getItem = function (name) {
+      if (name === key && this === localStorage) {
+        (window as Window & { restoreAlarmReads?: () => void }).restoreAlarmReads?.();
+      }
+      return interrupted.call(this, name);
+    };
+    window.dispatchEvent(new Event("focus"));
+  }, ALARM_REGISTRY_KEY);
+  await expect(warning).toHaveCount(0, { timeout: 6_000 });
+  await expect.poll(runtime, { timeout: 8_000 }).toMatchObject({ status: "paused", deadlineMs: null });
+  expect(await dashboardAlarms(page)).toEqual({ jobs: [], staged: 0 });
+  await other.close();
+});
+
+test("a storage read interruption during a redraw keeps two running timers and the new drawing", async ({ page }) => {
+  const overlay = page.getByTestId("classroom-time-overlay");
+  const running = async () => liveWidgetAnchors(await autosavedProject(page)).map(({ metadata }) => (
+    metadata.timerRuntime ?? metadata.runtime
+  )).filter((runtime) => runtime?.status === "running").map((runtime) => runtime?.deadlineMs).sort();
+  for (const [index, kind] of (["timer", "dashboard"] as const).entries()) {
+    await openWidgetDialog(page, kind);
+    await addOpenWidget(page, kind);
+    await overlay.getByRole("button", { name: "Start", exact: true }).click();
+    await expect.poll(async () => (await dashboardAlarms(page)).jobs.length).toBe(index + 1);
+    await expect.poll(running).toHaveLength(index + 1);
+  }
+  const original = await dashboardAlarms(page);
+  const deadlines = original.jobs.map((job) => job.deadlineMs).sort();
+  expect(await running()).toEqual(deadlines);
+  expect(original.staged).toBe(0);
+  await page.evaluate(interruptAlarmReads, ALARM_REGISTRY_KEY);
+  try {
+    await overlay.getByRole("button", { name: "Add one minute" }).click();
+    await waitForDashboardClockTick(page);
+    // Force a native canvas change even when the clock tick only repainted text.
+    await page.keyboard.press("Escape");
+    await drawDuringAlarmWrite(page);
+    await waitForDashboardClockTick(page);
+    expect(await running()).toEqual(deadlines);
+    expect(await page.evaluate(() => {
+      const current = (window as unknown as {
+        h?: { app?: { scene?: { getNonDeletedElements?: () => StoredElement[] } } };
+      }).h?.app?.scene?.getNonDeletedElements?.() ?? [];
+      return current.flatMap((element) => {
+        const widget = element.customData?.classroomTimeWidget as WidgetMetadata | undefined;
+        const runtime = widget?.timerRuntime ?? widget?.runtime;
+        return runtime?.status === "running" ? [runtime.deadlineMs] : [];
+      }).sort();
+    })).toEqual(deadlines);
+  } finally {
+    await restoreAlarmReads(page);
+  }
+  expect(await dashboardAlarms(page)).toEqual(original);
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await expect(page.locator(".editor-host .excalidraw")).toBeVisible();
+  await expect.poll(running).toEqual(deadlines);
+  expect(await savedBoardRectangles(page)).toBe(1);
+  expect(await dashboardAlarms(page)).toEqual(original);
+});
+
 test("a drawing made while adding a minute preserves the original running alarm", async ({ page }) => {
   const { overlay, original, deadlineMs } = await startTestDashboard(page);
   await installAlarmWriteLockGate(page);

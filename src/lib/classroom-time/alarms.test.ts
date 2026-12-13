@@ -41,6 +41,7 @@ import {
   pruneClassroomAlarmJobs,
   pruneClassroomAlarmDeliveryTombstones,
   readClassroomAlarmRegistry,
+  tryReadClassroomAlarmRegistry,
   recoverClassroomAlarmJob,
   releaseClassroomAlarmJob,
   releaseClassroomAlarmJobs,
@@ -152,6 +153,16 @@ function switchableAudioContext() {
 }
 
 describe("classroom alarm registry", () => {
+  it("distinguishes unreadable alarm storage from a missing or malformed registry", () => {
+    const storage = mapStorage();
+    expect(tryReadClassroomAlarmRegistry(storage)).toEqual(createEmptyClassroomAlarmRegistry());
+    expect(tryReadClassroomAlarmRegistry(mapStorage("{broken"))).toEqual(createEmptyClassroomAlarmRegistry());
+    expect(tryReadClassroomAlarmRegistry(null)).toBeNull();
+    vi.spyOn(storage, "getItem").mockImplementation(() => { throw new Error("Read interrupted"); });
+    expect(tryReadClassroomAlarmRegistry(storage)).toBeNull();
+    expect(readClassroomAlarmRegistry(storage)).toEqual(createEmptyClassroomAlarmRegistry());
+  });
+
   it("extends exactly one pending job in one write, then publishes against the verified alarm", async () => {
     const storage = mapStorage();
     const original = job();

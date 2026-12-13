@@ -153,7 +153,7 @@ import type { PdfImportRecovery } from "./lib/pdf/import-compatibility";
 import type { InspectedPdfFile } from "./lib/pdf/import-pdf";
 import type { ProjectArchiveWorkerReadiness } from "./lib/project-archive-client";
 import type { StorageReadiness } from "./lib/storage-readiness";
-import { projectNeedsSwitchProtection } from "./lib/project-switch-safety";
+import { DEFAULT_BOARD_APPEARANCE, projectNeedsSwitchProtection } from "./lib/project-switch-safety";
 import { createSceneNavigationProjectUpdate } from "./lib/scene-navigation";
 import { bytesForBlob } from "./lib/blob-bytes";
 import { downloadBlob, safeFileStem } from "./lib/download";
@@ -403,6 +403,7 @@ import {
   pruneClassroomAlarmDeliveryTombstones,
   persistClassroomTimePreferencePatch,
   readClassroomAlarmRegistry,
+  tryReadClassroomAlarmRegistry,
   readClassroomTimePreferences,
   readDeviceClassroomCalendar,
   recoverClassroomAlarmJob,
@@ -3026,11 +3027,12 @@ export function classroomTimeControlPublicationFenceMatches(
 export function pauseClassroomTimeElementsWithoutMatchingAlarmJob(
   elements: readonly ExcalidrawElement[],
   projectId: string,
-  registry: ReturnType<typeof readClassroomAlarmRegistry>,
+  registry: ClassroomAlarmRegistryV1 | null,
   now = Date.now(),
   trackedStagedTransactionIds: ReadonlySet<string> = new Set(),
+  published: readonly ClassroomTimeAlarmDescriptor[] = [],
 ): readonly ExcalidrawElement[] {
-  const authorityRegistry = projectTrackedStagedClassroomAlarmTransactionsAsPending(
+  const authorityRegistry = registry && projectTrackedStagedClassroomAlarmTransactionsAsPending(
     registry,
     trackedStagedTransactionIds,
     now,
@@ -3042,10 +3044,16 @@ export function pauseClassroomTimeElementsWithoutMatchingAlarmJob(
     if (!metadata) return element;
     let safeMetadata = metadata;
     for (const descriptor of activeClassroomTimeAlarmDescriptors(projectId, [element])) {
-      const scheduled = authorityRegistry.jobs.find((job) => (
+      // A native redraw can arrive in the middle of a storage outage. Keep
+      // only the exact generation already running in this scene. A new or
+      // restored deadline still needs a verified alarm.
+      const scheduled = authorityRegistry ? authorityRegistry.jobs.some((job) => (
         job.deliveryState === "pending"
         && job.id === descriptor.id
         && classroomAlarmJobMatchesDescriptor(job, descriptor)
+      )) : published.some((prior) => (
+        prior.id === descriptor.id
+        && classroomAlarmJobMatchesDescriptor(classroomAlarmJobFromDescriptor(prior), descriptor)
       ));
       if (!scheduled) {
         safeMetadata = applyClassroomTimeControl(
@@ -3154,6 +3162,18 @@ function onlyTimeDisplayChanged(previous: SerializedScene, next: SerializedScene
   return serializedValuesEqual(previous, { ...next, elements: comparable, files });
 }
 
+// Fresh boards omit the grid and background. The first editor snapshot fills
+// them in, which must not invalidate another tab's revision of the same board.
+// Compare the entire scene and let any explicitly saved settings win, including
+// when the teacher resets a custom value to its default.
+function onlyBlankBoardDefaultsChanged(previous: SerializedScene, next: SerializedScene): boolean {
+  if (previous.pdfPage || previous.elements.length || next.elements.length) return false;
+  return serializedValuesEqual(next, {
+    ...previous,
+    appState: { ...DEFAULT_BOARD_APPEARANCE, openMenu: null, openSidebar: null, ...previous.appState },
+  });
+}
+
 export function projectWithPendingScene(
   current: ClassroomProject | null,
   pending: PendingScenePersistence,
@@ -3186,7 +3206,11 @@ export function projectWithPendingScene(
   );
   if (
     serializedValuesEqual(slideOrder, current.slideOrder)
-    && (serializedValuesEqual(scene, previousScene) || onlyTimeDisplayChanged(previousScene, scene))
+    && (
+      serializedValuesEqual(scene, previousScene)
+      || onlyBlankBoardDefaultsChanged(previousScene, scene)
+      || onlyTimeDisplayChanged(previousScene, scene)
+    )
   ) return current;
   return {
     ...current,
@@ -3273,6 +3297,7 @@ export default function App() {
   const [classroomTimeConfirmationToast, setClassroomTimeConfirmationToast] = useState<ClassroomTimeConfirmationToast | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [classroomAlarmStorageWarning, setClassroomAlarmStorageWarning] = useState<"visible" | "dismissed" | null>(null);
+  const [alarmReadWarning, setAlarmReadWarning] = useState(false);
   const [autosaveWarning, setAutosaveWarning] = useState<{ message: string; dismissed: boolean } | null>(null);
   const [projectSizeAdvisory, setProjectSizeAdvisory] = useState<{ projectId: string; dismissed: boolean } | null>(null);
   const recordActiveProjectContentSize = useCallback((projectId: string, totalBytes: number, resetDismissal = false) => {
@@ -3590,6 +3615,16 @@ export default function App() {
   const classroomTimePointerActiveRef = useRef(false);
   const classroomTimeSchedulerRunningRef = useRef(false);
   const classroomTimeAsyncOperationGenerationRef = useRef(0);
+  const pendingAlarmReadRef = useRef(false);
+  const deferredStartupAlarmsRef = useRef<{
+    fileOpenGeneration: number;
+    descriptors: readonly ClassroomTimeAlarmDescriptor[];
+  } | null>(null);
+  const deferAlarmRead = useCallback(() => {
+    if (pendingAlarmReadRef.current) return;
+    pendingAlarmReadRef.current = true;
+    setAlarmReadWarning(true);
+  }, []);
   const pendingClassroomTimeControlRef = useRef<ClassroomTimeSchedulerPublicationFence | null>(null);
   const pendingMinuteAdjustmentsRef = useRef<PendingMinuteAdjustments | null>(null);
   const classroomTimeStagedTransactionIdsRef = useRef(new Set<string>());
@@ -5242,11 +5277,18 @@ export default function App() {
           }
           const framesVisible = loaded.project.slideFramesVisible !== false;
           const loadedStartupProject = resumePdf ? loaded.project : projectForBoardStartup(loaded.project, Boolean(block));
-          const preparedAlarms = await prepareClassroomAlarmPublication(
-            loadedStartupProject,
-            Date.now(),
-            { resolvePersistedTransactions: true },
-          );
+          // Preserve the last local display across a read interruption. This
+          // path neither creates nor activates jobs. A fresh registry read
+          // must confirm them. Opening an imported file still uses preparation.
+          const descriptors = projectClassroomTimeAlarmDescriptors(loadedStartupProject);
+          const waitForRegistry = descriptors.length > 0 && !tryReadClassroomAlarmRegistry();
+          const preparedAlarms = waitForRegistry
+            ? { project: loadedStartupProject, receipts: [], pausedIdentities: [] }
+            : await prepareClassroomAlarmPublication(
+                loadedStartupProject,
+                Date.now(),
+                { resolvePersistedTransactions: true },
+              );
           trackPreparedClassroomAlarmReceipts(preparedAlarms.receipts);
           if (!isCurrentStartupLoad()) {
             if (!await rollbackPreparedClassroomAlarmReceipts(preparedAlarms.receipts)) {
@@ -5255,6 +5297,10 @@ export default function App() {
             return;
           }
           const startupProject = preparedAlarms.project;
+          if (waitForRegistry) {
+            deferredStartupAlarmsRef.current = { fileOpenGeneration: startupFileOpenGeneration, descriptors };
+            deferAlarmRead();
+          }
           slideFramesVisibleRef.current = framesVisible;
           projectRef.current = startupProject;
           activeSceneIdRef.current = startupProject.activeSceneId;
@@ -5345,6 +5391,7 @@ export default function App() {
     };
   }, [
     activatePublishedClassroomAlarmReceipts,
+    deferAlarmRead,
     recordActiveProjectContentSize,
     rollbackPreparedClassroomAlarmReceipts,
     trackPreparedClassroomAlarmReceipts,
@@ -6520,12 +6567,15 @@ export default function App() {
         })();
         return;
       }
+      const registry = pendingAlarmReadRef.current ? null : tryReadClassroomAlarmRegistry();
+      if (!registry && previousDescriptors.length) deferAlarmRead();
       const safeElements = pauseClassroomTimeElementsWithoutMatchingAlarmJob(
         alarmElements,
         currentProject.id,
-        readClassroomAlarmRegistry(),
+        registry,
         now,
         classroomTimeStagedTransactionIdsRef.current,
+        previousDescriptors,
       );
       if (safeElements !== elements) {
         api.updateScene({
@@ -6663,7 +6713,7 @@ export default function App() {
         });
       });
     }
-  }, [api, checkImageEdit, queueScenePersistence, setFeaturePreference]);
+  }, [api, checkImageEdit, deferAlarmRead, queueScenePersistence, setFeaturePreference]);
 
   const toggleLibrary = useCallback(() => {
     if (!api) return;
@@ -9072,17 +9122,19 @@ export default function App() {
     registry: ClassroomAlarmRegistryV1,
   ) => {
     try {
-      classroomTimeAsyncOperationGenerationRef.current += 1;
+      pendingAlarmReadRef.current = false;
+      setAlarmReadWarning(false);
       const now = Date.now();
       const baseProject = commitCurrentLiveScenePersistence() ?? projectRef.current;
       if (!baseProject) return;
       const safeProject = pauseUnauthorizedClassroomTimeWidgetsInProject(
         baseProject,
-        registry,
+        { ...registry, jobs: applyClassroomAlarmCancellationAuthority(registry.jobs, registry.cancellationTombstones, now) },
         now,
         classroomTimeStagedTransactionIdsRef.current,
       );
       if (safeProject === baseProject) return;
+      classroomTimeAsyncOperationGenerationRef.current += 1;
       assertProjectFitsContentBudget(safeProject, pdfBytesRef.current);
       const sceneId = hydratedSceneIdRef.current;
       const safeScene = sceneId && safeProject.activeSceneId === sceneId
@@ -9135,10 +9187,52 @@ export default function App() {
   useEffect(() => {
     const onStorage = (event: StorageEvent) => {
       if (event.key !== CLASSROOM_ALARM_REGISTRY_STORAGE_KEY && event.key !== null) return;
-      reconcileExternalClassroomAlarmRegistry(readClassroomAlarmRegistry());
+      classroomTimeAsyncOperationGenerationRef.current += 1;
+      if (pendingAlarmReadRef.current) return;
+      const registry = tryReadClassroomAlarmRegistry();
+      if (registry) reconcileExternalClassroomAlarmRegistry(registry);
+      else deferAlarmRead();
     };
     window.addEventListener("storage", onStorage);
     return () => window.removeEventListener("storage", onStorage);
+  }, [deferAlarmRead, reconcileExternalClassroomAlarmRegistry]);
+
+  const verifyDeferredClassroomAlarms = useCallback(async () => {
+    let registry = tryReadClassroomAlarmRegistry();
+    if (!registry) return;
+    const startup = deferredStartupAlarmsRef.current;
+    if (startup && startup.fileOpenGeneration === fileOpenGenerationRef.current) {
+      // A power loss may have left a published Start awaiting activation.
+      // Only finish that exact transaction from the original local lesson.
+      // Never reserve a job just because it is missing on a later read.
+      for (const receipt of listStagedClassroomAlarmTransactions(registry)) {
+        if (!receipt.stagedJobs.every((job) => startup.descriptors.some((descriptor) => (
+          classroomAlarmJobMatchesDescriptor(job, descriptor)
+        )))) continue;
+        const stillPublished = () => startup.fileOpenGeneration === fileOpenGenerationRef.current
+          && !!projectRef.current
+          && classroomAlarmTransactionReceiptMatchesProject(receipt, projectRef.current);
+        if (!stillPublished()) continue;
+        const pending = receipt.stagedJobs.map(pendingClassroomAlarmJob);
+        const isCurrentStage = (snapshot: ClassroomAlarmRegistryV1) => (
+          matchStagedClassroomAlarmTransaction(snapshot, pending, Date.now())?.transactionId === receipt.transactionId
+        );
+        if (!isCurrentStage(registry)) continue;
+        try {
+          await activateClassroomAlarmTransaction(receipt, Date.now(), undefined, stillPublished);
+        } catch {
+          // A competing change can retire the receipt while waiting for the
+          // lock. Resolve against the current jobs, never cancel by identity.
+        }
+        registry = tryReadClassroomAlarmRegistry();
+        if (!registry) return;
+        // A failed write can leave the exact job staged. Retry on a later
+        // tick only while both the lesson and the durable receipt match.
+        if (stillPublished() && isCurrentStage(registry)) return;
+      }
+    }
+    deferredStartupAlarmsRef.current = null;
+    reconcileExternalClassroomAlarmRegistry(registry);
   }, [reconcileExternalClassroomAlarmRegistry]);
 
   // Build and validate the edit from the current scene *after* waiting for
@@ -9822,11 +9916,13 @@ export default function App() {
   ]);
 
   const reconcileClassroomTimeAlarmRegistry = useCallback(async (currentProject: ClassroomProject) => {
-    if (classroomTimeStagedTransactionIdsRef.current.size > 0) return;
-    if (!classroomTimeAlarmReconciliationNeeded(
-      currentProject,
-      readClassroomAlarmRegistry(),
-    )) return;
+    if (pendingAlarmReadRef.current || classroomTimeStagedTransactionIdsRef.current.size > 0) return;
+    const registry = tryReadClassroomAlarmRegistry();
+    if (!registry) {
+      if (projectClassroomTimeAlarmDescriptors(currentProject).length) deferAlarmRead();
+      return;
+    }
+    if (!classroomTimeAlarmReconciliationNeeded(currentProject, registry)) return;
     const nowMs = Date.now();
     const operationFence = beginClassroomTimeAsyncOperation();
     if (!operationFence || operationFence.project !== currentProject) return;
@@ -9896,6 +9992,7 @@ export default function App() {
     activatePublishedClassroomAlarmReceipts,
     api,
     beginClassroomTimeAsyncOperation,
+    deferAlarmRead,
     flushAutosave,
     isCurrentClassroomTimeAsyncOperation,
     pausePublishedClassroomAlarmIdentities,
@@ -9992,6 +10089,11 @@ export default function App() {
     let stagedSchedulerReceipt: ClassroomAlarmTransactionReceiptV1 | null = null;
     if (classroomTimeOverlayNeedsTicksRef.current) setClassroomTimeNowMs(now);
     try {
+      // A storage event can be followed by newer cancellations while reads
+      // are blocked. Recheck the latest registry instead of replaying events.
+      if (pendingAlarmReadRef.current && api && projectRef.current && !switchingSceneRef.current) {
+        await verifyDeferredClassroomAlarms();
+      }
       const alarmResult = await claimAndMarkDueClassroomAlarmJobs(
         classroomTimeClaimantIdRef.current,
         now,
@@ -10080,6 +10182,11 @@ export default function App() {
           if (element.isDeleted) return element;
           const metadata = classroomTimeWidgetMetadata(element);
           if (!metadata) return element;
+          // Reads may recover partway through this tick. Wait for the next
+          // verified snapshot before a Pomodoro can start a new alarm.
+          if (pendingAlarmReadRef.current && previousAlarmDescriptors.some(
+            (descriptor) => descriptor.ownerId === metadata.ownerId,
+          )) return element;
           const advanced = advanceExpiredClassroomTimeWidget(metadata, now);
           if (advanced.metadata === metadata || serializedValuesEqual(advanced.metadata, metadata)) return element;
           runtimeChanged = true;
@@ -10365,6 +10472,7 @@ export default function App() {
     rollbackPreparedClassroomAlarmReceipts,
     stageProjectMutationForAutosave,
     trackPreparedClassroomAlarmReceipts,
+    verifyDeferredClassroomAlarms,
   ]);
 
   useEffect(() => {
@@ -15209,7 +15317,10 @@ export default function App() {
     ),
   );
   const visibleAutosaveWarning = autosaveWarning?.dismissed ? null : autosaveWarning?.message;
-  const visibleErrorMessage = errorMessage ?? visibleAutosaveWarning ?? (classroomAlarmStorageWarning === "visible"
+  const visibleAlarmReadWarning = alarmReadWarning
+    ? "Cannot verify classroom alarms while device storage is unavailable. Timers may not alert."
+    : null;
+  const visibleErrorMessage = errorMessage ?? visibleAutosaveWarning ?? visibleAlarmReadWarning ?? (classroomAlarmStorageWarning === "visible"
     ? "A completed classroom alarm could not be saved on this device."
     : null);
 
@@ -16026,6 +16137,8 @@ export default function App() {
               setAutosaveWarning((current) => current === autosaveWarning && current
                 ? { ...current, dismissed: true }
                 : current);
+            } else if (alarmReadWarning) {
+              setAlarmReadWarning(false);
             } else {
               setClassroomAlarmStorageWarning((current) => current === "visible" ? "dismissed" : current);
             }

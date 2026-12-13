@@ -15664,6 +15664,26 @@ test("class blocks roll back a failed write and refuse to replace a missing save
   await expect(page.getByRole("textbox", { name: "Project title" })).toHaveValue("B2");
 });
 
+test("class blocks keep the same revision when an untouched board is left and reopened", async ({ page }) => {
+  await chooseBlock(page, "B1");
+  const revisionKey = "patterdraw:autosave:revision:v1";
+  const created = await keyvalValue<{ revision: string }>(page, revisionKey);
+  expect(created?.revision).toBeTruthy();
+  // Force a synchronous capture of the live editor, including the default
+  // grid and background, even when the normal save debounce hasn't expired.
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event("pagehide"));
+    window.dispatchEvent(new Event("pageshow"));
+  });
+  await expect(page.getByText("Saved locally", { exact: true })).toBeVisible();
+  await page.reload();
+  await expect(page.getByRole("textbox", { name: "Project title" })).toHaveValue("B1");
+  await expect(page.getByText("Saved locally", { exact: true })).toBeVisible();
+  expect(await keyvalValue(page, revisionKey)).toEqual(created);
+  await chooseBlock(page, "B2");
+  expect(await keyvalValue(page, revisionKey)).not.toEqual(created);
+});
+
 test("class blocks do not let stale-tab recovery overwrite a different class", async ({ page, context }) => {
   await chooseBlock(page, "B1");
   const second = await context.newPage();

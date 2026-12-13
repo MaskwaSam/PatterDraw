@@ -22,11 +22,14 @@ vi.mock("@excalidraw/excalidraw", () => ({
     // omitted, while zoom/pan remains persistable scene state.
     appState: Object.fromEntries(Object.entries(appState).filter(([key]) => [
       "gridModeEnabled",
+      "gridSize",
+      "gridStep",
       "openMenu",
       "openSidebar",
       "scrollX",
       "scrollY",
       "theme",
+      "viewBackgroundColor",
       "zoom",
     ].includes(key))),
     files,
@@ -1340,6 +1343,13 @@ describe("Classroom Time persistence and alarm display boundaries", () => {
       2_000,
     );
     expect(authorized).toBe(created.elements);
+    const redraw = (registry: typeof emptyRegistry | null, previous = [descriptor]) => (
+      pauseClassroomTimeElementsWithoutMatchingAlarmJob(created.elements, "project-one", registry, 2_000, new Set(), previous)
+    );
+    expect(redraw(null)).toBe(created.elements);
+    expect(redraw(null, [])).not.toBe(created.elements);
+    expect(redraw(null, [{ ...descriptor, deadlineMs: descriptor.deadlineMs + 1 }])).not.toBe(created.elements);
+    expect(redraw(emptyRegistry)).not.toBe(created.elements);
   });
 });
 
@@ -2057,6 +2067,20 @@ describe("crash-safe classroom alarm publication", () => {
     ]);
     expect(matching.project).toBe(project);
 
+    const before = readClassroomAlarmRegistry(matchingStorage);
+    const retired = await activateClassroomAlarmTransaction(
+      crashStage.receipt, 2_002, matchingStorage, () => false,
+    );
+    expect(retired.status).toBe("rolled-back");
+    expect(retired.error).toEqual(new RangeError("The saved classroom alarm no longer matches the open lesson."));
+    expect(retired.registry).toEqual(before);
+    expect(readClassroomAlarmRegistry(matchingStorage)).toEqual(before);
+    const recovered = await activateClassroomAlarmTransaction(
+      crashStage.receipt, 2_003, matchingStorage, () => true,
+    );
+    expect(recovered.status).toBe("persisted");
+    expect(recovered.registry.jobs).toEqual([job]);
+
     const mismatchedStorage = alarmStorage();
     const mismatchedStage = await stageTrustedClassroomAlarmJobs([job], 2_000, mismatchedStorage);
     if (!mismatchedStage.receipt) throw new Error("Mismatched crash-stage receipt is missing.");
@@ -2707,6 +2731,36 @@ describe("replay-stable pending scene publication", () => {
     appState: { scrollX: 120, scrollY: 0, zoom: { value: 1 } },
     files: {},
   } as unknown as Parameters<typeof projectWithPendingScene>[1]);
+
+  it("keeps an untouched board's revision when the editor supplies its implicit defaults", () => {
+    const blank = createBlankProject();
+    const scene = blank.scenes[blank.activeSceneId];
+    const defaults = { gridSize: 20, gridStep: 5, viewBackgroundColor: "#ffffff" };
+    const pending = {
+      ...pendingFor(blank),
+      appState: defaults,
+    } as unknown as Parameters<typeof projectWithPendingScene>[1];
+    expect(projectWithPendingScene(blank, pending)).toBe(blank);
+    const reopened = {
+      ...blank,
+      scenes: { [scene.id]: { ...scene, appState: { openMenu: null, openSidebar: null } } },
+    };
+    expect(projectWithPendingScene(reopened, pending)).toBe(reopened);
+    for (const patch of [{ gridSize: 40 }, { gridStep: 2 }, { viewBackgroundColor: "#abcdef" }]) {
+      const edited = projectWithPendingScene(blank, {
+        ...pending, appState: { ...defaults, ...patch } as unknown as typeof pending.appState,
+      })!;
+      expect(edited).not.toBe(blank);
+      expect(edited.scenes[scene.id].appState).toMatchObject(patch);
+      const reset = projectWithPendingScene(edited, pending)!;
+      expect(reset).not.toBe(edited);
+      expect(reset.scenes[scene.id].appState).toMatchObject(defaults);
+    }
+    const drawn = projectWithPendingScene(blank, {
+      ...pending, elements: [{ id: "first-stroke", type: "freedraw" }] as unknown as typeof pending.elements,
+    })!;
+    expect(drawn.scenes[scene.id].elements).toHaveLength(1);
+  });
 
   it("computes once per input identity across A/B/A replay without sharing caches between edits", async () => {
     const { serializeAsJSON } = await import("@excalidraw/excalidraw");

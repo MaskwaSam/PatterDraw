@@ -6,9 +6,11 @@ function hasLiveSceneElement(project: ClassroomProject): boolean {
   ));
 }
 
-const DEFAULT_CANVAS_BACKGROUND = "#ffffff";
-const DEFAULT_GRID_SIZE = 20;
-const DEFAULT_GRID_STEP = 5;
+export const DEFAULT_BOARD_APPEARANCE = {
+  viewBackgroundColor: "#ffffff",
+  gridSize: 20,
+  gridStep: 5,
+} as const;
 
 /**
  * These values affect the saved classroom surface even when it has no drawn
@@ -21,14 +23,14 @@ function hasContentBearingSceneAppearance(project: ClassroomProject): boolean {
     const background = scene.appState.viewBackgroundColor;
     if (
       typeof background === "string"
-      && background.toLowerCase() !== DEFAULT_CANVAS_BACKGROUND
+      && background.toLowerCase() !== DEFAULT_BOARD_APPEARANCE.viewBackgroundColor
     ) return true;
 
     const gridSize = scene.appState.gridSize;
-    if (typeof gridSize === "number" && gridSize !== DEFAULT_GRID_SIZE) return true;
+    if (typeof gridSize === "number" && gridSize !== DEFAULT_BOARD_APPEARANCE.gridSize) return true;
 
     const gridStep = scene.appState.gridStep;
-    return typeof gridStep === "number" && gridStep !== DEFAULT_GRID_STEP;
+    return typeof gridStep === "number" && gridStep !== DEFAULT_BOARD_APPEARANCE.gridStep;
   });
 }
 

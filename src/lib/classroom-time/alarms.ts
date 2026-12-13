@@ -840,10 +840,22 @@ export function createClassroomAlarmJob(input: {
 export function readClassroomAlarmRegistry(
   storage: ClassroomAlarmStorage | null = browserStorage(),
 ): ClassroomAlarmRegistryV1 {
-  if (!storage) return createEmptyClassroomAlarmRegistry();
+  return tryReadClassroomAlarmRegistry(storage) ?? createEmptyClassroomAlarmRegistry();
+}
+
+/** A failed read gives no evidence that a previously published alarm was removed. */
+export function tryReadClassroomAlarmRegistry(
+  storage: ClassroomAlarmStorage | null = browserStorage(),
+): ClassroomAlarmRegistryV1 | null {
+  if (!storage) return null;
+  let serialized: string | null;
   try {
-    const serialized = storage.getItem(CLASSROOM_ALARM_REGISTRY_STORAGE_KEY);
-    if (serialized === null) return createEmptyClassroomAlarmRegistry();
+    serialized = storage.getItem(CLASSROOM_ALARM_REGISTRY_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+  if (serialized === null) return createEmptyClassroomAlarmRegistry();
+  try {
     return parseClassroomAlarmRegistry(JSON.parse(serialized) as unknown)
       ?? createEmptyClassroomAlarmRegistry();
   } catch {
@@ -2549,12 +2561,16 @@ export async function activateClassroomAlarmTransaction(
   requestedReceipt: ClassroomAlarmTransactionReceiptV1,
   nowMs: number,
   storage: ClassroomAlarmStorage | null = browserStorage(),
+  stillPublished?: () => boolean,
 ): Promise<ClassroomAlarmRegistryWriteResult> {
   const receipt = parseClassroomAlarmTransactionReceipt(requestedReceipt);
   if (!receipt || !isTimestamp(nowMs)) {
     throw new TypeError("Classroom alarm transaction receipt is invalid.");
   }
   return mutateClassroomAlarmRegistryState((current) => {
+    if (stillPublished && !stillPublished()) {
+      throw new RangeError("The saved classroom alarm no longer matches the open lesson.");
+    }
     const transaction = (current.stagedTransactions ?? []).find(
       ({ id }) => id === receipt.transactionId,
     );
