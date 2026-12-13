@@ -499,7 +499,12 @@ export function classroomAlarmStartWarning(
   return null;
 }
 type EquationEditorState = { targetId: string | null; initialSource: string };
-type MermaidEditorState = { targetDiagramId: string | null; initialSource: string };
+type MermaidEditorState = {
+  projectId: string;
+  sceneId: string;
+  targetDiagramId: string | null;
+  initialSource: string;
+};
 type MathInteractionState = {
   kind: MathInteractionKind;
   points: CapturedMathPoint[];
@@ -3099,7 +3104,7 @@ function onlyTimeDisplayChanged(previous: SerializedScene, next: SerializedScene
   for (const [index, element] of elements.entries()) {
     if (element.isDeleted || element.type !== "image" || !element.fileId) continue;
     const widget = classroomTimeWidgetMetadata(element);
-    if (!widget || widget.kind === "calendar") continue;
+    if (!widget) continue;
     const before = previous.elements[index];
     const oldId = before.fileId;
     if (typeof oldId !== "string" || before.id !== element.id || before.isDeleted) return false;
@@ -3125,10 +3130,12 @@ function onlyTimeDisplayChanged(previous: SerializedScene, next: SerializedScene
     if (!kind) return element;
     const before = previous.elements[index];
     const role = classroomTimeWidgetRole(element);
+    // A calendar can regenerate its shell too, but every calendar label
+    // (including event titles) is still part of the stored lesson.
     const timeLabel = kind === "dashboard"
       ? role === "dashboard-clock-primary" || role === "dashboard-clock-secondary"
         || role === "dashboard-timer-primary" || role === "dashboard-pomodoro-primary"
-      : role === "primary-value"
+      : (kind !== "calendar" && role === "primary-value")
         || (kind === "clock" && (role === "date" || role === "weekday" || role === "secondary-value"));
     return {
       ...element,
@@ -8969,16 +8976,16 @@ export default function App() {
     setMathToolEdit(null);
   }, [finishMathRender]);
 
-  const updateLiveClassroomTimeWidget = useCallback((
+  const prepareLiveClassroomTimeWidgetUpdate = useCallback((
     ownerId: string,
     metadata: ClassroomTimeWidgetMetadataV1,
     captureUpdate = CaptureUpdateAction.IMMEDIATELY,
-  ): boolean => {
-    if (!api || switchingSceneRef.current) return false;
+  ): (() => void) => {
+    if (!api || switchingSceneRef.current) throw new Error("That classroom time widget is no longer available.");
     const baseProject = commitCurrentLiveScenePersistence();
     const sceneId = hydratedSceneIdRef.current;
     const scene = sceneId ? baseProject?.scenes[sceneId] : undefined;
-    if (!baseProject || !sceneId || !scene) return false;
+    if (!baseProject || !sceneId || !scene) throw new Error("That classroom time widget is no longer available.");
     const liveElements = api.getSceneElementsIncludingDeleted();
     let anchorFound = false;
     const withMetadata = liveElements.map((element) => {
@@ -8987,7 +8994,7 @@ export default function App() {
       anchorFound = true;
       return replaceClassroomTimeMetadata(element, metadata);
     });
-    if (!anchorFound) return false;
+    if (!anchorFound) throw new Error("That classroom time widget is no longer available.");
     const now = Date.now();
     const renderContext = classroomTimeRenderContext(
       withMetadata,
@@ -9014,34 +9021,35 @@ export default function App() {
       files: persistentFilesForScene(scene, liveFiles, transientDarkPdfFileIdsRef.current),
       preserveDeleted: true,
     });
-    if (!projected) return false;
+    if (!projected) throw new Error("That classroom time widget is no longer available.");
     assertImageEditFits(projected, pdfBytesRef.current, pendingPdfUndoRef.current);
-    if (reconciled.addedFiles.length) api.addFiles([...reconciled.addedFiles]);
-    for (const fileId of reconciled.orphanedFileIds) delete api.getFiles()[fileId];
-    const anchorId = reconciled.elements.find((element) => (
-      !element.isDeleted
-      && classroomTimeWidgetOwnerId(element) === ownerId
-      && classroomTimeWidgetMetadata(element) !== null
-    ))?.id;
-    classroomTimeAlarmAuthorityFenceRef.current.push({
-      sceneId,
-      elementFingerprint: classroomTimeElementFingerprint(reconciled.elements),
-      fileFingerprint: classroomTimeFileFingerprint(api.getFiles()),
-      expectedDisplayContentFingerprint: classroomTimeDisplayTickContentFingerprint(
-        reconciled.elements,
-      ),
-    });
-    if (classroomTimeAlarmAuthorityFenceRef.current.length > 8) {
-      classroomTimeAlarmAuthorityFenceRef.current.shift();
-    }
-    api.updateScene({
-      elements: reconciled.elements,
-      appState: anchorId ? { selectedElementIds: { [anchorId]: true } } : undefined,
-      captureUpdate,
-    });
-    commitLiveScenePersistence(sceneId, true);
-    flushAutosave(true);
-    return true;
+    return () => {
+      if (reconciled.addedFiles.length) api.addFiles([...reconciled.addedFiles]);
+      for (const fileId of reconciled.orphanedFileIds) delete api.getFiles()[fileId];
+      const anchorId = reconciled.elements.find((element) => (
+        !element.isDeleted
+        && classroomTimeWidgetOwnerId(element) === ownerId
+        && classroomTimeWidgetMetadata(element) !== null
+      ))?.id;
+      classroomTimeAlarmAuthorityFenceRef.current.push({
+        sceneId,
+        elementFingerprint: classroomTimeElementFingerprint(reconciled.elements),
+        fileFingerprint: classroomTimeFileFingerprint(api.getFiles()),
+        expectedDisplayContentFingerprint: classroomTimeDisplayTickContentFingerprint(
+          reconciled.elements,
+        ),
+      });
+      if (classroomTimeAlarmAuthorityFenceRef.current.length > 8) {
+        classroomTimeAlarmAuthorityFenceRef.current.shift();
+      }
+      api.updateScene({
+        elements: reconciled.elements,
+        appState: anchorId ? { selectedElementIds: { [anchorId]: true } } : undefined,
+        captureUpdate,
+      });
+      commitLiveScenePersistence(sceneId, true);
+      flushAutosave(true);
+    };
   }, [api, commitCurrentLiveScenePersistence, commitLiveScenePersistence, flushAutosave]);
 
   const openClassroomTimeTool = useCallback((kind: ClassroomTimeWidgetKind) => {
@@ -9130,6 +9138,64 @@ export default function App() {
     return () => window.removeEventListener("storage", onStorage);
   }, [reconcileExternalClassroomAlarmRegistry]);
 
+  // Build and validate the edit from the current scene *after* waiting for
+  // the lock but *before* removing an alarm. A capacity or Undo rejection must
+  // leave the original alarm intact. Publish only the candidate we validated.
+  const applyClassroomTimeWidgetEdit = useCallback(async (
+    fence: ClassroomTimeSchedulerPublicationFence,
+    identities: readonly ClassroomAlarmIdentity[],
+    prepare: () => () => void,
+    nowMs = Date.now(),
+  ): Promise<boolean> => {
+    if (!identities.length) {
+      const publish = prepare();
+      publish();
+      return true;
+    }
+    pendingClassroomTimeControlRef.current = fence;
+    try {
+      let publish: (() => void) | undefined;
+      let preparationError: unknown;
+      const cancellation = await cancelClassroomAlarmIdentitiesWithReceipt(identities, nowMs, undefined, () => {
+        if (!isCurrentClassroomTimeAsyncOperation(fence, true)) {
+          throw new DOMException("The board changed before the alarm write.", "AbortError");
+        }
+        try {
+          publish = prepare();
+        } catch (error) {
+          preparationError = error;
+          throw error;
+        }
+      });
+      if (preparationError) throw preparationError;
+      const cancelled = !!cancellation.receipt?.cancelledJobs.length;
+      if (!isCurrentClassroomTimeAsyncOperation(fence, true) || isAbortLikeError(cancellation.error)) {
+        if (cancelled) pauseUnauthorizedLiveClassroomTimeWidgets();
+        if (sceneOperationMountedRef.current && projectRef.current?.id === fence.project?.id
+          && hydratedSceneIdRef.current === fence.activeSceneId
+          && classroomTimeAsyncOperationGenerationRef.current === fence.operationGeneration) {
+          setErrorMessage(cancelled
+            ? "The board changed after the alarm was cancelled. Check the timer and press Start to restart it."
+            : "The board changed. Try the widget change again.");
+        }
+        return false;
+      }
+      if (cancellation.status !== "persisted" || !publish) {
+        throw new Error("The widget could not be changed because its alarm changes could not be saved on this device.");
+      }
+      try {
+        publish();
+      } catch (error) {
+        if (!cancelled) throw error;
+        pauseUnauthorizedLiveClassroomTimeWidgets();
+        throw new Error("The alarm was cancelled, but the widget change failed. Check the timer and press Start to restart it.");
+      }
+      return true;
+    } finally {
+      if (pendingClassroomTimeControlRef.current === fence) pendingClassroomTimeControlRef.current = null;
+    }
+  }, [isCurrentClassroomTimeAsyncOperation, pauseUnauthorizedLiveClassroomTimeWidgets]);
+
   const submitClassroomTimeWidget = useCallback((metadata: ClassroomTimeWidgetMetadataV1) => {
     if (!api || !classroomTimeDialog) return;
     void (async () => {
@@ -9182,23 +9248,11 @@ export default function App() {
           ownerId: descriptor.ownerId,
           target: descriptor.target,
         }));
-        if (cancelledIdentities.length) {
-          const cancellation = await cancelClassroomAlarmIdentitiesWithReceipt(
-            cancelledIdentities,
-            Date.now(),
-          );
-          if (cancellation.status !== "persisted") {
-            throw new Error("The widget could not be updated because its alarm changes could not be saved durably.");
-          }
-          if (!isCurrentClassroomTimeAsyncOperation(operationFence, true)) {
-            pauseUnauthorizedLiveClassroomTimeWidgets();
-            return;
-          }
-        }
-        if (!updateLiveClassroomTimeWidget(safeMetadata.ownerId, safeMetadata)) {
-          if (cancelledIdentities.length) pauseUnauthorizedLiveClassroomTimeWidgets();
-          throw new Error("That classroom time widget is no longer available.");
-        }
+        if (!await applyClassroomTimeWidgetEdit(
+          operationFence,
+          cancelledIdentities,
+          () => prepareLiveClassroomTimeWidgetUpdate(safeMetadata.ownerId, safeMetadata),
+        )) return;
         setClassroomTimeDialog(null);
         showClassroomTimeConfirmationToast(
           cancelledIdentities.length
@@ -9275,14 +9329,13 @@ export default function App() {
   }, [
     api,
     beginClassroomTimeAsyncOperation,
+    applyClassroomTimeWidgetEdit,
     classroomTimeDialog,
     commitCurrentLiveScenePersistence,
     commitLiveScenePersistence,
     flushAutosave,
-    isCurrentClassroomTimeAsyncOperation,
-    pauseUnauthorizedLiveClassroomTimeWidgets,
+    prepareLiveClassroomTimeWidgetUpdate,
     showClassroomTimeConfirmationToast,
-    updateLiveClassroomTimeWidget,
   ]);
 
   const createClassroomTimeCalendarEvent = useCallback(async (
@@ -9487,17 +9540,12 @@ export default function App() {
           || command === "reset"
           || (command === "skip" && !descriptor);
         if (mustCancel) {
-          const cancellation = await cancelClassroomAlarmIdentitiesWithReceipt(
+          if (!await applyClassroomTimeWidgetEdit(
+            operationFence,
             [identity],
+            () => prepareLiveClassroomTimeWidgetUpdate(selection.ownerId, metadata),
             nowMs,
-          );
-          if (cancellation.status !== "persisted") {
-            throw new Error("The classroom alarm cancellation could not be saved on this device.");
-          }
-          if (!isCurrentClassroomTimeAsyncOperation(operationFence, true)) {
-            pauseUnauthorizedLiveClassroomTimeWidgets();
-            return;
-          }
+          )) return;
         } else if (descriptor) {
           const reservedJob = classroomAlarmJobFromDescriptor(descriptor);
           const reservation = await stageTrustedClassroomAlarmJobs(
@@ -9523,16 +9571,9 @@ export default function App() {
             return;
           }
         }
-        if (!updateLiveClassroomTimeWidget(selection.ownerId, metadata)) {
-          if (stagedReceipt) {
-            if (!await rollbackPreparedClassroomAlarmReceipts([stagedReceipt])) {
-              pausePublishedClassroomAlarmIdentities([identity]);
-              throw new Error("The superseded classroom alarm could not be rolled back durably.");
-            }
-          } else if (mustCancel) {
-            pauseUnauthorizedLiveClassroomTimeWidgets();
-          }
-          throw new Error("That classroom time widget is no longer available.");
+        if (!mustCancel) {
+          const publish = prepareLiveClassroomTimeWidgetUpdate(selection.ownerId, metadata);
+          publish();
         }
         setPresentationClassroomTimeSelection((remembered) => (
           updateRememberedPresentationClassroomTimeSelection(remembered, {
@@ -9575,12 +9616,12 @@ export default function App() {
     beginClassroomTimeAsyncOperation,
     isCurrentClassroomTimeAsyncOperation,
     pausePublishedClassroomAlarmIdentities,
-    pauseUnauthorizedLiveClassroomTimeWidgets,
+    applyClassroomTimeWidgetEdit,
+    prepareLiveClassroomTimeWidgetUpdate,
     presentationClassroomTimeSelection,
     rollbackPreparedClassroomAlarmReceipts,
     selectedClassroomTime,
     trackPreparedClassroomAlarmReceipts,
-    updateLiveClassroomTimeWidget,
   ]);
 
   const customizeSelectedClassroomTimeWidget = useCallback(() => {
@@ -9644,7 +9685,7 @@ export default function App() {
     showClassroomTimeConfirmationToast,
   ]);
 
-  const convertSelectedClassroomTimeWidget = useCallback(() => {
+  const removeSelectedClassroomTimeWidget = useCallback((action: "convert" | "delete") => {
     if (!api || !selectedClassroomTime) return;
     const ownerId = selectedClassroomTime.ownerId;
     const sceneId = hydratedSceneIdRef.current;
@@ -9654,61 +9695,64 @@ export default function App() {
       try {
         const currentProject = projectRef.current;
         if (!currentProject) return;
-        const now = Date.now();
-        const cancellation = await cancelClassroomAlarmIdentitiesWithReceipt([
+        const applied = await applyClassroomTimeWidgetEdit(operationFence, [
           { sourceProjectId: currentProject.id, ownerId, target: "timer" },
           { sourceProjectId: currentProject.id, ownerId, target: "pomodoro" },
-        ], now);
-        if (cancellation.status !== "persisted") {
-          throw new Error("The widget could not be converted because its alarms could not be cancelled durably.");
-        }
-        if (!isCurrentClassroomTimeAsyncOperation(operationFence, true)) {
-          pauseUnauthorizedLiveClassroomTimeWidgets();
-          return;
-        }
-        const baseProject = commitCurrentLiveScenePersistence();
-        const liveSceneId = hydratedSceneIdRef.current;
-        const scene = liveSceneId ? baseProject?.scenes[liveSceneId] : undefined;
-        if (!baseProject || liveSceneId !== sceneId || !scene) return;
-        const renderContext = classroomTimeRenderContext(
-          api.getSceneElements(),
-          baseProject.projectCalendar,
-          EMPTY_DEVICE_CLASSROOM_CALENDAR,
-          now,
-          editorThemeRef.current,
-        );
-        const elements = ungroupClassroomTimeWidget(
-          api.getSceneElementsIncludingDeleted(),
-          ownerId,
-          now,
-          renderContext,
-        );
-        const candidate = projectWithCurrentUndo(baseProject, {
-          sceneId,
-          elements,
-          appState: api.getAppState(),
-          files: persistentFilesForScene(
-            scene,
-            api.getFiles(),
-            transientDarkPdfFileIdsRef.current,
-          ),
-          preserveDeleted: true,
+        ], () => {
+          const now = Date.now();
+          const baseProject = commitCurrentLiveScenePersistence();
+          const scene = baseProject?.scenes[sceneId];
+          if (!baseProject || hydratedSceneIdRef.current !== sceneId || !scene) {
+            throw new Error("That classroom time widget is no longer available.");
+          }
+          const live = api.getSceneElementsIncludingDeleted();
+          if (!live.some((element) => !element.isDeleted && classroomTimeWidgetOwnerId(element) === ownerId)) {
+            throw new Error("That classroom time widget is no longer available.");
+          }
+          const elements = action === "convert"
+            ? ungroupClassroomTimeWidget(live, ownerId, now, classroomTimeRenderContext(
+                api.getSceneElements(),
+                baseProject.projectCalendar,
+                EMPTY_DEVICE_CLASSROOM_CALENDAR,
+                now,
+                editorThemeRef.current,
+              ))
+            : live.map((element) => (
+                !element.isDeleted && classroomTimeWidgetOwnerId(element) === ownerId
+                  ? newElementWith(element, { isDeleted: true })
+                  : element
+              ));
+          const candidate = projectWithCurrentUndo(baseProject, {
+            sceneId,
+            elements,
+            appState: api.getAppState(),
+            files: persistentFilesForScene(
+              scene,
+              api.getFiles(),
+              transientDarkPdfFileIdsRef.current,
+            ),
+            preserveDeleted: true,
+          });
+          if (!candidate) throw new Error("That classroom time widget is no longer available.");
+          assertProjectFitsContentBudget(candidate, pdfBytesRef.current);
+          return () => {
+            classroomTimeAlarmAuthorityFenceRef.current.push({
+              sceneId,
+              elementFingerprint: classroomTimeElementFingerprint(elements),
+              fileFingerprint: classroomTimeFileFingerprint(api.getFiles()),
+            });
+            if (classroomTimeAlarmAuthorityFenceRef.current.length > 8) {
+              classroomTimeAlarmAuthorityFenceRef.current.shift();
+            }
+            api.updateScene({ elements, captureUpdate: CaptureUpdateAction.IMMEDIATELY });
+            stageProjectMutationForAutosave(candidate);
+            flushAutosave(true);
+            setSelectedClassroomTime(null);
+          };
         });
-        if (!candidate) return;
-        assertProjectFitsContentBudget(candidate, pdfBytesRef.current);
-        classroomTimeAlarmAuthorityFenceRef.current.push({
-          sceneId,
-          elementFingerprint: classroomTimeElementFingerprint(elements),
-          fileFingerprint: classroomTimeFileFingerprint(api.getFiles()),
-        });
-        if (classroomTimeAlarmAuthorityFenceRef.current.length > 8) {
-          classroomTimeAlarmAuthorityFenceRef.current.shift();
-        }
-        api.updateScene({ elements, captureUpdate: CaptureUpdateAction.IMMEDIATELY });
-        stageProjectMutationForAutosave(candidate);
-        flushAutosave(true);
-        setSelectedClassroomTime(null);
-        showClassroomTimeConfirmationToast("Widget converted to ordinary editable elements.");
+        if (applied) showClassroomTimeConfirmationToast(action === "convert"
+          ? "Widget converted to ordinary editable elements."
+          : "Classroom time widget deleted. Use Undo to restore it.");
       } catch (error) {
         setErrorMessage(error instanceof Error ? error.message : String(error));
       }
@@ -9716,83 +9760,9 @@ export default function App() {
   }, [
     api,
     beginClassroomTimeAsyncOperation,
+    applyClassroomTimeWidgetEdit,
     commitCurrentLiveScenePersistence,
     flushAutosave,
-    isCurrentClassroomTimeAsyncOperation,
-    pauseUnauthorizedLiveClassroomTimeWidgets,
-    selectedClassroomTime,
-    showClassroomTimeConfirmationToast,
-    stageProjectMutationForAutosave,
-  ]);
-
-  const deleteSelectedClassroomTimeWidget = useCallback(() => {
-    if (!api || !selectedClassroomTime) return;
-    const ownerId = selectedClassroomTime.ownerId;
-    const sceneId = hydratedSceneIdRef.current;
-    const operationFence = beginClassroomTimeAsyncOperation();
-    if (!sceneId || !operationFence) return;
-    void (async () => {
-      try {
-        const currentProject = projectRef.current;
-        if (!currentProject) return;
-        const now = Date.now();
-        const cancellation = await cancelClassroomAlarmIdentitiesWithReceipt([
-          { sourceProjectId: currentProject.id, ownerId, target: "timer" },
-          { sourceProjectId: currentProject.id, ownerId, target: "pomodoro" },
-        ], now);
-        if (cancellation.status !== "persisted") {
-          throw new Error("The widget could not be deleted because its alarms could not be cancelled durably.");
-        }
-        if (!isCurrentClassroomTimeAsyncOperation(operationFence, true)) {
-          pauseUnauthorizedLiveClassroomTimeWidgets();
-          return;
-        }
-        const baseProject = commitCurrentLiveScenePersistence();
-        const liveSceneId = hydratedSceneIdRef.current;
-        const scene = liveSceneId ? baseProject?.scenes[liveSceneId] : undefined;
-        if (!baseProject || liveSceneId !== sceneId || !scene) return;
-        const elements = api.getSceneElementsIncludingDeleted().map((element) => (
-          !element.isDeleted && classroomTimeWidgetOwnerId(element) === ownerId
-            ? newElementWith(element, { isDeleted: true })
-            : element
-        ));
-        const candidate = projectWithCurrentUndo(baseProject, {
-          sceneId,
-          elements,
-          appState: api.getAppState(),
-          files: persistentFilesForScene(
-            scene,
-            api.getFiles(),
-            transientDarkPdfFileIdsRef.current,
-          ),
-          preserveDeleted: true,
-        });
-        if (!candidate) return;
-        assertProjectFitsContentBudget(candidate, pdfBytesRef.current);
-        classroomTimeAlarmAuthorityFenceRef.current.push({
-          sceneId,
-          elementFingerprint: classroomTimeElementFingerprint(elements),
-          fileFingerprint: classroomTimeFileFingerprint(api.getFiles()),
-        });
-        if (classroomTimeAlarmAuthorityFenceRef.current.length > 8) {
-          classroomTimeAlarmAuthorityFenceRef.current.shift();
-        }
-        api.updateScene({ elements, captureUpdate: CaptureUpdateAction.IMMEDIATELY });
-        stageProjectMutationForAutosave(candidate);
-        flushAutosave(true);
-        setSelectedClassroomTime(null);
-        showClassroomTimeConfirmationToast("Classroom time widget deleted. Use Undo to restore it.");
-      } catch (error) {
-        setErrorMessage(error instanceof Error ? error.message : String(error));
-      }
-    })();
-  }, [
-    api,
-    beginClassroomTimeAsyncOperation,
-    commitCurrentLiveScenePersistence,
-    flushAutosave,
-    isCurrentClassroomTimeAsyncOperation,
-    pauseUnauthorizedLiveClassroomTimeWidgets,
     selectedClassroomTime,
     showClassroomTimeConfirmationToast,
     stageProjectMutationForAutosave,
@@ -10949,13 +10919,16 @@ export default function App() {
   }, [addCheckedImageFiles, api, equationEditor]);
 
   const openMermaidEditor = useCallback(() => {
-    if (!api) return;
+    const lesson = projectRef.current;
+    if (!api || !lesson) return;
     const selectedIds = api.getAppState().selectedElementIds;
-    const selectedDiagram = api.getSceneElements().find(
+    const selectedDiagram = sceneInputBlockedRef.current ? undefined : api.getSceneElements().find(
       (element) => selectedIds[element.id] && mermaidDataForElement(element),
     );
     const data = mermaidDataForElement(selectedDiagram);
     setMermaidEditor({
+      projectId: lesson.id,
+      sceneId: lesson.activeSceneId,
       targetDiagramId: data?.diagramId || null,
       initialSource: data?.source || "",
     });
@@ -10963,10 +10936,16 @@ export default function App() {
   }, [api]);
 
   const insertMermaid = useCallback((rendered: RenderedMermaid) => {
-    if (!api || !rendered.elements.length) return;
+    // The keyboard can open the dialog while the new editor is restoring
+    // its library. Never submit into the temporary scene or a different page.
+    if (!api || !mermaidEditor || !rendered.elements.length
+      || sceneInputBlockedRef.current || switchingSceneRef.current || api.getAppState().isLoading
+      || projectRef.current?.id !== mermaidEditor.projectId
+      || projectRef.current.activeSceneId !== mermaidEditor.sceneId
+      || hydratedSceneIdRef.current !== mermaidEditor.sceneId) return;
     try {
       const existing = api.getSceneElementsIncludingDeleted();
-      const targetDiagramId = mermaidEditor?.targetDiagramId;
+      const targetDiagramId = mermaidEditor.targetDiagramId;
       const targetElements = targetDiagramId
         ? existing.filter((element) => !element.isDeleted && mermaidDataForElement(element)?.diagramId === targetDiagramId)
         : [];
@@ -15551,9 +15530,9 @@ export default function App() {
                 activeTarget={classroomTimeActiveTarget}
                 completionNotice={null}
                 onCommand={controlSelectedClassroomTimeWidget}
-                onConvertToOrdinaryElements={convertSelectedClassroomTimeWidget}
+                onConvertToOrdinaryElements={() => removeSelectedClassroomTimeWidget("convert")}
                 onCustomize={customizeSelectedClassroomTimeWidget}
-                onDeleteWidget={deleteSelectedClassroomTimeWidget}
+                onDeleteWidget={() => removeSelectedClassroomTimeWidget("delete")}
                 onDismissCompletion={dismissClassroomAlarmNotice}
                 onDuplicate={duplicateSelectedClassroomTimeWidget}
               />
@@ -15908,6 +15887,8 @@ export default function App() {
         <MermaidDialog
           initialSource={mermaidEditor.initialSource}
           editing={!!mermaidEditor.targetDiagramId}
+          canvasReady={!isSceneInputBlocked && !!api && project?.id === mermaidEditor.projectId
+            && project.activeSceneId === mermaidEditor.sceneId}
           onCancel={() => setMermaidEditor(null)}
           onSubmit={insertMermaid}
           returnFocusRef={insertTriggerRef}

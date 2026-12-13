@@ -797,20 +797,20 @@ describe("Classroom Time persistence and alarm display boundaries", () => {
     });
   }
 
-  it("treats a dark Auto clock repaint as idle but keeps changes to the clock and other work", () => {
+  it.each(["clock", "calendar"] as const)("treats a dark Auto %s repaint as idle but keeps real edits", (kind) => {
     const blank = createBlankProject();
     const scene = blank.scenes[blank.activeSceneId];
-    const metadata = createDefaultClassroomTimeWidgetMetadata("clock", "clock-owner");
+    const metadata = createDefaultClassroomTimeWidgetMetadata(kind, "auto-owner");
     const now = Date.now();
     const created = createClassroomTimeWidgetScene({
-      metadata, x: 32, y: 40, now, createId: idSequence("auto-clock"),
+      metadata, x: 32, y: 40, now, createId: idSequence("auto-widget"),
     });
     const dark = materializeClassroomTimeSceneForDisplay(
       created.elements,
       Object.fromEntries(created.files.map((file) => [file.id, file])),
       blank.projectCalendar,
       createClassroomCalendarStoreV1("device", []),
-      now, idSequence("display-clock"), "dark",
+      now, idSequence("display-widget"), "dark",
     );
     const pending = {
       sceneId: scene.id,

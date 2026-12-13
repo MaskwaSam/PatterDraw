@@ -11,12 +11,13 @@ const MERMAID_EXAMPLE = `flowchart LR
 interface MermaidDialogProps {
   initialSource: string;
   editing: boolean;
+  canvasReady: boolean;
   onCancel: () => void;
   onSubmit: (rendered: RenderedMermaid) => void;
   returnFocusRef?: RefObject<HTMLElement>;
 }
 
-export function MermaidDialog({ initialSource, editing, onCancel, onSubmit, returnFocusRef }: MermaidDialogProps) {
+export function MermaidDialog({ initialSource, editing, canvasReady, onCancel, onSubmit, returnFocusRef }: MermaidDialogProps) {
   const [source, setSource] = useState(initialSource || MERMAID_EXAMPLE);
   const [preview, setPreview] = useState<RenderedMermaid | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
@@ -130,10 +131,11 @@ export function MermaidDialog({ initialSource, editing, onCancel, onSubmit, retu
         <p className="mermaid-help">
           Supports editable flowchart, sequence, class, ER, and state diagrams. Links, HTML, custom CSS, configuration directives, remote resources, and image fallbacks are disabled.
         </p>
+        {!canvasReady && <p className="mermaid-help" role="status">You can preview now. Insert will be available when the canvas opens.</p>}
         <div className="dialog-actions">
           <button className="dialog-cancel" type="button" onClick={onCancel}>Cancel</button>
           <button className="dialog-preview" type="button" onClick={() => void renderPreview()} disabled={rendering}>Preview</button>
-          <button className="dialog-primary" type="button" onClick={() => preview && onSubmit(preview)} disabled={!preview || rendering}>
+          <button className="dialog-primary" type="button" onClick={() => preview && onSubmit(preview)} disabled={!canvasReady || !preview || rendering}>
             {editing ? "Update diagram" : "Insert diagram"}
           </button>
         </div>

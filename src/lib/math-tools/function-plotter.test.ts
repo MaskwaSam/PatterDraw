@@ -2,6 +2,71 @@ import { describe, expect, it } from "vitest";
 import { DEFAULT_FUNCTION_PLOT, compileFunctionExpression, createFunctionPlotAsset, formatGraphExpression, functionPlotConfigurationFromMetadata } from "./function-plotter";
 
 describe("safe local function plotter", () => {
+  function endpointPath(expression: string) {
+    const { asset } = createFunctionPlotAsset({
+      ...DEFAULT_FUNCTION_PLOT, expression, xMin: -2, xMax: 2, yMin: -1, yMax: 3,
+    });
+    return new DOMParser().parseFromString(asset.svg, "image/svg+xml")
+      .querySelector('[data-part="function"]')!.getAttribute("d")!;
+  }
+
+  it.each([
+    "(x^2-1)^0.01", "((x-1)*(x+1))^0.01", "(x*x-1)^(1/20)", "((2*x^2-2)/3)^0.01",
+    "(x^2-1e16+9999999999999999)^0.01",
+  ])(
+    "keeps both intercepts of %s and the empty interval between them", (expression) => {
+      const path = endpointPath(expression);
+      expect(path.match(/M /g)).toHaveLength(2);
+      expect(path).toContain("162.00 374.00 M 382.00 374.00");
+    },
+  );
+
+  it.each(["(1+x^0.01)^2", "sqrt(1+x^0.01)", "cbrt(1+x^0.01)", "(1+x^0.01)^-1", "1/(1+x^0.01)"])(
+    "retains the finite point at (0, 1) through %s", (expression) => {
+      const path = endpointPath(expression);
+      expect(path.match(/M /g)).toHaveLength(1);
+      expect(path).toMatch(/^M 272\.00 264\.00 /);
+    },
+  );
+
+  it("preserves irrational boundaries, repeated roots and true quadratic poles", () => {
+    const irrational = endpointPath("(x^2-2)^0.01");
+    expect(irrational).toContain("116.44 374.00 M 427.56 374.00");
+    const repeated = endpointPath("(x^2-2*x+1)^0.01");
+    expect(repeated.match(/M /g)).toHaveLength(1);
+    expect(repeated).toContain("382.00 374.00");
+    expect(endpointPath("0.1/(x^2-1)").match(/M /g)).toHaveLength(3);
+    expect(endpointPath("0.1/abs(x^2-1)^0.01").match(/M /g)).toHaveLength(3);
+    expect(endpointPath("((x^2-1)*(x+3))^0.01")).toContain("162.00 374.00 M 382.00 374.00");
+  });
+
+  it("keeps an expanded quadratic's exact positive minimum above the axis", () => {
+    const expression = "(x^2-0.6*x+0.09000000000000000001)^0.005";
+    const { evaluator } = compileFunctionExpression(expression);
+    expect(evaluator(0.3)).toBeCloseTo(10 ** -0.1, 10);
+    expect(evaluator(0.300000001)).toBeGreaterThan(evaluator(0.3));
+    const path = endpointPath(expression);
+    expect(path.match(/M /g)).toHaveLength(1);
+    expect(path).not.toContain("305.00 374.00");
+  });
+
+  it("keeps a narrow negative minimum outside the real domain of an even root", () => {
+    const expression = "(x^2-0.6*x+0.08999999999999999999)^0.005";
+    const { evaluator } = compileFunctionExpression(expression);
+    expect(evaluator(0.3)).toBeNaN();
+    expect(evaluator(0.30000000005)).toBeNaN();
+    expect(evaluator(0.3000000002)).toBeGreaterThan(0);
+    expect(endpointPath(expression).match(/M /g)).toHaveLength(2);
+  });
+
+  it("keeps exact coefficients away from irrational roots and through cancellation", () => {
+    expect(compileFunctionExpression("x^2+x-1").evaluator(0)).toBe(-1);
+    expect(endpointPath("(sqrt(x)+1-abs(x^2+x-1))^0.01")).toMatch(/^M 272\.00 374\.00 /);
+    const zero = endpointPath("(x^2-2-x^2+2)^0.01");
+    expect(zero.match(/M /g)).toHaveLength(1);
+    expect(zero).toMatch(/^M 52\.00 374\.00 .*492\.00 374\.00$/);
+  });
+
   it("evaluates documented arithmetic, constants, powers, and functions", () => {
     expect(compileFunctionExpression("2*x + 3").evaluator(4)).toBe(11);
     expect(compileFunctionExpression("x^2 - 4").evaluator(3)).toBe(5);

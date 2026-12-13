@@ -15438,7 +15438,7 @@ test("class blocks keep four independent boards, original PDFs, annotations and 
 });
 
 for (const view of [
-  "Board", "Board on reload", "Board after a second switch", "PDF", "Board to PDF", "PDF rotation",
+  "Board", "Board on reload", "Board after a second switch", "Board with diagram", "PDF", "Board to PDF", "PDF rotation",
 ] as const) {
   test(`class blocks preserve ${view} when personal library initialization finishes late`, async ({ page }) => {
     const board = page.getByRole("button", { name: "Board", exact: true });
@@ -15509,6 +15509,23 @@ for (const view of [
     await nextPaints();
     const guarded = await guard.isVisible();
     expect(await notes()).toEqual(expected);
+    const diagram = page.getByRole("dialog", { name: "Insert Mermaid diagram" });
+    const submitDiagram = diagram.getByRole("button", { name: "Insert diagram", exact: true });
+    const source = "flowchart LR\n A[Combine] --> B[Divide]";
+    if (view === "Board with diagram") {
+      // The startup overlay intercepts mouse clicks on the menu, but the
+      // keyboard can open the editor while the lesson is still loading.
+      await page.getByRole("button", { name: "Insert", exact: true }).click();
+      await page.keyboard.press("Tab");
+      await page.keyboard.press("Tab");
+      await expect(page.getByRole("menuitem", { name: "Diagram" })).toBeFocused();
+      await page.keyboard.press("Enter");
+      await diagram.getByLabel("Mermaid source").fill(source);
+      await diagram.getByRole("button", { name: "Preview", exact: true }).click();
+      await expect(diagram.getByRole("img", { name: "Preview of the Mermaid diagram" })).toBeVisible();
+      await expect(submitDiagram).toBeDisabled({ timeout: 2_000 });
+      await expect(guard).toHaveCount(1);
+    }
     if (view === "Board to PDF") await pdf.click({ timeout: 6_000 });
     if (view === "PDF rotation") {
       await choosePdfPageAction(page, 2, "Rotate clockwise 90 degrees");
@@ -15529,6 +15546,14 @@ for (const view of [
     await page.evaluate(() => window.dispatchEvent(new Event("release-library")));
     await expect(guard).toHaveCount(0, { timeout: 12_000 });
     await nextPaints();
+    if (view === "Board with diagram") {
+      await expect(diagram.getByLabel("Mermaid source")).toHaveValue(source);
+      await expect(submitDiagram).toBeEnabled();
+      await submitDiagram.click();
+      await expect(diagram).toHaveCount(0);
+      expected[0].push("Combine", "Divide");
+      await expect.poll(notes).toEqual(expected);
+    }
     if (view === "Board after a second switch") {
       expect(await notes()).toEqual([["Other class"]]);
       await chooseBlock(page, "B1");

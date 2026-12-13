@@ -1580,6 +1580,19 @@ async function waitForDashboardClockTick(page: Page) {
   }, { timeout: 10_000 }).toBe(true);
 }
 
+async function drawDuringAlarmWrite(page: Page) {
+  const bounds = await page.locator(".editor-host").boundingBox();
+  if (!bounds) throw new Error("The dashboard board is unavailable.");
+  await page.locator(".editor-host .excalidraw").focus();
+  await page.keyboard.press("r");
+  await expect(page.getByTestId("toolbar-rectangle")).toBeChecked({ timeout: 6_000 });
+  await page.mouse.move(bounds.x + 330, bounds.y + 240);
+  await page.mouse.down();
+  await page.mouse.move(bounds.x + 410, bounds.y + 320, { steps: 8 });
+  await page.mouse.up();
+  await expect.poll(() => savedBoardRectangles(page), { timeout: 15_000 }).toBe(1);
+}
+
 async function startDashboardAcrossClockRedraw(page: Page, editBoard: boolean) {
   await openWidgetDialog(page, "dashboard");
   await addOpenWidget(page, "dashboard");
@@ -1590,18 +1603,7 @@ async function startDashboardAcrossClockRedraw(page: Page, editBoard: boolean) {
   try {
     await overlay.getByRole("button", { name: "Start", exact: true }).click();
     await expect.poll(() => alarmWriteLockRequestCount(page)).toBe(1);
-    if (editBoard) {
-      const bounds = await page.locator(".editor-host").boundingBox();
-      if (!bounds) throw new Error("The dashboard board is unavailable.");
-      await page.locator(".editor-host .excalidraw").focus();
-      await page.keyboard.press("r");
-      await expect(page.getByTestId("toolbar-rectangle")).toBeChecked({ timeout: 6_000 });
-      await page.mouse.move(bounds.x + 330, bounds.y + 240);
-      await page.mouse.down();
-      await page.mouse.move(bounds.x + 410, bounds.y + 320, { steps: 8 });
-      await page.mouse.up();
-      await expect.poll(() => savedBoardRectangles(page), { timeout: 15_000 }).toBe(1);
-    }
+    if (editBoard) await drawDuringAlarmWrite(page);
     await waitForDashboardClockTick(page);
   } finally {
     await releaseAlarmWriteLockGate(page);
@@ -1645,6 +1647,165 @@ test("a dashboard clock redraw cannot hide a board edit during Start", async ({ 
   await expect.poll(() => dashboardAlarms(page)).toEqual({ jobs: [], staged: 0 });
   expect((await waitForOnlyWidget(page, "dashboard")).timerRuntime?.status).toBe("idle");
   expect(await savedBoardRectangles(page)).toBe(1);
+});
+
+for (const action of ["Delete widget", "Convert to ordinary elements", "Save changes"] as const) {
+  test(`a dashboard clock redraw cannot cancel ${action} while removing a running alarm`, async ({ page }) => {
+    await openWidgetDialog(page, "dashboard");
+    await addOpenWidget(page, "dashboard");
+    const overlay = page.getByTestId("classroom-time-overlay");
+    await overlay.getByRole("button", { name: "Start", exact: true }).click();
+    await expect.poll(() => dashboardAlarms(page)).toEqual({
+      jobs: [expect.objectContaining({ target: "timer", deliveryState: "pending" })], staged: 0,
+    });
+    const dialog = page.getByRole("dialog", { name: "Customize Classroom Dashboard", exact: true });
+    if (action === "Save changes") {
+      await overlay.getByRole("button", { name: "Customize" }).click();
+      await dialog.getByRole("button", { name: "Timer", exact: true }).click();
+      await dialog.getByLabel("Timer minutes", { exact: true }).fill("1");
+      await dialog.getByLabel("Timer seconds", { exact: true }).fill("17");
+    } else {
+      await page.getByRole("button", { name: "More classroom time actions" }).click();
+    }
+    await installAlarmWriteLockGate(page);
+    try {
+      await page.getByRole(action === "Save changes" ? "button" : "menuitem", { name: action, exact: true }).click();
+      await expect.poll(() => alarmWriteLockRequestCount(page)).toBe(1);
+      await waitForDashboardClockTick(page);
+    } finally {
+      await releaseAlarmWriteLockGate(page);
+    }
+    const result = async () => {
+      const project = await autosavedProject(page);
+      const live = activeScene(project)?.elements.filter((element) => !element.isDeleted);
+      const anchors = liveWidgetAnchors(project);
+      return {
+        hasElements: live && live.length > 0,
+        widgets: anchors.length,
+        timer: anchors[0]?.metadata.timerRuntime,
+      };
+    };
+    const expected = {
+      hasElements: action !== "Delete widget",
+      widgets: action === "Save changes" ? 1 : 0,
+      timer: action === "Save changes"
+        ? expect.objectContaining({ status: "idle", remainingMs: 77_000 }) : undefined,
+    };
+    await expect.poll(() => dashboardAlarms(page)).toEqual({ jobs: [], staged: 0 });
+    await expect.poll(result, { timeout: 10_000 }).toEqual(expected);
+    await expect(dialog).toHaveCount(0);
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await expect(page.locator(".editor-host .excalidraw")).toBeVisible();
+    await expect(page.getByTestId("scene-hydration-input-guard")).toHaveCount(0);
+    expect(await result()).toEqual(expected);
+    expect(await dashboardAlarms(page)).toEqual({ jobs: [], staged: 0 });
+  });
+}
+
+test("a rejected Dashboard edit leaves the original timer and alarm running", async ({ page }) => {
+  // Exercise the real capacity check with a workbook that fits on the
+  // standard tier. Switch to the smaller raster allowance only for the edit.
+  await page.evaluate(() => Object.defineProperty(navigator, "deviceMemory", { value: 8, configurable: true }));
+  await page.getByLabel("Open project file").setInputFiles({
+    name: "full.pdf", mimeType: "application/pdf", buffer: await simplePdfBytes(18),
+  });
+  await expect(page.locator("#pdf-page-rail .pdf-page-item")).toHaveCount(18);
+  await expect(page.getByTestId("scene-hydration-input-guard")).toHaveCount(0);
+  await openWidgetDialog(page, "dashboard");
+  await addOpenWidget(page, "dashboard");
+  const overlay = page.getByTestId("classroom-time-overlay");
+  await overlay.getByRole("button", { name: "Start", exact: true }).click();
+  await expect.poll(() => dashboardAlarms(page)).toEqual({
+    jobs: [expect.objectContaining({ target: "timer", deliveryState: "pending" })], staged: 0,
+  });
+  const before = await dashboardAlarms(page);
+  await overlay.getByRole("button", { name: "Customize" }).click();
+  const dialog = page.getByRole("dialog", { name: "Customize Classroom Dashboard", exact: true });
+  await dialog.getByRole("button", { name: "Timer", exact: true }).click();
+  await dialog.getByLabel("Timer minutes", { exact: true }).fill("1");
+  await page.evaluate(() => Object.defineProperty(navigator, "deviceMemory", { value: 2, configurable: true }));
+  await dialog.getByRole("button", { name: "Save changes", exact: true }).click();
+  await expect(page.locator(".error-toast")).toContainText(/image change.*too large to save/, { timeout: 10_000 });
+  expect(await dashboardAlarms(page)).toEqual(before);
+  await page.evaluate(() => Object.defineProperty(navigator, "deviceMemory", { value: 8, configurable: true }));
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await page.locator(".error-toast").getByRole("button", { name: "Dismiss" }).click();
+  await expect(overlay.getByRole("button", { name: "Pause", exact: true })).toBeVisible();
+  await expect(page.getByText("Saved locally", { exact: true })).toBeVisible();
+  const original = (await waitForOnlyWidget(page, "dashboard")).timerRuntime;
+  expect(original?.status).toBe("running");
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await expect(page.locator(".editor-host .excalidraw")).toBeVisible();
+  await page.getByRole("button", { name: "PDF", exact: true }).click();
+  await expect(page.getByTestId("scene-hydration-input-guard")).toHaveCount(0);
+  await expect(page.locator("#pdf-page-rail .pdf-page-item")).toHaveCount(18, { timeout: 15_000 });
+  expect((await waitForOnlyWidget(page, "dashboard")).timerRuntime).toMatchObject({
+    status: "running", deadlineMs: original?.deadlineMs,
+  });
+  expect(await dashboardAlarms(page)).toEqual(before);
+});
+
+test("a real board edit during delayed Delete preserves the running Dashboard alarm", async ({ page }) => {
+  await openWidgetDialog(page, "dashboard");
+  await addOpenWidget(page, "dashboard");
+  await page.getByTestId("classroom-time-overlay").getByRole("button", { name: "Start" }).click();
+  await expect.poll(() => dashboardAlarms(page)).toEqual({
+    jobs: [expect.objectContaining({ target: "timer", deliveryState: "pending" })], staged: 0,
+  });
+  const before = await dashboardAlarms(page);
+  await page.getByRole("button", { name: "More classroom time actions" }).click();
+  await installAlarmWriteLockGate(page);
+  try {
+    await page.getByRole("menuitem", { name: "Delete widget", exact: true }).click();
+    await expect.poll(() => alarmWriteLockRequestCount(page)).toBe(1);
+    await drawDuringAlarmWrite(page);
+    await waitForDashboardClockTick(page);
+  } finally {
+    await releaseAlarmWriteLockGate(page);
+  }
+  await expect(page.getByText("The board changed. Try the widget change again.", { exact: true })).toBeVisible();
+  await page.locator(".error-toast").getByRole("button", { name: "Dismiss" }).click();
+  await expect(page.locator(".error-toast")).toHaveCount(0);
+  expect(await dashboardAlarms(page)).toEqual(before);
+  expect((await waitForOnlyWidget(page, "dashboard")).timerRuntime?.status).toBe("running");
+  expect(await savedBoardRectangles(page)).toBe(1);
+});
+
+test("an Auto Class Calendar in dark mode saves once and lets the teacher switch blocks", async ({ page }) => {
+  const settings = page.getByRole("dialog", { name: "Settings", exact: true });
+  const openSettings = () => page.getByRole("button", { name: "Settings", exact: true }).click();
+  const choose = async (block: string) => {
+    await openSettings();
+    await settings.getByRole("button", { name: block, exact: true }).click();
+    await expect(page.getByRole("textbox", { name: "Project title" })).toHaveValue(block, { timeout: 15_000 });
+    await expect(page.getByTestId("scene-hydration-input-guard")).toHaveCount(0);
+  };
+  await choose("B1");
+  await openSettings();
+  await settings.getByRole("combobox", { name: "Theme", exact: true }).selectOption("dark");
+  await page.keyboard.press("Escape");
+  await openWidgetDialog(page, "calendar");
+  await addOpenWidget(page, "calendar");
+  const calendar = await waitForOnlyWidget(page, "calendar");
+  expect(calendar.appearance.theme).toBe("auto");
+  const saved = page.getByText("Saved locally", { exact: true });
+  await expect(saved).toBeVisible({ timeout: 10_000 });
+  const revision = await keyvalValue(page, AUTOSAVE_REVISION_KEY);
+  const before = await autosavedProject(page);
+  await page.evaluate(() => new Promise<void>((resolve) => {
+    window.dispatchEvent(new Event("resize"));
+    requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+  }));
+  await expect(saved).toBeVisible();
+  expect(await keyvalValue(page, AUTOSAVE_REVISION_KEY)).toEqual(revision);
+  expect(await autosavedProject(page)).toEqual(before);
+  await choose("B2");
+  expect(liveWidgetAnchors(await autosavedProject(page))).toHaveLength(0);
+  await choose("B1");
+  expect(await waitForOnlyWidget(page, "calendar")).toEqual(calendar);
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await expect(saved).toBeVisible();
+  expect(await waitForOnlyWidget(page, "calendar")).toEqual(calendar);
 });
 
 test("class blocks can switch while the dashboard ticks during a delayed save", async ({ page }) => {

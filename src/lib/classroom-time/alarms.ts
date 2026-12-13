@@ -1438,6 +1438,7 @@ export async function cancelClassroomAlarmIdentitiesWithReceipt(
   requestedIdentities: readonly ClassroomAlarmIdentity[],
   nowMs: number,
   storage: ClassroomAlarmStorage | null = browserStorage(),
+  beforeCancel?: () => void,
 ): Promise<ClassroomAlarmCancellationWriteResult> {
   const identities = requestedIdentities.map(parseClassroomAlarmIdentity);
   if (!isTimestamp(nowMs)
@@ -1452,6 +1453,9 @@ export async function cancelClassroomAlarmIdentitiesWithReceipt(
   const receiptId = createClassroomAlarmOpaqueId("cancel", nowMs);
   let exactCancelledJobs: ClassroomAlarmJobV1[] = [];
   const result = await mutateClassroomAlarmRegistryState((current) => {
+    // The request may have waited behind a different tab. Check the
+    // originating edit under the write lock, including on each CAS retry.
+    beforeCancel?.();
     let base = current;
     const overlappingTransactions = (current.stagedTransactions ?? []).filter(
       (transaction) => [...transactionAffectedIdentityKeys(transaction)].some(

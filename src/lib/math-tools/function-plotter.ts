@@ -2,15 +2,14 @@ import { escapeMathSvgText, mathSvgToDataUrl } from "./svg";
 import type { FunctionPlotMathToolMetadata, MathToolAsset } from "./types";
 
 type Fraction = { numerator: bigint; denominator: bigint };
-type Linear = { slope: Fraction; intercept: Fraction };
+type Polynomial = { a: Fraction; b: Fraction; c: Fraction };
 type Evaluator = ((x: number) => number) & {
   exact?: Fraction;
-  // Track a proven endpoint through powers, absolute values and continuous
-  // affine operations. Never infer continuity from sampled points alone.
-  linear?: Linear;
+  // A polynomial a*x² + b*x + c has known real zeros. Other points,
+  // such as the endpoint of a shifted root, can be finite and nonzero.
+  polynomial?: Polynomial;
+  zeros?: readonly number[];
   endpoints?: readonly number[];
-  // A product can inherit roots from either factor when both are known
-  // to be continuous on their real domains. A variable divisor is excluded.
   continuousOnDomain?: boolean;
   // Unlike a continuous endpoint, a denominator zero must split the path.
   breaks?: readonly number[];
@@ -143,44 +142,130 @@ function negateFraction(value: Fraction): Fraction {
   return { numerator: -value.numerator, denominator: value.denominator };
 }
 
-function asLinear(value: Evaluator): Linear | undefined {
-  return value.linear ?? (value.exact && { slope: ZERO, intercept: value.exact });
+function asPolynomial(value: Evaluator): Polynomial | undefined {
+  return value.polynomial ?? (value.exact && { a: ZERO, b: ZERO, c: value.exact });
 }
 
-function linearArithmetic(left: Evaluator, operator: string, right: Evaluator): Linear | undefined {
-  const a = asLinear(left);
-  const b = asLinear(right);
-  if (!a || !b) return;
-  let slope: Fraction | undefined;
-  let intercept: Fraction | undefined;
+// Keep coefficients exact only while the expression is a polynomial of
+// degree at most two. A variable denominator can introduce a hole or a pole.
+function polynomialArithmetic(left: Evaluator, operator: string, right: Evaluator): Polynomial | undefined {
+  const p = asPolynomial(left);
+  const q = asPolynomial(right);
+  if (!p || !q) return;
+  let a: Fraction | undefined;
+  let b: Fraction | undefined;
+  let c: Fraction | undefined;
   if (operator === "+" || operator === "-") {
-    slope = combineFractions(a.slope, operator, b.slope);
-    intercept = combineFractions(a.intercept, operator, b.intercept);
+    a = combineFractions(p.a, operator, q.a);
+    b = combineFractions(p.b, operator, q.b);
+    c = combineFractions(p.c, operator, q.c);
+  } else if (operator === "*" && !p.a.numerator && !q.a.numerator) {
+    a = combineFractions(p.b, "*", q.b);
+    b = combineFractions(combineFractions(p.b, "*", q.c), "+", combineFractions(p.c, "*", q.b));
+    c = combineFractions(p.c, "*", q.c);
   } else {
-    // Scaling by a constant preserves a line. A variable divisor can
-    // introduce a pole even where both operands have the same zero.
     const factor = right.exact ?? (operator === "*" ? left.exact : undefined);
     if (!factor) return;
-    const line = right.exact ? a : b;
-    slope = combineFractions(line.slope, operator, factor);
-    intercept = combineFractions(line.intercept, operator, factor);
+    const variable = right.exact ? p : q;
+    a = combineFractions(variable.a, operator, factor);
+    b = combineFractions(variable.b, operator, factor);
+    c = combineFractions(variable.c, operator, factor);
   }
-  return slope && intercept && { slope, intercept };
+  return a && b && c && { a, b, c };
 }
 
-function linearZero({ slope, intercept }: Linear): number | undefined {
-  const zero = combineFractions(negateFraction(intercept), "/", slope);
-  return zero && Number(zero.numerator) / Number(zero.denominator);
+function decimal(value: Fraction): number {
+  return Number(value.numerator) / Number(value.denominator);
 }
 
-function zerosOf(value: Evaluator): number[] {
-  // An endpoint may have been translated vertically. Only an actual zero
-  // can become the domain boundary of a surrounding fractional power.
-  if (value.linear) {
-    const x = linearZero(value.linear);
-    return x !== undefined && value(x) === 0 ? [x] : [];
+function polynomialZeros({ a, b, c }: Polynomial): number[] | undefined {
+  if (!a.numerator) {
+    if (!b.numerator) return [];
+    const root = combineFractions(negateFraction(c), "/", b);
+    return root && [decimal(root)];
   }
-  return value.endpoints?.filter((x) => value(x) === 0) ?? [];
+
+  // Use the exact sign of (b/2)^2 - ac. Rounding a small positive
+  // minimum onto the axis would create a pair of fictitious intercepts.
+  const halfB = reduce(b.numerator, 2n * b.denominator);
+  const delta = combineFractions(combineFractions(halfB, "*", halfB), "-", combineFractions(a, "*", c));
+  if (!halfB || !delta) return;
+  if (delta.numerator < 0n) return [];
+  const squareRoot = combineFractions(delta, "^", { numerator: 1n, denominator: 2n });
+  let roots: number[];
+  if (squareRoot) {
+    const root = (sign: string) => combineFractions(combineFractions(negateFraction(halfB), sign, squareRoot), "/", a);
+    const first = root("-");
+    const second = root("+");
+    if (!first || !second) return;
+    roots = delta.numerator ? [decimal(first), decimal(second)] : [decimal(first)];
+  } else {
+    // For irrational roots choose the sign that avoids subtracting nearly
+    // equal values. The second root follows from the product c/a.
+    const h = decimal(halfB);
+    const q = -h - (h < 0 ? -1 : 1) * Math.sqrt(decimal(delta));
+    const first = q / decimal(a);
+    roots = [first, h === 0 ? -first : decimal(c) / q];
+  }
+  if (roots.every(Number.isFinite) && (roots.length === 1 || roots[0] !== roots[1])) return roots;
+}
+
+function withPolynomial(raw: Evaluator, polynomial: Polynomial): Evaluator {
+  const roots = polynomialZeros(polynomial);
+  const { a, b, c } = polynomial;
+  const halfB = reduce(b.numerator, 2n * b.denominator);
+  const vertex = halfB && combineFractions(negateFraction(halfB), "/", a);
+  const height = vertex && combineFractions(c, "+", combineFractions(vertex, "*", halfB));
+  const h = vertex && decimal(vertex);
+  const k = height && decimal(height);
+  const leading = decimal(a);
+  const slope = decimal(b);
+  const intercept = decimal(c);
+  // Snap only a known root's representable coordinate. In particular,
+  // 3 * 0.3 - 0.9 is slightly negative in binary arithmetic.
+  const result: Evaluator = (x) => {
+    const y = raw(x);
+    if (!Number.isFinite(y)) return y;
+    if (roots?.includes(x)) return 0;
+    if (h !== undefined && k !== undefined && x === h) return k;
+    // Evaluate the simplified coefficients directly unless cancellation
+    // costs at least half the available precision. Rounded irrational roots
+    // otherwise introduce noise even at exact values such as f(0) = c.
+    const value = (leading * x + slope) * x + intercept;
+    const scale = (Math.abs(leading * x) + Math.abs(slope)) * Math.abs(x) + Math.abs(intercept);
+    if (!Number.isFinite(value)) return y;
+    if (Math.abs(value) > Math.sqrt(Number.EPSILON) * scale || !scale) return value;
+    if (!leading && roots?.length === 1) {
+      // A scaled line and its unscaled denominator must approach their
+      // shared zero from the same side, including at adjacent doubles.
+      return slope * (x - roots[0]);
+    }
+    if (roots?.length === 2) {
+      // Factoring keeps the correct sign between close roots, even if
+      // large terms in the original expression cancel at this scale.
+      const factored = leading * (x - roots[0]) * (x - roots[1]);
+      if (Number.isFinite(factored)) return factored;
+    }
+    // With no sign change the vertex form adds terms of the same sign.
+    // An expanded square can otherwise round a positive minimum to zero.
+    if (h !== undefined && k !== undefined && roots && roots.length < 2) {
+      const stable = leading * (x - h) * (x - h) + k;
+      if (Number.isFinite(stable)) return stable;
+    }
+    return value;
+  };
+  result.polynomial = polynomial;
+  result.zeros = roots?.filter((x) => result(x) === 0);
+  result.continuousOnDomain = true;
+  const landmarks = [...(result.zeros ?? [])];
+  // Retain the vertex of a narrow parabola even when it has no zeros.
+  if (h !== undefined) landmarks.push(h);
+  result.endpoints = [...new Set(landmarks)].filter((x) => Number.isFinite(result(x)));
+  return result;
+}
+
+function zerosOf(value: Evaluator): readonly number[] {
+  return value.zeros ?? value.endpoints?.filter((x) => value(x) === 0) ?? [];
 }
 
 function combinedBreaks(left: Evaluator, right: Evaluator, extra: readonly number[] = []) {
@@ -189,40 +274,26 @@ function combinedBreaks(left: Evaluator, right: Evaluator, extra: readonly numbe
 }
 
 function isContinuousFactor(value: Evaluator) {
-  return !!(value.exact || value.linear || value.continuousOnDomain);
+  return !!(value.exact || value.polynomial || value.continuousOnDomain);
+}
+
+// A translated endpoint is still a point on the curve, even if its y-value
+// is no longer zero. Only zerosOf may identify a denominator's breaks.
+function finiteEndpoints(result: Evaluator, ...inputs: Evaluator[]) {
+  const candidates = new Set(inputs.flatMap((input) => input.endpoints ?? []));
+  return [...candidates].filter((x) => !result.breaks?.includes(x) && Number.isFinite(result(x)));
 }
 
 function arithmetic(raw: Evaluator, left: Evaluator, operator: string, right: Evaluator): Evaluator {
   raw.exact = combineFractions(left.exact, operator, right.exact);
   if (raw.exact) return raw;
-  const line = linearArithmetic(left, operator, right);
-  if (line) {
-    // 3 * 0.3 - 0.9 is slightly negative in binary arithmetic. Correct only
-    // the exact rational zero of this subexpression, before applying powers
-    // or adding an offset. Nearby inputs retain their true domain.
-    const root = linearZero(line);
-    const result: Evaluator = root === undefined ? raw : (x) => {
-      const y = raw(x);
-      return x === root && Number.isFinite(y) ? 0 : y;
-    };
-    result.linear = line;
-    return result;
-  }
+  const polynomial = polynomialArithmetic(left, operator, right);
+  if (polynomial) return withPolynomial(raw, polynomial);
   raw.breaks = combinedBreaks(left, right, operator === "/" ? zerosOf(right) : []);
-  if (operator !== "/" || right.exact?.numerator) {
-    raw.continuousOnDomain = isContinuousFactor(left) && isContinuousFactor(right);
-    if (raw.continuousOnDomain) {
-      // x*x, x^2 and abs(x) can each multiply another factor with its
-      // own root. Keep translated endpoints too, but never a missing value.
-      const candidates = [...(left.endpoints ?? []), ...(right.endpoints ?? [])];
-      if (operator === "*") {
-        if (left.linear) candidates.push(...zerosOf(left));
-        if (right.linear) candidates.push(...zerosOf(right));
-      }
-      raw.endpoints = [...new Set(candidates)].filter((x) => Number.isFinite(raw(x)));
-    } else if (asLinear(left) && operator !== "/") raw.endpoints = right.endpoints;
-    else if (asLinear(right)) raw.endpoints = left.endpoints;
-  }
+  raw.continuousOnDomain = isContinuousFactor(left) && isContinuousFactor(right);
+  if (raw.continuousOnDomain) raw.endpoints = finiteEndpoints(raw, left, right);
+  else if (asPolynomial(left) && operator !== "/") raw.endpoints = finiteEndpoints(raw, right);
+  else if (asPolynomial(right)) raw.endpoints = finiteEndpoints(raw, left);
   return raw;
 }
 
@@ -278,9 +349,16 @@ class Parser {
       return base < 0 ? sign * ((-base) ** exponent) : base ** exponent;
     };
     result.exact = combineFractions(left.exact, "^", right.exact);
+    if (!result.exact && denominator === 1n) {
+      if (numerator === 1n) return left;
+      if (numerator === 2n) {
+        const squared = polynomialArithmetic(left, "*", left);
+        if (squared) return withPolynomial(result, squared);
+      }
+    }
     result.breaks = combinedBreaks(left, right, numerator < 0n ? zerosOf(left) : []);
-    if (numerator > 0n) {
-      result.endpoints = zerosOf(left);
+    if (numerator !== 0n) {
+      result.endpoints = finiteEndpoints(result, left);
       result.continuousOnDomain = isContinuousFactor(left);
     }
     return result;
@@ -292,7 +370,11 @@ class Parser {
       const value = this.unary();
       const negate: Evaluator = (x) => -value(x);
       if (value.exact) negate.exact = negateFraction(value.exact);
-      if (value.linear) negate.linear = { slope: negateFraction(value.linear.slope), intercept: negateFraction(value.linear.intercept) };
+      if (value.polynomial) {
+        const { a, b, c } = value.polynomial;
+        negate.polynomial = { a: negateFraction(a), b: negateFraction(b), c: negateFraction(c) };
+        negate.zeros = value.zeros;
+      }
       negate.endpoints = value.endpoints;
       negate.continuousOnDomain = value.continuousOnDomain;
       negate.breaks = value.breaks;
@@ -314,7 +396,7 @@ class Parser {
     }
     if (token.type === "identifier") {
       this.index += 1;
-      if (token.value === "x") return Object.assign((x: number) => x, { linear: { slope: ONE, intercept: ZERO } });
+      if (token.value === "x") return withPolynomial((x) => x, { a: ZERO, b: ONE, c: ZERO });
       if (token.value === "pi") return () => Math.PI;
       if (token.value === "e") return () => Math.E;
       if (!Object.hasOwn(FUNCTIONS, token.value)) throw new Error(`Unknown function or constant "${token.value}".`);
@@ -324,11 +406,11 @@ class Parser {
       if (!this.matchParen(")")) throw new Error(`Close the ${token.value} parentheses.`);
       const result: Evaluator = (x) => operation(argument(x));
       result.breaks = argument.breaks;
-      if (["abs", "sqrt", "cbrt"].includes(token.value)) {
+      if (token.value !== "tan") {
         result.continuousOnDomain = isContinuousFactor(argument);
+        result.endpoints = finiteEndpoints(result, argument);
       }
       if (token.value === "abs") {
-        result.endpoints = argument.endpoints ?? zerosOf(argument);
         if (argument.exact) {
           const { numerator, denominator } = argument.exact;
           result.exact = { numerator: numerator < 0n ? -numerator : numerator, denominator };
@@ -336,7 +418,6 @@ class Parser {
       }
       if (token.value === "sqrt" || token.value === "cbrt") {
         result.exact = combineFractions(argument.exact, "^", { numerator: 1n, denominator: token.value === "sqrt" ? 2n : 3n });
-        result.endpoints = zerosOf(argument);
       }
       return result;
     }
