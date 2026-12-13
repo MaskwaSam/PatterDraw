@@ -748,6 +748,49 @@ describe("bounded Classroom Time scheduler index", () => {
 });
 
 describe("Classroom Time persistence and alarm display boundaries", () => {
+  it("treats a dark Auto clock repaint as idle but keeps changes to the clock and other work", () => {
+    const blank = createBlankProject();
+    const scene = blank.scenes[blank.activeSceneId];
+    const metadata = createDefaultClassroomTimeWidgetMetadata("clock", "clock-owner");
+    const now = Date.now();
+    const created = createClassroomTimeWidgetScene({
+      metadata, x: 32, y: 40, now, createId: idSequence("auto-clock"),
+    });
+    const dark = materializeClassroomTimeSceneForDisplay(
+      created.elements,
+      Object.fromEntries(created.files.map((file) => [file.id, file])),
+      blank.projectCalendar,
+      createClassroomCalendarStoreV1("device", []),
+      now, idSequence("display-clock"), "dark",
+    );
+    const pending = {
+      sceneId: scene.id,
+      elements: dark.elements,
+      appState: scene.appState as unknown as Parameters<typeof projectWithPendingScene>[1]["appState"],
+      files: dark.files,
+    };
+    const first = projectWithPendingScene(blank, pending)!;
+    const persisted = first.scenes[scene.id];
+    expect(Object.keys(persisted.files)).not.toEqual(Object.keys(dark.files));
+    const time = vi.spyOn(Date, "now").mockReturnValue(now + 5_000);
+    try {
+      expect(projectWithPendingScene(first, pending)).toBe(first);
+      const changed = (key: "x" | "index" | "customData", value: unknown) => projectWithPendingScene(first, {
+        ...pending,
+        elements: pending.elements.map((element) => element.type === "image"
+          ? { ...element, [key]: value } : element),
+      })?.scenes[scene.id].elements.find((element) => element.type === "image");
+      expect(changed("x", 215)?.x).toBe(215);
+      expect(changed("index", "a8")?.index).toBe("a8");
+      const customData = { classroomTimeWidget: { ...metadata, label: "Lunch" } };
+      expect(changed("customData", customData)?.customData).toEqual(customData);
+      const panned = projectWithPendingScene(first, { ...pending, appState: { ...pending.appState, scrollX: 121 } });
+      expect(panned?.scenes[scene.id].appState.scrollX).toBe(121);
+    } finally {
+      time.mockRestore();
+    }
+  });
+
   it("keeps transient PDF refinement out of persistence and alarm-operation fences", () => {
     const blank = createBlankProject(new Date("2026-08-21T12:00:00.000Z"));
     const scene = blank.scenes[blank.activeSceneId];

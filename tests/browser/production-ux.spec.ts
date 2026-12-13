@@ -321,14 +321,25 @@ test("Math panel updates one saved graph across packaged browsers and a narrow v
   await expression.fill("−x² + 4");
   const graph = panel.getByRole("img", { name: "Function plotter preview" });
   await expect.poll(() => graph.evaluate((image: HTMLImageElement) => image.naturalWidth)).toBeGreaterThan(0);
+  const inline = await panel.getByTestId("math-tool-inline-preview").isVisible();
   await panel.getByRole("button", { name: "Insert", exact: true }).click();
   await expect.poll(figures).toMatchObject([{ customData: { classroomMathTool: { kind: "function-plot", expression: "-x^2+4" } } }]);
-  const id = (await figures())![0].id;
+  const { id, x, y, width, height } = (await figures())![0];
+  if (inline) {
+    // This fresh board has the default zoom and scroll. Check the actual
+    // saved object against the drawing surface, independently of the preview.
+    const canvas = (await page.locator("canvas.excalidraw__canvas.interactive").boundingBox())!;
+    expect(Number(x)).toBeGreaterThanOrEqual(15);
+    expect(Number(y)).toBeGreaterThanOrEqual(15);
+    expect(Number(x) + Number(width)).toBeLessThanOrEqual(canvas.width - 15);
+    expect(Number(y) + Number(height)).toBeLessThanOrEqual(canvas.height - 15);
+    expect(Number(width) / Number(height)).toBeCloseTo(544 / 520, 4);
+  }
   await math.click();
   await expect(expression).toHaveValue("−x² + 4");
   await expression.fill("2x − 3");
   await panel.getByRole("button", { name: "Update", exact: true }).click();
-  const expected = [{ id, customData: { classroomMathTool: { parserVersion: 2, expression: "2*x-3" } } }];
+  const expected = [{ id, x, y, width, height, customData: { classroomMathTool: { parserVersion: 2, expression: "2*x-3" } } }];
   await expect.poll(figures).toMatchObject(expected);
   await page.reload({ waitUntil: "domcontentloaded" });
   await expect(page.locator(".editor-host .excalidraw")).toBeVisible({ timeout: PRODUCTION_EDITOR_MOUNT_TIMEOUT });

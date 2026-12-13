@@ -312,6 +312,45 @@ async function autosavedSceneElements(
   });
 }
 
+test("dropped photos respect EXIF orientation and reject incomplete files before editing", async ({ page }) => {
+  await page.goto("/", { waitUntil: "domcontentloaded" });
+  await expect(page.locator(".editor-host .excalidraw")).toBeVisible({ timeout: DEVELOPMENT_EDITOR_MOUNT_TIMEOUT });
+  await expect(page.getByTestId("scene-hydration-input-guard")).toHaveCount(0);
+  // EXIF orientation 6 stores the image sideways for a 90° clockwise display.
+  const orientation = Buffer.from("ffe100224578696600004d4d002a00000008000101120003000000010006000000000000", "hex");
+  const jpeg = rasterBytes("image/jpeg", 240, 120);
+  for (const [index, bytes] of [jpeg, rasterBytes("image/jpeg", 2400, 1200)].entries()) {
+    await dropFile(page, {
+      bytes: Buffer.concat([bytes.subarray(0, 2), orientation, bytes.subarray(2)]),
+      mimeType: "image/jpeg",
+      name: "phone.jpg",
+    }, { x: 360 + 320 * index, y: 340 });
+    await expect.poll(async () => (await autosavedImageSummary(page)).count).toBe(index + 1);
+  }
+  const frame = jpeg.indexOf(Buffer.from([0xff, 0xc0]));
+  expect(frame).toBeGreaterThan(0);
+  await dropFile(page, {
+    bytes: jpeg.subarray(0, frame + 19), // dimensions intact, no scan data
+    mimeType: "image/jpeg",
+    name: "incomplete.jpg",
+  }, { x: 290, y: 310 });
+  await expect(page.locator(".error-toast")).toContainText(/Image could not be inserted/);
+  const backup = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  const archive = unzipSync(new Uint8Array(await downloadBytes(await backup)));
+  const project = JSON.parse(strFromU8(archive["project.json"]));
+  const images = project.scenes[project.activeSceneId].elements.filter((item: { type: string }) => item.type === "image");
+  expect(images).toEqual([
+    expect.objectContaining({ width: 120, height: 240 }),
+    expect.objectContaining({ width: 720, height: 1440 }),
+  ]);
+  await page.reload();
+  await expect(page.locator(".editor-host .excalidraw")).toBeVisible({ timeout: DEVELOPMENT_EDITOR_MOUNT_TIMEOUT });
+  await expect.poll(() => autosavedImageSummary(page)).toMatchObject({
+    count: 2, mimeTypes: ["image/jpeg", "image/jpeg"], naturalSizes: ["120x240", "720x1440"],
+  });
+});
+
 test("preflights native images and persists PNG/JPEG without unsafe MIME loss", async ({ page }) => {
   const externalRequests: string[] = [];
   const runtimeErrors: string[] = [];

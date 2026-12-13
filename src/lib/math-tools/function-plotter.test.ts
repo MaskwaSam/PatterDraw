@@ -74,13 +74,55 @@ describe("safe local function plotter", () => {
   });
 
   it("never guesses an odd denominator from a rounded exponent or an undefined fraction", () => {
-    for (const exponent of ["1/2", "2/4", "0.3333333333333333", "x", "0/0"]) {
+    for (const exponent of [
+      "1/2", "2/4", "0.3333333333333333", "abs(-0.3333333333333333)",
+      "1/sqrt(9.00000000000000001)", "1/cbrt(26.99999999999999999)", "x", "0/0",
+    ]) {
       expect(compileFunctionExpression(`(-8)^(${exponent})`).evaluator(1 / 3), exponent).toBeNaN();
     }
     expect(() => createFunctionPlotAsset({ ...DEFAULT_FUNCTION_PLOT, expression: "(-8)^(1/2)" })).toThrow(/no visible/);
     expect(compileFunctionExpression("1e-9999999").evaluator(0)).toBe(0);
     expect(compileFunctionExpression("x^(2^1e30)").evaluator(2)).toBe(Infinity);
     expect(compileFunctionExpression("0^-1").evaluator(0)).toBe(Infinity);
+  });
+
+  it.each([
+    ["1/sqrt(9)", -2, 2],
+    ["sqrt(4)/3", 4, 4],
+    ["1/abs(-3)", -2, 2],
+    ["1/cbrt(27)", -2, 2],
+    ["sqrt(1/9)", -2, 2],
+    ["cbrt(-1/27)", -0.5, 0.5],
+    ["9^(-1/2)", -2, 2],
+    ["(-27)^(-1/3)", -0.5, 0.5],
+  ] as const)("saves and reopens the full real curve for x^(%s)", (exponent, negative, positive) => {
+    const plot = createFunctionPlotAsset({ ...DEFAULT_FUNCTION_PLOT, expression: `x^(${exponent})` });
+    const reopened = createFunctionPlotAsset(functionPlotConfigurationFromMetadata({
+      ...plot.metadata, schemaVersion: 1, kind: "function-plot", category: "graphs", naturalWidth: plot.asset.width, naturalHeight: plot.asset.height,
+    }));
+    const path = (svg: string) => new DOMParser().parseFromString(svg, "image/svg+xml").querySelector('[data-part="function"]')!.getAttribute("d")!;
+    const original = path(plot.asset.svg);
+    // The default window maps x = -8 and 8 to pixel columns 96 and 448.
+    expect(original).toContain(`96.00 ${(264 - 22 * negative).toFixed(2)}`);
+    expect(original).toContain(`448.00 ${(264 - 22 * positive).toFixed(2)}`);
+    expect(path(reopened.asset.svg)).toBe(original);
+  });
+
+  it.each([
+    ["x^(1/21)", -1, "272.00 264.00"],
+    ["x^(1/21)+x", -1, "272.00 264.00"],
+    ["x-x^(1/21)", -1, "272.00 264.00"],
+    ["abs(x)^(1/21)", -1, "272.00 264.00"],
+    ["abs(x^(1/21))", -1, "272.00 264.00"],
+    ["(x^2)^0.005", -1, "272.00 264.00"],
+    ["x^0.01", 0, "52.00 484.00"],
+    ["(x-0.123)^(1/21)+0.1", -1, "299.06 242.00"],
+    ["(x-0.123)^0.01", 0, "106.12 484.00"],
+  ] as const)("keeps the steep root of %s on a continuous path", (expression, min, root) => {
+    const { asset } = createFunctionPlotAsset({ ...DEFAULT_FUNCTION_PLOT, expression, xMin: min, yMin: min, xMax: 1, yMax: 1 });
+    const path = new DOMParser().parseFromString(asset.svg, "image/svg+xml").querySelector('[data-part="function"]')!.getAttribute("d")!;
+    expect(path.match(/M /g)).toHaveLength(1);
+    expect(path).toContain(root);
   });
 
   it("draws both halves of the cube root continuously through the origin", () => {
@@ -153,7 +195,10 @@ describe("safe local function plotter", () => {
       const { asset } = createFunctionPlotAsset({ ...DEFAULT_FUNCTION_PLOT, expression });
       return new DOMParser().parseFromString(asset.svg, "image/svg+xml").querySelector('[data-part="function"]')!.getAttribute("d")!;
     };
-    for (const expression of ["1/(40*x-1)", "1/(40*x-0.8)", "0.01*tan(x)", "(x-1/3)/abs(x-1/3)", "(x-0.01)/abs(x-0.01)"]) {
+    for (const expression of [
+      "1/(40*x-1)", "1/(40*x-0.8)", "0.01*tan(x)", "(x-1/3)/abs(x-1/3)", "(x-0.01)/abs(x-0.01)",
+      "1/(x-0.123)^(1/21)", "(x-0.123)^(1/21)+(x-0.123)/abs(x-0.123)",
+    ]) {
       const curve = path(expression);
       expect(curve.match(/M /g)?.length, expression).toBeGreaterThan(1);
       expect(curve).not.toMatch(/NaN|Infinity/);

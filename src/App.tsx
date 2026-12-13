@@ -283,7 +283,8 @@ import {
   inspectLocalProjectRasterUsage,
   inspectLocalImageDataUrl,
   inspectLocalImageBlob,
-  rasterizeLocalImageToPngForInsertion,
+  measureLocalProjectRasterUsage,
+  rasterizeLocalImageForInsertion,
   rasterizeLocalPngForInsertion,
   remainingLocalProjectRasterCapacity,
   stripExcalidrawSvgSceneMetadata,
@@ -438,6 +439,7 @@ import {
   canonicalizeClassroomTimeWidgetsForPersistence,
   classroomTimeWidgetMetadata,
   classroomTimeWidgetOwnerId,
+  classroomTimeWidgetRole,
   createClassroomTimeWidgetScene,
   forkDuplicatedClassroomTimeWidgets,
   forkClassroomTimeWidgets,
@@ -766,6 +768,50 @@ export function assertPdfAdditionPreservesPendingUndo(
   }
 }
 
+function projectAfterPdfUndo(
+  project: ClassroomProject,
+  pdfBytes: Record<PdfDocumentId, Uint8Array>,
+  pending: PendingPdfUndo,
+  now: number,
+): LoadedClassroomProject {
+  const options = { now, updatedAt: project.updatedAt };
+  if (pending.kind === "clear-annotations") {
+    return { project: undoPdfAnnotationClear(project, pending.transaction, options).project, pdfBytes };
+  }
+  return pending.kind === "delete-pages"
+    ? undoPdfPageBatchDelete(project, pdfBytes, pending.transaction, options)
+    : undoPdfPageDelete(project, pdfBytes, pending.transaction, options);
+}
+
+const IMAGE_CAPACITY_MESSAGE =
+  "This image change would make the project too large to save. Your existing work is unchanged. Remove an image or a PDF page, or start a separate project.";
+
+function assertImageEditFits(
+  project: ClassroomProject,
+  pdfBytes: Record<PdfDocumentId, Uint8Array>,
+  pending: PendingPdfUndo | null,
+  now = Date.now(),
+): void {
+  const rasterBudget = getBrowserPdfRasterBudget();
+  try {
+    measureLocalProjectRasterUsage(project, rasterBudget);
+    assertProjectFitsContentBudget(project, pdfBytes);
+  } catch (error) {
+    if (error instanceof Error && /too large|unsupported dimensions/.test(error.message)) {
+      throw new Error(IMAGE_CAPACITY_MESSAGE);
+    }
+    throw error;
+  }
+  if (!pending || now >= pending.transaction.expiresAt) return;
+  try {
+    const restored = projectAfterPdfUndo(project, pdfBytes, pending, now);
+    measureLocalProjectRasterUsage(restored.project, rasterBudget);
+    assertProjectFitsContentBudget(restored.project, restored.pdfBytes);
+  } catch {
+    throw new Error(PDF_UNDO_RESERVATION_ERROR);
+  }
+}
+
 async function assertPdfAdditionPreservesPendingUndoRaster(
   project: ClassroomProject,
   pdfData: Record<PdfDocumentId, Uint8Array>,
@@ -775,21 +821,8 @@ async function assertPdfAdditionPreservesPendingUndoRaster(
 ): Promise<void> {
   if (!pending || now >= pending.transaction.expiresAt) return;
   try {
-    const restoredProject = pending.kind === "clear-annotations"
-      ? undoPdfAnnotationClear(project, pending.transaction, {
-        now,
-        updatedAt: project.updatedAt,
-      }).project
-      : pending.kind === "delete-pages"
-        ? undoPdfPageBatchDelete(project, pdfData, pending.transaction, {
-          now,
-          updatedAt: project.updatedAt,
-        }).project
-        : undoPdfPageDelete(project, pdfData, pending.transaction, {
-          now,
-          updatedAt: project.updatedAt,
-        }).project;
-    await inspectLocalProjectRasterUsage(restoredProject, {
+    const restored = projectAfterPdfUndo(project, pdfData, pending, now);
+    await inspectLocalProjectRasterUsage(restored.project, {
       rasterBudget: getBrowserPdfRasterBudget(),
       signal,
     });
@@ -1359,6 +1392,9 @@ function clipboardCaptureToast(result: ClipboardWriteResult): string {
 
 function autosaveFailureMessage(error: unknown): string {
   const detail = error instanceof Error ? error.message : String(error);
+  if (/persisted images? (?:are|is) too large|complete project is too large/i.test(detail)) {
+    return "The project is too large to save. Keep this tab open. Export the annotated PDF or board, then undo the latest image change or remove an image before saving again.";
+  }
   const storageFull = isQuotaExceededLikeError(error);
   return storageFull
     ? "Autosave failed because browser storage is full. Download a .patterdraw backup now, then remove Personal Library items or Screenshot Library captures."
@@ -1479,8 +1515,18 @@ function serializedSceneFromChange(
     // Excalidraw's local serializer intentionally removes tombstones and
     // files referenced only by them. Annotation clear/undo needs those exact
     // records for collision checks and must not orphan tombstone-owned files.
+    // A forced capture (for example opening Clear and then cancelling) must
+    // not bring a native-deleted photo back into a full workbook. Retain
+    // existing Undo records and deleted duplicates sharing a live file.
+    // Excalidraw still owns native history for newly deleted photos.
+    const retainedImageIds = previous.pdfPage
+      ? new Set(previous.elements.filter((element) => element.type === "image" && element.isDeleted).map((element) => element.id))
+      : null;
     const preserved = preserveDeletedSceneRecords(
-      elements,
+      retainedImageIds ? elements.filter((element) => (
+        element.type !== "image" || !element.isDeleted || retainedImageIds.has(element.id)
+          || (element.fileId && Object.hasOwn(exported.files || {}, element.fileId))
+      )) : elements,
       files,
       exported.elements,
       exported.files || {},
@@ -2489,7 +2535,7 @@ export function forkNativeClassroomTimeWidgetDuplicates(
   };
 }
 
-function mergeClassroomTimeFiles(
+function mergeSceneFiles(
   files: BinaryFiles,
   addedFiles: readonly BinaryFileData[],
   orphanedFileIds: readonly FileId[],
@@ -2532,7 +2578,7 @@ export function materializeClassroomTimeSceneForDisplay(
   });
   return {
     elements: reconciled.elements,
-    files: mergeClassroomTimeFiles(files, reconciled.addedFiles, reconciled.orphanedFileIds),
+    files: mergeSceneFiles(files, reconciled.addedFiles, reconciled.orphanedFileIds),
     addedFiles: reconciled.addedFiles,
     orphanedFileIds: reconciled.orphanedFileIds,
   };
@@ -3042,6 +3088,53 @@ export function pauseUnauthorizedClassroomTimeWidgetsInProject(
   return changed ? { ...project, scenes, updatedAt: nowIso() } : project;
 }
 
+/**
+ * A dark, auto-themed clock is rendered back into a light shell for storage.
+ * That conversion assigns a fresh file ID and updates generated labels. Only
+ * compare canonical scenes here, after private calendar data has been removed.
+ * A real change anywhere in the scene still commits the complete new snapshot.
+ */
+function onlyClockDisplayChanged(previous: SerializedScene, next: SerializedScene): boolean {
+  if (previous.elements.length !== next.elements.length) return false;
+  const elements = next.elements as unknown as readonly ExcalidrawElement[];
+  const clocks = new Set<string>();
+  const files = { ...next.files };
+  for (const [index, element] of elements.entries()) {
+    if (element.isDeleted || element.type !== "image" || !element.fileId) continue;
+    const clock = classroomTimeWidgetMetadata(element);
+    if (clock?.kind !== "clock" || clock.appearance.theme !== "auto") continue;
+    const before = previous.elements[index];
+    const oldId = before.fileId;
+    if (typeof oldId !== "string" || before.id !== element.id || before.isDeleted) return false;
+    if (oldId !== element.fileId) {
+      const oldFile = previous.files[oldId];
+      const newFile = next.files[element.fileId];
+      if (!oldFile || !newFile || Object.hasOwn(next.files, oldId) || Object.hasOwn(previous.files, element.fileId)
+        || oldFile.mimeType !== "image/svg+xml" || newFile.mimeType !== oldFile.mimeType
+        || !oldFile.dataURL || oldFile.dataURL !== newFile.dataURL) return false;
+      delete files[element.fileId];
+      files[oldId] = oldFile;
+    }
+    clocks.add(clock.ownerId);
+  }
+  if (!clocks.size) return false;
+  const comparable = elements.map((element, index) => {
+    if (element.isDeleted || !element.customData?.classroomTimeWidget) return element;
+    const ownerId = classroomTimeWidgetOwnerId(element);
+    if (!ownerId || !clocks.has(ownerId)) return element;
+    const before = previous.elements[index];
+    const role = classroomTimeWidgetRole(element);
+    const timeLabel = role === "primary-value" || role === "date" || role === "weekday" || role === "secondary-value";
+    return {
+      ...element,
+      version: before.version, versionNonce: before.versionNonce, updated: before.updated,
+      ...(role === "anchor" ? { fileId: before.fileId } : {}),
+      ...(timeLabel ? { text: before.text, originalText: before.originalText } : {}),
+    };
+  });
+  return serializedValuesEqual(previous, { ...next, elements: comparable, files });
+}
+
 export function projectWithPendingScene(
   current: ClassroomProject | null,
   pending: PendingScenePersistence,
@@ -3073,8 +3166,8 @@ export function projectWithPendingScene(
     pending.preserveDeleted === true,
   );
   if (
-    serializedValuesEqual(scene, previousScene)
-    && serializedValuesEqual(slideOrder, current.slideOrder)
+    serializedValuesEqual(slideOrder, current.slideOrder)
+    && (serializedValuesEqual(scene, previousScene) || onlyClockDisplayChanged(previousScene, scene))
   ) return current;
   return {
     ...current,
@@ -5893,6 +5986,45 @@ export default function App() {
     setActiveSlideId(slide.id);
   }, [project?.slideOrder]);
 
+  // Project the very same file set as autosave, including retained Undo
+  // tombstones, shared files and the original light PDF background. The
+  // editor file cache also contains unused images, which cost no save space.
+  const checkImageEdit = useCallback((change: PendingScenePersistence) => {
+    const pending = pendingPdfUndoRef.current;
+    const projected = projectWithPendingScene(projectRef.current, {
+      ...change,
+      preserveDeleted: pendingPdfAnnotationClearTransaction(pending)?.affectedPageIds.includes(change.sceneId),
+    }, clearedBoardSlidesRef.current);
+    if (!projected) throw new Error("The current project is unavailable.");
+    assertImageEditFits(projected, pdfBytesRef.current, pending);
+  }, []);
+
+  const addCheckedImageFiles = useCallback((
+    added: BinaryFileData[],
+    elements: readonly ExcalidrawElement[],
+  ) => {
+    const sceneId = hydratedSceneIdRef.current;
+    const scene = sceneId && projectRef.current?.scenes[sceneId];
+    if (!api || !scene || switchingSceneRef.current) throw new Error("The canvas changed before the image was ready.");
+    checkImageEdit({
+      sceneId: scene.id,
+      elements,
+      appState: api.getAppState(),
+      files: persistentFilesForScene(
+        scene, mergeSceneFiles(api.getFiles(), added, []), transientDarkPdfFileIdsRef.current,
+      ),
+    });
+    api.addFiles(added);
+  }, [api, checkImageEdit]);
+
+  // Native paste, image chooser and history changes can publish resized
+  // bytes without going through addCheckedImageFiles. Remember only the
+  // currently referenced, accepted payloads between debounced saves.
+  const checkedSceneImagesRef = useRef<{
+    generation: number;
+    sceneId: string;
+    urls: Map<FileId, DataURL>;
+  } | null>(null);
   const handleChange = useCallback<NonNullable<ExcalidrawProps["onChange"]>>((elements, appState, files) => {
     if (autosavePageExitRef.current) return;
     if (nativeZenModeRef.current !== appState.zenModeEnabled) {
@@ -6388,6 +6520,48 @@ export default function App() {
       Date.now(),
       createLocalId,
     );
+    if (api && persistedScene) {
+      const generation = sceneHydrationGenerationRef.current;
+      const last = checkedSceneImagesRef.current;
+      const previous = last?.generation === generation && last.sceneId === sceneId ? last.urls : null;
+      const urls = new Map<FileId, DataURL>();
+      const changed = new Set<FileId>();
+      // Use the live file identities for detecting changes and for rollback.
+      // Auto-themed clocks may get a fresh light-theme ID each time their
+      // content is canonicalized, including every notification during ink.
+      for (const element of wrapperSafePersistentElements) {
+        // Deleted records can remain in native history without counting
+        // towards this save. Recheck the file when it becomes live again.
+        if (element.type !== "image" || !element.fileId || element.isDeleted) continue;
+        const id = element.fileId;
+        const url = wrapperSafePersistentFiles[id]?.dataURL;
+        if (!url || urls.has(id)) continue;
+        urls.set(id, url);
+        const accepted = previous ? previous.get(id) : persistedScene.files[id]?.dataURL;
+        if (url !== accepted) changed.add(id);
+      }
+      if (changed.size) {
+        try {
+          checkImageEdit({ sceneId, appState, elements: persistentScene.elements, files: persistentScene.files });
+        } catch (error) {
+          // Keep intervening ink and prior images. Only roll back the files
+          // that this native edit would introduce, before queuing any save.
+          const prior = pendingScenePersistenceRef.current;
+          const priorElements = prior?.sceneId === sceneId ? prior.elements
+            : persistedScene.elements as unknown as readonly ExcalidrawElement[];
+          const priorById = new Map(priorElements.map((element) => [element.id, element]));
+          const restored = elements.flatMap((element): ExcalidrawElement[] => {
+            if (element.type !== "image" || !element.fileId || !changed.has(element.fileId)) return [element];
+            const before = priorById.get(element.id);
+            return before?.type === "image" && before.fileId && !changed.has(before.fileId) ? [before] : [];
+          });
+          api.updateScene({ elements: restored, captureUpdate: CaptureUpdateAction.NEVER });
+          setErrorMessage(error instanceof Error ? error.message : String(error));
+          return;
+        }
+      }
+      checkedSceneImagesRef.current = { generation, sceneId, urls };
+    }
     const displayFileId = persistedScene
       && !suspendDarkPdfDisplayRef.current
       ? darkPdfDisplayFileIdsRef.current.get(sceneId)
@@ -6440,7 +6614,7 @@ export default function App() {
         });
       });
     }
-  }, [api, queueScenePersistence, setFeaturePreference]);
+  }, [api, checkImageEdit, queueScenePersistence, setFeaturePreference]);
 
   const toggleLibrary = useCallback(() => {
     if (!api) return;
@@ -7458,12 +7632,15 @@ export default function App() {
           || "",
       ) ?? projectRef.current;
       if (current && projectNeedsSwitchProtection(current)) {
+        // A newer Open already owns the user's intent while the protection
+        // prompt is visible. A pending drop must not replace that prompt.
+        abortSceneOperations(true);
         setPendingProjectSwitch({ file, processing: false, keepOutgoingInRecents });
         return;
       }
     }
     await openFileAfterProtection(file, undefined, keepOutgoingInRecents);
-  }, [commitLiveScenePersistence, openFileAfterProtection]);
+  }, [abortSceneOperations, commitLiveScenePersistence, openFileAfterProtection]);
 
   const saveProjectFile = useCallback(async (): Promise<boolean> => {
     const currentProject = commitCurrentLiveScenePersistence();
@@ -8786,7 +8963,7 @@ export default function App() {
       createId: createLocalId,
       renderContext,
     });
-    const liveFiles = mergeClassroomTimeFiles(
+    const liveFiles = mergeSceneFiles(
       api.getFiles(),
       reconciled.addedFiles,
       reconciled.orphanedFileIds,
@@ -8799,7 +8976,7 @@ export default function App() {
       preserveDeleted: true,
     });
     if (!projected) return false;
-    assertProjectFitsContentBudget(projected, pdfBytesRef.current);
+    assertImageEditFits(projected, pdfBytesRef.current, pendingPdfUndoRef.current);
     if (reconciled.addedFiles.length) api.addFiles([...reconciled.addedFiles]);
     for (const fileId of reconciled.orphanedFileIds) delete api.getFiles()[fileId];
     const anchorId = reconciled.elements.find((element) => (
@@ -9012,7 +9189,7 @@ export default function App() {
         createId: createLocalId,
       });
       const initialElements = [...api.getSceneElementsIncludingDeleted(), ...created.elements];
-      const initialFiles = mergeClassroomTimeFiles(api.getFiles(), created.files, []);
+      const initialFiles = mergeSceneFiles(api.getFiles(), created.files, []);
       const renderContext = classroomTimeRenderContext(
         initialElements,
         baseProject.projectCalendar,
@@ -9026,7 +9203,7 @@ export default function App() {
         createId: createLocalId,
         renderContext,
       });
-      const liveFiles = mergeClassroomTimeFiles(
+      const liveFiles = mergeSceneFiles(
         initialFiles,
         reconciled.addedFiles,
         reconciled.orphanedFileIds,
@@ -9039,7 +9216,7 @@ export default function App() {
         preserveDeleted: true,
       });
       if (!projected) return;
-      assertProjectFitsContentBudget(projected, pdfBytesRef.current);
+      assertImageEditFits(projected, pdfBytesRef.current, pendingPdfUndoRef.current);
       api.addFiles([...created.files, ...reconciled.addedFiles]);
       for (const fileId of reconciled.orphanedFileIds) delete api.getFiles()[fileId];
       api.setActiveTool({ type: "selection" });
@@ -9876,7 +10053,7 @@ export default function App() {
           }
           autoStartDescriptorsByIdentity.set(key, descriptor);
         }
-        const files = mergeClassroomTimeFiles(
+        const files = mergeSceneFiles(
           sourceFiles,
           reconciled.addedFiles,
           reconciled.orphanedFileIds,
@@ -10312,12 +10489,12 @@ export default function App() {
           throw new Error("The selected math tool has changed. Close Math tools and select it again.");
         }
         const fileId = createLocalId() as FileId;
-        api.addFiles([{
+        const file: BinaryFileData = {
           id: fileId,
           mimeType: "image/svg+xml",
           dataURL: generatedTool.asset.dataUrl as DataURL,
           created: Date.now(),
-        }]);
+        };
         const updated = newElementWith(target, {
           ...resizedMathToolBounds(target, previous, generatedTool.asset),
           fileId,
@@ -10327,8 +10504,10 @@ export default function App() {
             classroomMathTool: generatedTool.metadata,
           },
         });
+        const elements = api.getSceneElementsIncludingDeleted().map((element) => element.id === target.id ? updated : element);
+        addCheckedImageFiles([file], elements);
         api.updateScene({
-          elements: api.getSceneElementsIncludingDeleted().map((element) => element.id === target.id ? updated : element),
+          elements,
           appState: { selectedElementIds: { [target.id]: true } },
           captureUpdate: CaptureUpdateAction.IMMEDIATELY,
         });
@@ -10397,10 +10576,11 @@ export default function App() {
         );
         return element;
       });
-      api.addFiles(files);
+      const elements = [...api.getSceneElementsIncludingDeleted(), ...insertedElements];
+      addCheckedImageFiles(files, elements);
       api.setActiveTool({ type: "selection" });
       api.updateScene({
-        elements: [...api.getSceneElementsIncludingDeleted(), ...insertedElements],
+        elements,
         appState: { selectedElementIds: Object.fromEntries(insertedElements.map((element) => [element.id, true])) },
         captureUpdate: CaptureUpdateAction.IMMEDIATELY,
       });
@@ -10416,7 +10596,7 @@ export default function App() {
       if (pendingMathRenderRef.current === operation) finishMathRender(operation);
       else finishSceneOperation(operation);
     }
-  }, [api, beginSceneOperation, finishMathRender, finishSceneOperation, isCurrentSceneOperation, mathToolEdit]);
+  }, [addCheckedImageFiles, api, beginSceneOperation, finishMathRender, finishSceneOperation, isCurrentSceneOperation, mathToolEdit]);
 
   const randomizeSelectedProbabilityPieces = useCallback(async () => {
     if (!api || probabilityRandomizingRef.current) return;
@@ -10492,21 +10672,22 @@ export default function App() {
         created: Date.now(),
       }));
       const pieceById = new Map(selectedPieces.map((piece) => [piece.id, piece]));
-      api.addFiles(files);
+      const elements = api.getSceneElementsIncludingDeleted().map((element) => {
+        const piece = pieceById.get(element.id);
+        if (!piece || element.type !== "image") return element;
+        return newElementWith(element, {
+          angle: piece.originalAngle,
+          fileId: piece.fileId,
+          status: "saved",
+          customData: {
+            ...(element.customData || {}),
+            classroomMathTool: piece.metadata,
+          },
+        });
+      });
+      addCheckedImageFiles(files, elements);
       api.updateScene({
-        elements: api.getSceneElementsIncludingDeleted().map((element) => {
-          const piece = pieceById.get(element.id);
-          if (!piece || element.type !== "image") return element;
-          return newElementWith(element, {
-            angle: piece.originalAngle,
-            fileId: piece.fileId,
-            status: "saved",
-            customData: {
-              ...(element.customData || {}),
-              classroomMathTool: piece.metadata,
-            },
-          });
-        }),
+        elements,
         appState: { selectedElementIds: api.getAppState().selectedElementIds },
         captureUpdate: CaptureUpdateAction.IMMEDIATELY,
       });
@@ -10540,7 +10721,7 @@ export default function App() {
       }
       finishSceneOperation(operation);
     }
-  }, [api, beginSceneOperation, finishSceneOperation, isCurrentSceneOperation]);
+  }, [addCheckedImageFiles, api, beginSceneOperation, finishSceneOperation, isCurrentSceneOperation]);
 
   const commitMathInteraction = useCallback(() => {
     if (!mathInteraction || !api) return;
@@ -10640,7 +10821,6 @@ export default function App() {
         dataURL: rendered.dataUrl as DataURL,
         created: Date.now(),
       };
-      api.addFiles([file]);
       const elements = api.getSceneElementsIncludingDeleted();
       const target = equationEditor?.targetId
         ? elements.find((element) => !element.isDeleted && element.id === equationEditor.targetId)
@@ -10698,6 +10878,7 @@ export default function App() {
       const nextElements = target
         ? elements.map((element) => element.id === target.id ? equation : element)
         : [...elements, equation];
+      addCheckedImageFiles([file], nextElements);
       api.updateScene({
         elements: nextElements,
         appState: { selectedElementIds: { [equation.id]: true } },
@@ -10708,7 +10889,7 @@ export default function App() {
     } catch (error) {
       setErrorMessage(error instanceof Error ? error.message : String(error));
     }
-  }, [api, equationEditor]);
+  }, [addCheckedImageFiles, api, equationEditor]);
 
   const openMermaidEditor = useCallback(() => {
     if (!api) return;
@@ -12078,10 +12259,11 @@ export default function App() {
         backgroundColor: "transparent",
       }], { regenerateIds: false });
       if (!isCurrentSceneOperation(operation)) return;
-      api.addFiles([file]);
+      const elements = [...api.getSceneElementsIncludingDeleted(), image];
+      addCheckedImageFiles([file], elements);
       api.setActiveTool({ type: "selection" });
       api.updateScene({
-        elements: [...api.getSceneElementsIncludingDeleted(), image],
+        elements,
         appState: { selectedElementIds: { [image.id]: true } },
         captureUpdate: CaptureUpdateAction.IMMEDIATELY,
       });
@@ -12093,7 +12275,7 @@ export default function App() {
     } finally {
       finishSceneOperation(operation);
     }
-  }, [api, beginSceneOperation, finishSceneOperation, isCurrentSceneOperation]);
+  }, [addCheckedImageFiles, api, beginSceneOperation, finishSceneOperation, isCurrentSceneOperation]);
 
   const copyScreenshot = useCallback((item: StoredScreenshot) => {
     const write = beginPngClipboardWrite(Promise.resolve(item.blob));
@@ -12143,8 +12325,7 @@ export default function App() {
     calculatorDrop?.signal.addEventListener("abort", cancelCalculatorDrop, { once: true });
     try {
       if (calculatorDrop && (calculatorDrop.signal.aborted || !calculatorDrop.isCurrent())) return false;
-      // PNG and SVG drops are wrapper-owned because Excalidraw otherwise
-      // attempts to restore embedded scene metadata before its image hook.
+      // The wrapper owns every file drop from the first read through insert.
       const imageMime = imageMimeHint || await guessLocalDropImageMime(file);
       if (!imageMime) {
         throw new Error("PatterDraw supports PNG, JPEG, GIF, WebP, and safe SVG images.");
@@ -12155,72 +12336,32 @@ export default function App() {
       let persistedMime = info.mimeType;
       let width = info.width;
       let height = info.height;
-      if (info.mimeType === "image/png") {
-        const edgeScale = Math.min(1, 1_440 / width, 1_440 / height);
-        width = Math.max(1, Math.floor(width * edgeScale));
-        height = Math.max(1, Math.floor(height * edgeScale));
-        // Always re-encode, including small PNGs, so an Excalidraw tEXt scene
-        // payload cannot survive as dormant metadata in the persisted image.
-        persistedBlob = await rasterizeLocalPngForInsertion(
-          canonicalFile,
-          width,
-          height,
-          operation.signal,
-        );
-        const limited = await downsamplePngToByteLimit(
-          persistedBlob,
-          width,
-          height,
-          (source, nextWidth, nextHeight) => rasterizeLocalPngForInsertion(
-            source,
-            nextWidth,
-            nextHeight,
-            operation.signal,
-          ),
-        );
-        persistedBlob = limited.blob;
-        width = limited.width;
-        height = limited.height;
-        await inspectLocalImageBlob(persistedBlob, operation.signal);
-      } else if (info.mimeType === "image/svg+xml") {
-        const edgeScale = Math.min(1, 1_440 / width, 1_440 / height);
+      const edgeScale = Math.min(1, MAX_EXCALIDRAW_CLIPBOARD_IMAGE_EDGE / width, MAX_EXCALIDRAW_CLIPBOARD_IMAGE_EDGE / height);
+      if (info.mimeType === "image/svg+xml") {
         width *= edgeScale;
         height *= edgeScale;
         persistedBlob = await stripExcalidrawSvgSceneMetadata(canonicalFile, operation.signal);
-      } else if (info.mimeType === "image/gif") {
-        const edgeScale = Math.min(1, 1_440 / width, 1_440 / height);
-        width = Math.max(1, Math.floor(width * edgeScale));
-        height = Math.max(1, Math.floor(height * edgeScale));
-        // Canvas encoders do not reliably emit GIF. Convert the first frame to
-        // an honestly-labelled PNG instead of persisting PNG bytes behind an
-        // image/gif data URL, which cannot survive the next safety preflight.
-        persistedBlob = await rasterizeLocalImageToPngForInsertion(
-          canonicalFile,
-          width,
-          height,
-          operation.signal,
-        );
-        const limited = await downsamplePngToByteLimit(
-          persistedBlob,
-          width,
-          height,
-          (source, nextWidth, nextHeight) => rasterizeLocalPngForInsertion(
-            source,
-            nextWidth,
-            nextHeight,
-            operation.signal,
-          ),
-        );
-        persistedBlob = limited.blob;
-        persistedMime = "image/png";
-        width = limited.width;
-        height = limited.height;
-        await inspectLocalImageBlob(persistedBlob, operation.signal);
       } else {
-        const edgeScale = Math.min(1, 1_440 / width, 1_440 / height);
-        width *= edgeScale;
-        height *= edgeScale;
-        persistedBlob = canonicalFile;
+        // Decode even small photos before publishing. Use the oriented
+        // dimensions for both the saved file and its canvas placement.
+        const prepared = await rasterizeLocalImageForInsertion(
+          canonicalFile, width * edgeScale, height * edgeScale, operation.signal, info,
+        );
+        persistedBlob = prepared.blob;
+        width = prepared.width;
+        height = prepared.height;
+        if (persistedBlob.type === "image/png") {
+          const limited = await downsamplePngToByteLimit(
+            persistedBlob, width, height,
+            (source, w, h) => rasterizeLocalPngForInsertion(source, w, h, operation.signal),
+          );
+          persistedBlob = limited.blob;
+          width = limited.width;
+          height = limited.height;
+          persistedMime = "image/png";
+        } else if (persistedBlob.type !== info.mimeType || persistedBlob.size > MAX_EXCALIDRAW_CLIPBOARD_IMAGE_BYTES) {
+          throw new Error("The image could not be resized within the 4 MB limit.");
+        }
       }
       const persistedFile = new File([persistedBlob], canonicalFile.name, {
         type: persistedMime,
@@ -12256,10 +12397,11 @@ export default function App() {
         backgroundColor: "transparent",
         ...(customData ? { customData } : {}),
       }], { regenerateIds: false });
-      api.addFiles([binaryFile]);
+      const elements = [...api.getSceneElementsIncludingDeleted(), image];
+      addCheckedImageFiles([binaryFile], elements);
       api.setActiveTool({ type: "selection" });
       api.updateScene({
-        elements: [...api.getSceneElementsIncludingDeleted(), image],
+        elements,
         appState: { selectedElementIds: { [image.id]: true } },
         captureUpdate: CaptureUpdateAction.IMMEDIATELY,
       });
@@ -12273,7 +12415,7 @@ export default function App() {
       calculatorDrop?.signal.removeEventListener("abort", cancelCalculatorDrop);
       finishSceneOperation(operation);
     }
-  }, [api, beginSceneOperation, finishSceneOperation, isCurrentSceneOperation]);
+  }, [addCheckedImageFiles, api, beginSceneOperation, finishSceneOperation, isCurrentSceneOperation]);
 
   const beginCalculatorScreenDrag = useCallback((): CalculatorScreenDragSession | null => {
     if (!api || !featurePreferencesRef.current.mathTools) return null;
@@ -12328,19 +12470,26 @@ export default function App() {
 
   const importDroppedLibrary = useCallback(async (file: File) => {
     if (!api) return;
+    const operation = beginSceneOperation();
+    if (!operation) return;
     setErrorMessage(null);
     try {
       const safe = await loadSafeLibraryFromBlob(file);
+      if (!isCurrentSceneOperation(operation)) return;
       await api.updateLibrary({
         libraryItems: safe,
         merge: true,
         openLibraryMenu: true,
       });
     } catch (error) {
+      if (!isCurrentSceneOperation(operation)) return;
       setErrorMessage(`Personal library could not be imported: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      finishSceneOperation(operation);
     }
-  }, [api]);
+  }, [api, beginSceneOperation, finishSceneOperation, isCurrentSceneOperation]);
 
+  const projectDropGenerationRef = useRef(0);
   const handleEditorDropCapture = useCallback((event: ReactDragEvent<HTMLDivElement>) => {
     const dataTransferTypes = Array.from(event.dataTransfer.types);
     const hasScreenshotDragType = dataTransferTypes.includes(SCREENSHOT_DRAG_MIME);
@@ -12384,16 +12533,8 @@ export default function App() {
       return;
     }
 
-    // Preserve Excalidraw's established 1,440px/4MiB local resize path for
-    // correctly typed raster formats that cannot carry an Excalidraw scene.
-    // PNG/SVG and every ambiguous or typeless file remain wrapper-owned so
-    // their bytes can be inspected before Excalidraw attempts scene restore.
-    const declaredImageMime = file.type.trim().toLowerCase();
-    if (
-      declaredImageMime === "image/jpeg"
-        || declaredImageMime === "image/webp"
-    ) return;
-
+    // Even a declared JPEG or WebP goes through the scene guard. Native
+    // file normalization otherwise awaits a read before capturing the page.
     const name = file.name.toLowerCase();
     const isLibrary = name.endsWith(".excalidrawlib")
       || file.type === EXCALIDRAW_LIBRARY_MIME;
@@ -12408,6 +12549,15 @@ export default function App() {
     event.preventDefault();
     event.stopPropagation();
     event.dataTransfer.dropEffect = "copy";
+    // Sniffing is already asynchronous. Bind the drop to its original class
+    // and page before reading even the first bytes of the file.
+    const operation = beginSceneOperation();
+    if (!operation) return;
+    const fileGeneration = fileOpenGenerationRef.current;
+    const projectDrop = isProjectFile ? ++projectDropGenerationRef.current : null;
+    const current = () => isCurrentSceneOperation(operation)
+      && fileGeneration === fileOpenGenerationRef.current
+      && (projectDrop === null || projectDrop === projectDropGenerationRef.current);
     void (async () => {
       let imageMime: LocalDropImageMime | null = null;
       try {
@@ -12417,6 +12567,7 @@ export default function App() {
         // cannot be sniffed. Known project/library routes still get their
         // normal parser below; unknown data receives a safe rejection.
       }
+      if (!current()) return;
       if (imageMime) {
         await insertDroppedLocalImage(file, {
           ...viewportPoint,
@@ -12433,9 +12584,9 @@ export default function App() {
         api?.setToast({ message: "This file type cannot be placed on the canvas." });
       }
     })().catch((error) => {
-      api?.setToast({ message: error instanceof Error ? error.message : String(error) });
-    });
-  }, [api, handleFile, importDroppedLibrary, insertDroppedLocalImage, insertScreenshot]);
+      if (current()) api?.setToast({ message: error instanceof Error ? error.message : String(error) });
+    }).finally(() => finishSceneOperation(operation));
+  }, [api, beginSceneOperation, finishSceneOperation, handleFile, importDroppedLibrary, insertDroppedLocalImage, insertScreenshot, isCurrentSceneOperation]);
 
   const handleEditorDragStartCapture = useCallback((event: ReactDragEvent<HTMLDivElement>) => {
     const target = event.target instanceof Element ? event.target : null;
@@ -13137,6 +13288,7 @@ export default function App() {
           );
           return;
         }
+        measureLocalProjectRasterUsage(restored.project);
         const cancelledAlarmJobs = pending.cancellationReceipt?.cancelledJobs ?? [];
         if (cancelledAlarmJobs.length && pending.cancellationReceipt) {
           const alarmRestore = await stageCancelledClassroomAlarmReceipt(
@@ -13203,6 +13355,7 @@ export default function App() {
         );
         return;
       }
+      measureLocalProjectRasterUsage(restored.project);
 
       const cancelledAlarmJobs = pending.cancellationReceipt?.cancelledJobs ?? [];
       if (cancelledAlarmJobs.length && pending.cancellationReceipt) {
@@ -14304,7 +14457,7 @@ export default function App() {
           editorThemeRef.current,
         ),
       });
-      const liveFiles = mergeClassroomTimeFiles(
+      const liveFiles = mergeSceneFiles(
         editorApi.getFiles(),
         reconciled.addedFiles,
         reconciled.orphanedFileIds,
@@ -14384,11 +14537,8 @@ export default function App() {
       if (incomingFiles.length > MAX_EXCALIDRAW_CLIPBOARD_IMAGE_FILES) {
         throw new Error("The clipboard contains too many images to paste safely.");
       }
-      const currentProject = projectRef.current;
-      if (!currentProject || !sceneId) return false;
-      const existingFiles = currentProject.scenes[sceneId]?.files || {};
-      const newFiles: Record<string, unknown> = {};
-      for (const [fileId, file] of incomingFiles) {
+      if (!projectId || !sceneId) return false;
+      for (const [, file] of incomingFiles) {
         const info = await inspectLocalImageDataUrl(file.dataURL);
         if (
           info.width > MAX_EXCALIDRAW_CLIPBOARD_IMAGE_EDGE
@@ -14399,7 +14549,28 @@ export default function App() {
             "Paste this image directly or use the Image tool so PatterDraw can resize it safely.",
           );
         }
-        if (!Object.hasOwn(existingFiles, fileId)) newFiles[fileId] = file;
+      }
+      if (switchingSceneRef.current || sceneHydrationGenerationRef.current !== hydrationGeneration
+        || projectRef.current?.id !== projectId || activeSceneIdRef.current !== sceneId) return false;
+      const currentProject = incomingFiles.length ? commitCurrentLiveScenePersistence() : projectRef.current;
+      const scene = currentProject?.scenes[sceneId];
+      if (!currentProject || !scene) return false;
+      const newFiles: SerializedScene["files"] = Object.create(null);
+      for (const [fileId, file] of incomingFiles) {
+        const existing = scene.files[fileId] ?? api?.getFiles()[fileId as FileId];
+        if (file.id !== fileId || (existing && (existing.dataURL !== file.dataURL || existing.mimeType !== file.mimeType))) {
+          throw new Error("A pasted image conflicts with an existing file. Paste the image directly instead.");
+        }
+        if (!Object.hasOwn(scene.files, fileId)) newFiles[fileId] = { ...file };
+      }
+      if (Object.keys(newFiles).length) {
+        assertImageEditFits({
+          ...currentProject,
+          scenes: {
+            ...currentProject.scenes,
+            [sceneId]: { ...scene, files: { ...scene.files, ...newFiles } },
+          },
+        }, pdfBytesRef.current, pendingPdfUndoRef.current);
       }
       assertProjectCanAcceptAdditionalBytes(
         currentProject,
@@ -14410,16 +14581,8 @@ export default function App() {
       api?.setToast({ message: error instanceof Error ? error.message : String(error) });
       return false;
     }
-    if (
-      !projectId
-      || !sceneId
-      || switchingSceneRef.current
-      || projectRef.current?.id !== projectId
-      || activeSceneIdRef.current !== sceneId
-      || sceneHydrationGenerationRef.current !== hydrationGeneration
-    ) return false;
     return true;
-  }, [api]);
+  }, [api, commitCurrentLiveScenePersistence]);
 
   const addPreparedClassroomTimeLibraryItem = useCallback(async (
     prepared: PreparedClassroomTimeLibraryItem,

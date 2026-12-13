@@ -7,6 +7,7 @@ import {
   inspectLocalImageDataUrl,
   inspectLocalImageBlob,
   inspectLocalProjectRasterUsage,
+  measureLocalProjectRasterUsage,
   getLocalImageRasterBudget,
   MAX_LOCAL_IMAGE_PIXELS,
   MAX_LOCAL_IMAGE_CACHE_CHARS,
@@ -134,11 +135,13 @@ describe("offline persisted image safety", () => {
     ))).resolves.toMatchObject({ mimeType: "image/jpeg", width: 1, height: 1 });
   });
 
-  it("claims wrapper-owned PNG/SVG drops from safe metadata alone", () => {
+  it("recognizes declared local image drops before inspecting their bytes", () => {
     expect(isWrapperOwnedImageDrop({ name: "lesson.PNG", type: "" })).toBe(true);
     expect(isWrapperOwnedImageDrop({ name: "lesson.svg", type: "application/octet-stream" })).toBe(true);
     expect(isWrapperOwnedImageDrop({ name: "lesson.bin", type: "IMAGE/PNG; charset=binary" })).toBe(true);
-    expect(isWrapperOwnedImageDrop({ name: "lesson.jpg", type: "image/jpeg" })).toBe(false);
+    expect(isWrapperOwnedImageDrop({ name: "lesson.jpg", type: "image/jpeg" })).toBe(true);
+    expect(isWrapperOwnedImageDrop({ name: "lesson.bin", type: "image/webp" })).toBe(true);
+    expect(isWrapperOwnedImageDrop({ name: "lesson.GIF", type: "" })).toBe(true);
     expect(isWrapperOwnedImageDrop({ name: "lesson.png.exe", type: "application/octet-stream" })).toBe(false);
     // The predicate only routes metadata claims. The byte preflight remains
     // authoritative and rejects extension/MIME false positives later.
@@ -311,6 +314,7 @@ describe("offline persisted image safety", () => {
       },
     };
     const usage = await inspectLocalProjectRasterUsage(project);
+    expect(measureLocalProjectRasterUsage(project)).toEqual(usage);
     expect(usage).toEqual({
       encodedBytes: info.encodedBytes * 2,
       pixels: info.pixels * 2,
@@ -324,6 +328,30 @@ describe("offline persisted image safety", () => {
       usage,
       { ...remaining, pixels: remaining.pixels + 1 },
     )).toThrow(/too large/i);
+  });
+
+  it("matches all five formats, remeasures changed files and rechecks lower device limits", async () => {
+    const file = { dataURL: png(10, 20) };
+    const files = {
+      file, jpg: { dataURL: jpeg() }, gif: { dataURL: gif() }, webp: { dataURL: webp() },
+      svg: { dataURL: dataUrl("image/svg+xml", new TextEncoder().encode('<svg width="20" height="10" xmlns="http://www.w3.org/2000/svg"/>')) },
+    };
+    const project = { scenes: { one: { id: "one", name: "One", elements: [], appState: {}, files } } };
+    expect(measureLocalProjectRasterUsage(project)).toEqual(await inspectLocalProjectRasterUsage(project));
+    expect(measureLocalProjectRasterUsage(project).pixels).toBe(403);
+    const budget = { maxEdge: 100, maxPixelsPerPage: 1_000, maxPixelsPerDocument: 403 };
+    expect(measureLocalProjectRasterUsage(project, budget).pixels).toBe(403);
+    expect(() => measureLocalProjectRasterUsage(project, { ...budget, maxPixelsPerDocument: 402 })).toThrow(/too large/i);
+    file.dataURL = png(10, 21);
+    expect(measureLocalProjectRasterUsage(project).pixels).toBe(413);
+    expect(() => measureLocalProjectRasterUsage(project, budget)).toThrow(/too large/i);
+  });
+
+  it("never treats an edit measurement as a completed image safety inspection", async () => {
+    const file = { dataURL: dataUrl("image/png", pngTextChunk("application/vnd.excalidraw+json", "{}")) };
+    const project = { scenes: { one: { id: "one", name: "One", elements: [], appState: {}, files: { file } } } };
+    expect(measureLocalProjectRasterUsage(project).pixels).toBe(1);
+    await expect(inspectLocalProjectRasterUsage(project)).rejects.toThrow(/embedded scene data/i);
   });
 
   it("only reuses the exact validated data on a file whose contents can change", () => {

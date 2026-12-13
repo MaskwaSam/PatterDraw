@@ -2,7 +2,13 @@ import { escapeMathSvgText, mathSvgToDataUrl } from "./svg";
 import type { FunctionPlotMathToolMetadata, MathToolAsset } from "./types";
 
 type Fraction = { numerator: bigint; denominator: bigint };
-type Evaluator = ((x: number) => number) & { exact?: Fraction };
+type Evaluator = ((x: number) => number) & {
+  exact?: Fraction;
+  // Track a proven endpoint through powers, absolute values and continuous
+  // affine operations. Never infer continuity from sampled points alone.
+  linear?: { slope: number; intercept: number };
+  rootX?: number;
+};
 type Token = { type: "identifier" | "number" | "operator" | "paren"; value: string };
 
 const MAX_EXPRESSION_LENGTH = 160;
@@ -83,6 +89,25 @@ function literalFraction(token: string): Fraction | undefined {
   return scale >= 0 ? reduce(digits, 10n ** BigInt(scale)) : reduce(digits * 10n ** BigInt(-scale), 1n);
 }
 
+function perfectRoot(value: bigint, degree: bigint): bigint | undefined {
+  if (value < 0n && degree % 2n === 0n) return undefined;
+  const magnitude = value < 0n ? -value : value;
+  if (magnitude <= 1n) return value;
+  // Fraction components have at most 1024 bits. Search only that many
+  // bits divided by the degree, and prove the result with integer arithmetic.
+  if (degree > 1023n) return undefined;
+  let low = 1n;
+  let high = 1n << BigInt(Math.ceil(magnitude.toString(2).length / Number(degree)));
+  while (low <= high) {
+    const candidate = (low + high) / 2n;
+    const power = candidate ** degree;
+    if (power === magnitude) return value < 0n ? -candidate : candidate;
+    if (power < magnitude) low = candidate + 1n;
+    else high = candidate - 1n;
+  }
+  return undefined;
+}
+
 function combineFractions(left: Fraction | undefined, operator: string, right: Fraction | undefined) {
   if (!left || !right) return undefined;
   const { numerator: a, denominator: b } = left;
@@ -93,15 +118,53 @@ function combineFractions(left: Fraction | undefined, operator: string, right: F
     case "*": return reduce(a * c, b * d);
     case "/": return reduce(a * d, b * c);
     case "^": {
-      // Integer powers preserve rationality. Bound both the exponent and
-      // the size of the result before raising either BigInt component.
       const power = c < 0n ? -c : c;
-      if (d !== 1n || power > 1023n) return undefined;
-      const largestPart = Math.max(Math.abs(Number(a)), Number(b));
+      if (power > 1023n) return undefined;
+      const n = d === 1n ? a : perfectRoot(a, d);
+      const divisor = d === 1n ? b : perfectRoot(b, d);
+      if (n === undefined || divisor === undefined) return undefined;
+      const largestPart = Math.max(Math.abs(Number(n)), Number(divisor));
       if (!Number.isFinite(largestPart ** Number(power))) return undefined;
-      return c < 0n ? reduce(b ** power, a ** power) : reduce(a ** power, b ** power);
+      return c < 0n ? reduce(divisor ** power, n ** power) : reduce(n ** power, divisor ** power);
     }
   }
+}
+
+function annotateArithmetic(result: Evaluator, left: Evaluator, operator: string, right: Evaluator) {
+  result.exact = combineFractions(left.exact, operator, right.exact);
+  if (left.linear && right.linear && (operator === "+" || operator === "-")) {
+    const sign = operator === "+" ? 1 : -1;
+    result.linear = {
+      slope: left.linear.slope + sign * right.linear.slope,
+      intercept: left.linear.intercept + sign * right.linear.intercept,
+    };
+  }
+  // Adding a line to a steep root keeps the same continuous endpoint.
+  // A variable denominator, in contrast, can create a pole there.
+  if (operator !== "/") {
+    if (left.linear) result.rootX = right.rootX;
+    else if (right.linear) result.rootX = left.rootX;
+  }
+  const variable = right.exact ? left : left.exact ? right : undefined;
+  if (!variable || variable.exact || (operator === "/" && variable === right)) return;
+  const constant = (variable === left ? right : left)(0);
+  if (!Number.isFinite(constant) || (operator === "/" && constant === 0)) return;
+  result.rootX = variable.rootX;
+  if (!variable.linear) return;
+  const { slope, intercept } = variable.linear;
+  switch (operator) {
+    case "+": result.linear = { slope, intercept: intercept + constant }; break;
+    case "-": result.linear = variable === left
+      ? { slope, intercept: intercept - constant }
+      : { slope: -slope, intercept: constant - intercept }; break;
+    case "*": result.linear = { slope: slope * constant, intercept: intercept * constant }; break;
+    case "/": result.linear = { slope: slope / constant, intercept: intercept / constant }; break;
+  }
+}
+
+function rootEndpoint(base: Evaluator) {
+  const x = base.linear ? -base.linear.intercept / base.linear.slope : base.rootX;
+  return x !== undefined && Number.isFinite(x) && base(x) === 0 ? x : undefined;
 }
 
 class Parser {
@@ -121,7 +184,7 @@ class Parser {
       const right = this.term();
       const previous = left;
       left = operator === "+" ? (x) => previous(x) + right(x) : (x) => previous(x) - right(x);
-      left.exact = combineFractions(previous.exact, operator, right.exact);
+      annotateArithmetic(left, previous, operator, right);
     }
     return left;
   }
@@ -133,7 +196,7 @@ class Parser {
       const right = this.unary();
       const previous = left;
       left = operator === "*" ? (x) => previous(x) * right(x) : (x) => previous(x) / right(x);
-      left.exact = combineFractions(previous.exact, operator, right.exact);
+      annotateArithmetic(left, previous, operator, right);
     }
     return left;
   }
@@ -152,6 +215,7 @@ class Parser {
       return base < 0 ? sign * ((-base) ** exponent) : base ** exponent;
     };
     result.exact = combineFractions(left.exact, "^", right.exact);
+    if (numerator > 0n) result.rootX = rootEndpoint(left);
     return result;
   }
 
@@ -161,6 +225,8 @@ class Parser {
       const value = this.unary();
       const negate: Evaluator = (x) => -value(x);
       if (value.exact) negate.exact = { ...value.exact, numerator: -value.exact.numerator };
+      if (value.linear) negate.linear = { slope: -value.linear.slope, intercept: -value.linear.intercept };
+      negate.rootX = value.rootX;
       return negate;
     }
     return this.power();
@@ -179,7 +245,7 @@ class Parser {
     }
     if (token.type === "identifier") {
       this.index += 1;
-      if (token.value === "x") return (x) => x;
+      if (token.value === "x") return Object.assign((x: number) => x, { linear: { slope: 1, intercept: 0 } });
       if (token.value === "pi") return () => Math.PI;
       if (token.value === "e") return () => Math.E;
       if (!Object.hasOwn(FUNCTIONS, token.value)) throw new Error(`Unknown function or constant "${token.value}".`);
@@ -187,7 +253,19 @@ class Parser {
       if (!this.matchParen("(")) throw new Error(`${token.value} must be followed by parentheses.`);
       const argument = this.expression();
       if (!this.matchParen(")")) throw new Error(`Close the ${token.value} parentheses.`);
-      return (x) => operation(argument(x));
+      const result: Evaluator = (x) => operation(argument(x));
+      if (token.value === "abs") {
+        result.rootX = argument.rootX ?? rootEndpoint(argument);
+        if (argument.exact) {
+          const { numerator, denominator } = argument.exact;
+          result.exact = { numerator: numerator < 0n ? -numerator : numerator, denominator };
+        }
+      }
+      if (token.value === "sqrt" || token.value === "cbrt") {
+        result.exact = combineFractions(argument.exact, "^", { numerator: 1n, denominator: token.value === "sqrt" ? 2n : 3n });
+        result.rootX = rootEndpoint(argument);
+      }
+      return result;
     }
     if (this.matchParen("(")) {
       const value = this.expression();
@@ -341,7 +419,13 @@ function curvePath(
       && ((yMin <= y0 && y0 <= yMax) !== (yMin <= y1 && y1 <= yMax))
       && ((y0 < probeY && probeY < midY && midY < y1)
         || (y0 > probeY && probeY > midY && midY > y1));
-    if (!verticalTail && (!Number.isFinite(error) || error > 0.4)) {
+    // A continuous root can span many vertical pixels even between adjacent
+    // doubles. Its monotone tail lies entirely within this sub-pixel column.
+    const rootTail = (x0 === evaluate.rootX || x1 === evaluate.rootX)
+      && xFor(x1) - xFor(x0) < 0.001 && Number.isFinite(y0) && Number.isFinite(y1)
+      && ((y0 <= probeY && probeY <= midY && midY <= y1)
+        || (y0 >= probeY && probeY >= midY && midY >= y1));
+    if (!verticalTail && !rootTail && (!Number.isFinite(error) || error > 0.4)) {
       if (depth < 48 && x0 < midX && midX < x1) {
         segment(x0, y0, midX, midY, depth + 1);
         segment(midX, midY, x1, y1, depth + 1);
@@ -370,7 +454,13 @@ function curvePath(
   for (let index = 1; index < SAMPLE_COUNT; index += 1) {
     const nextX = xMin + index / (SAMPLE_COUNT - 1) * (xMax - xMin);
     const nextY = evaluate(nextX);
-    segment(x, y, nextX, nextY, 0);
+    // Sample a translated root exactly even when it falls between grid points.
+    const root = evaluate.rootX;
+    if (root !== undefined && x < root && root < nextX) {
+      const rootY = evaluate(root);
+      segment(x, y, root, rootY, 0);
+      segment(root, rootY, nextX, nextY, 0);
+    } else segment(x, y, nextX, nextY, 0);
     x = nextX;
     y = nextY;
   }

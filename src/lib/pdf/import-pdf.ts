@@ -444,21 +444,33 @@ async function renderPageScene(
   }
 }
 
+// A high-DPI workbook can otherwise fill the entire project with page
+// backgrounds. Reserve space for teaching on those pages. For additions to
+// an almost-full project keep at least 3/4 of the remaining space available.
+function backgroundAllowance(remaining: number, reserve: number): number {
+  return remaining - Math.min(Math.floor(remaining / 4), Math.floor(reserve));
+}
+
 async function parsePdfPages(file: File, options: ImportPdfOptions = {}): Promise<ParsedPdfPages> {
   throwIfPdfOperationAborted(options.signal);
   const rasterBudget = options.rasterBudget ?? getBrowserPdfRasterBudget();
   const outputRasterBudget: Readonly<PdfRasterBudget> = {
     ...rasterBudget,
-    maxPixelsPerDocument: Math.min(
-      rasterBudget.maxPixelsPerDocument,
-      options.maxRasterPixelsForImport ?? rasterBudget.maxPixelsPerDocument,
+    maxPixelsPerDocument: backgroundAllowance(
+      Math.min(rasterBudget.maxPixelsPerDocument, options.maxRasterPixelsForImport ?? Infinity),
+      rasterBudget.maxPixelsPerDocument / 8,
     ),
   };
+  // Keep the original document, its embedded-image validation and PDF.js
+  // limits separate from the pixels and PNGs retained by the editor.
+  const sourceEncodedBudget = getPdfImportEncodedByteBudget(rasterBudget);
   const outputEncodedBudget = getPdfImportEncodedByteBudget(
     rasterBudget,
-    options.maxEncodedBytesPerDocument,
+    backgroundAllowance(
+      Math.min(sourceEncodedBudget.maxBytesPerDocument, options.maxEncodedBytesPerDocument ?? Infinity),
+      4 * 1024 * 1024,
+    ),
   );
-  const sourceEncodedBudget = getPdfImportEncodedByteBudget(rasterBudget);
   const rasterOptions = getPdfJsRasterOptions(rasterBudget);
   reportImportProgress(file, options, "reading");
   const parseBytes = new Uint8Array(await awaitPdfOperation(file.arrayBuffer(), options.signal));

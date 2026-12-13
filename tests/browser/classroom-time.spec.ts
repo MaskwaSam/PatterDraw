@@ -1022,6 +1022,41 @@ test.afterEach(async ({ context, page }, testInfo: TestInfo) => {
   expect(state.pageErrors, "uncaught page errors").toEqual([]);
 });
 
+test("a dark PDF with an Auto clock finishes saving and keeps annotations across ticks and reload", async ({ page }) => {
+  await page.getByLabel("Open project file").setInputFiles({
+    name: "clock.pdf", mimeType: "application/pdf", buffer: await simplePdfBytes(),
+  });
+  await expect(page.locator("#pdf-page-rail .pdf-page-item")).toHaveCount(1);
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const settings = page.getByRole("dialog", { name: "Settings", exact: true });
+  await settings.getByRole("combobox", { name: "Theme", exact: true }).selectOption("dark");
+  await page.keyboard.press("Escape");
+  const clock = await openWidgetDialog(page, "clock");
+  await expect(clock.getByRole("combobox", { name: "Theme", exact: true })).toHaveValue("auto");
+  await addOpenWidget(page, "clock");
+  await waitForOnlyWidget(page, "clock");
+  await page.keyboard.press("Escape");
+  await addOrdinaryRectangle(page, -290, 160);
+  await expect(page.locator(".pdf-annotation-count")).toHaveText("2");
+  await expect.poll(async () => activeScene(await autosavedProject(page))?.elements.some((element) => (
+    element.type === "rectangle" && !element.isDeleted
+  ))).toBe(true);
+  await expect(page.getByText("Saved locally", { exact: true })).toBeVisible();
+  const before = await autosavedProject(page);
+  const revision = await keyvalValue(page, AUTOSAVE_REVISION_KEY);
+  const time = await liveWidgetRoleText(page, "primary-value");
+  expect(time).toBeTruthy();
+  await expect.poll(() => liveWidgetRoleText(page, "primary-value")).not.toBe(time);
+  await expect(page.getByText("Saved locally", { exact: true })).toBeVisible();
+  expect(await keyvalValue(page, AUTOSAVE_REVISION_KEY)).toEqual(revision);
+  expect(await autosavedProject(page)).toEqual(before);
+  await page.reload();
+  await page.getByRole("button", { name: "PDF", exact: true }).click();
+  await expect(page.locator(".pdf-annotation-count")).toHaveText("2");
+  await expect(page.getByText("Saved locally", { exact: true })).toBeVisible();
+  expect((await waitForOnlyWidget(page, "clock")).appearance.theme).toBe("auto");
+});
+
 test("offers all Classroom cards and saves a recoloured digital Clock", async ({ page }) => {
   const tools = await openClassroomTools(page);
   for (const kind of ["clock", "timer", "pomodoro", "calendar", "dashboard"] as const) {

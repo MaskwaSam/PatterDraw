@@ -136,14 +136,17 @@ function normalizedLocalImageMimeType(value: string): LocalImageRasterInfo["mime
   return null;
 }
 
-const WRAPPER_OWNED_IMAGE_EXTENSIONS = [".png", ".svg"] as const;
+const WRAPPER_OWNED_IMAGE_EXTENSIONS = [".png", ".svg", ".jpg", ".jpeg", ".gif", ".webp"] as const;
 const WRAPPER_OWNED_IMAGE_MIME_TYPES = new Set([
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
   "image/png",
   "image/svg+xml",
 ]);
 
 /**
- * Fast routing predicate for the wrapper-owned PNG/SVG drop path.
+ * Recognize a declared local image. Ambiguous files are also sniffed on drop.
  *
  * File names and declared MIME types are both caller-controlled metadata, so
  * a match only claims the event for wrapper handling. The bytes must still be
@@ -571,6 +574,7 @@ interface ParsedLocalImage {
 // parse only while that file is reachable, and never trust a file ID or a
 // mutable file object as proof that the underlying content is unchanged.
 let parsedLocalImages = new WeakMap<SceneImageFile, ParsedLocalImage>();
+const measuredImages = new WeakMap<ParsedLocalImage, LocalImageRasterInfo>();
 
 export function parseLocalImageDataUrl(value: string, file?: SceneImageFile): ParsedLocalImage | null {
   const normalized = value.trim();
@@ -700,17 +704,10 @@ export async function inspectLocalImageDataUrl(
   return inspectImageData(value, inspectionOptions(signalOrOptions, rasterBudgetOverride));
 }
 
-async function inspectImageData(
-  value: string,
-  options: LocalImageInspectionOptions,
-  file?: SceneImageFile,
-): Promise<LocalImageRasterInfo> {
-  const signal = options.signal;
-  const budget = getLocalImageRasterBudget(options.rasterBudget);
-  throwIfAborted(signal);
-  const parsed = parseLocalImageDataUrl(value, file);
-  if (!parsed) throw new Error("A persisted image has missing or unsafe local data.");
-  const { normalized, mimeType, payload } = parsed;
+function checkedEncodedLength(
+  { mimeType, payload }: ParsedLocalImage,
+  budget: Readonly<LocalImageRasterBudget>,
+): number {
   const encodedBytes = Math.floor(payload.length * 3 / 4)
     - (payload.endsWith("==") ? 2 : payload.endsWith("=") ? 1 : 0);
   if (!Number.isSafeInteger(encodedBytes) || encodedBytes <= 0 || encodedBytes > budget.maxEncodedBytesPerImage) {
@@ -722,6 +719,21 @@ async function inspectImageData(
   if (mimeType === "image/svg+xml" && encodedBytes > budget.maxSvgComplexityPerImage) {
     throw new Error("A persisted SVG is too complex to render safely.");
   }
+  return encodedBytes;
+}
+
+async function inspectImageData(
+  value: string,
+  options: LocalImageInspectionOptions,
+  file?: SceneImageFile,
+): Promise<LocalImageRasterInfo> {
+  const signal = options.signal;
+  const budget = getLocalImageRasterBudget(options.rasterBudget);
+  throwIfAborted(signal);
+  const parsed = parseLocalImageDataUrl(value, file);
+  if (!parsed) throw new Error("A persisted image has missing or unsafe local data.");
+  const { normalized, mimeType, payload } = parsed;
+  const encodedBytes = checkedEncodedLength(parsed, budget);
   // Scanned PDF backgrounds quickly fill the URL cache. Keep a SHA-256 of
   // every byte of large PNGs instead, so reopening a class can reuse a
   // completed inspection without retaining the PDF's raster data. Current
@@ -829,20 +841,22 @@ export async function inspectLocalImageBlob(
   return parseImageBytes(mimeType, bytes, encodedBytes, budget, signal);
 }
 
-/** Re-encode a preflighted local raster onto a transparent PNG canvas. */
-export async function rasterizeLocalImageToPngForInsertion(
+/** Resize a preflighted local image. WebP encoders may fall back to PNG. */
+export async function rasterizeLocalImageForInsertion(
   source: Blob,
   width: number,
   height: number,
   signal?: AbortSignal,
-): Promise<Blob> {
+  preflight?: LocalImageRasterInfo,
+): Promise<{ blob: Blob; width: number; height: number }> {
   throwIfAborted(signal);
   if (!new Set(["image/gif", "image/jpeg", "image/png", "image/webp"]).has(source.type)) {
-    throw new Error("The local image cannot be prepared as a PNG.");
+    throw new Error("The local image cannot be prepared for insertion.");
   }
-  const safeWidth = Math.max(1, Math.floor(width));
-  const safeHeight = Math.max(1, Math.floor(height));
-  let drawable: CanvasImageSource;
+  const outputType = source.type === "image/jpeg" || source.type === "image/webp" ? source.type : "image/png";
+  let safeWidth = Math.max(1, Math.floor(width));
+  let safeHeight = Math.max(1, Math.floor(height));
+  let drawable: ImageBitmap | HTMLImageElement;
   let releaseDrawable: () => void;
   if (typeof globalThis.createImageBitmap === "function") {
     const bitmap = await globalThis.createImageBitmap(source);
@@ -892,6 +906,18 @@ export async function rasterizeLocalImageToPngForInsertion(
   }
   try {
     throwIfAborted(signal);
+    if (preflight) {
+      const decodedWidth = "naturalWidth" in drawable ? drawable.naturalWidth : drawable.width;
+      const decodedHeight = "naturalHeight" in drawable ? drawable.naturalHeight : drawable.height;
+      if (decodedWidth !== preflight.width || decodedHeight !== preflight.height) {
+        // A decoder can apply EXIF rotation to a correctly bounded photo.
+        // A quarter turn swaps axes without increasing the pixel budget.
+        if (decodedWidth !== preflight.height || decodedHeight !== preflight.width) {
+          throw new Error("The local image has invalid decoded dimensions.");
+        }
+        [safeWidth, safeHeight] = [safeHeight, safeWidth];
+      }
+    }
     const canvas = document.createElement("canvas");
     canvas.width = safeWidth;
     canvas.height = safeHeight;
@@ -905,10 +931,10 @@ export async function rasterizeLocalImageToPngForInsertion(
       canvas.toBlob((value) => {
         if (value) resolve(value);
         else reject(new Error("This browser could not prepare the local image."));
-      }, "image/png");
+      }, outputType, 0.92);
     });
     throwIfAborted(signal);
-    return blob;
+    return { blob, width: safeWidth, height: safeHeight };
   } finally {
     releaseDrawable();
   }
@@ -925,7 +951,7 @@ export async function rasterizeLocalPngForInsertion(
   signal?: AbortSignal,
 ): Promise<Blob> {
   if (source.type !== "image/png") throw new Error("The local image is not a PNG.");
-  return rasterizeLocalImageToPngForInsertion(source, width, height, signal);
+  return (await rasterizeLocalImageForInsertion(source, width, height, signal)).blob;
 }
 
 /**
@@ -1054,6 +1080,39 @@ export function remainingLocalProjectRasterCapacity(
     encodedBytes: budget.maxEncodedBytesPerProject - usage.encodedBytes,
     pixels: budget.maxPixelsPerProject - usage.pixels,
   };
+}
+
+/**
+ * Synchronous capacity check for an edit about to be published. Read only
+ * the bounded headers needed for dimensions, or the size-capped SVG source.
+ * Measurements never populate the safety cache. Opening and saving still
+ * require full metadata and decoder inspection.
+ */
+export function measureLocalProjectRasterUsage(
+  project: Pick<ClassroomProject, "scenes">,
+  rasterBudget: Readonly<PdfRasterBudget> = getBrowserPdfRasterBudget(),
+): LocalProjectRasterUsage {
+  const budget = getLocalImageRasterBudget(rasterBudget);
+  let totals: LocalProjectRasterUsage = { encodedBytes: 0, pixels: 0 };
+  for (const scene of Object.values(project.scenes)) {
+    for (const file of Object.values(scene.files)) {
+      const parsed = typeof file?.dataURL === "string" && parseLocalImageDataUrl(file.dataURL, file);
+      if (!parsed) throw new Error("A persisted image has missing or unsafe local data.");
+      // The parsed key is immutable and is replaced if a live file changes.
+      let info = measuredImages.get(parsed);
+      if (!info) {
+        const encodedBytes = checkedEncodedLength(parsed, budget);
+        const { mimeType, payload } = parsed;
+        const headerLength = mimeType === "image/png" ? 24
+          : mimeType === "image/gif" ? 10
+            : mimeType === "image/svg+xml" ? encodedBytes : MAX_LOCAL_IMAGE_HEADER_BYTES;
+        info = parseImageBytes(mimeType, base64Bytes(payload, headerLength), encodedBytes, budget);
+        measuredImages.set(parsed, info);
+      }
+      totals = assertLocalProjectRasterBudget(info, totals, rasterBudget);
+    }
+  }
+  return totals;
 }
 
 /**

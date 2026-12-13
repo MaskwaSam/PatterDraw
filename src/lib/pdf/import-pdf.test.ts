@@ -173,6 +173,20 @@ describe("PDF import PDF.js safety options", () => {
     }));
   });
 
+  it.each([STANDARD_RASTER_BUDGET, LOW_MEMORY_RASTER_BUDGET])("leaves room to annotate a 20-page high-DPI workbook", async (rasterBudget) => {
+    documentProxy.numPages = 20;
+    vi.spyOn(window, "devicePixelRatio", "get").mockReturnValue(2);
+    const file = new File([PDF_BYTES], "workbook.pdf", { type: "application/pdf" });
+    const imported = await importPdf(file, { rasterBudget });
+    expect(imported.scenes).toHaveLength(20);
+    expect(imported.bytes).toEqual(PDF_BYTES);
+    expect(imported.rasterUsage.pixels).toBeGreaterThan(rasterBudget.maxPixelsPerDocument * 0.85);
+    expect(imported.rasterUsage.pixels).toBeLessThanOrEqual(rasterBudget.maxPixelsPerDocument * 7 / 8);
+    expect(assertPdfEmbeddedImageLimitMock.mock.calls[0]?.[2]).toMatchObject({
+      maxTotalPixels: rasterBudget.maxPixelsPerDocument,
+    });
+  });
+
   it("uses remaining project pixels only for retained output, not source decoding", async () => {
     const file = new File([PDF_BYTES], "remaining-budget.pdf", {
       type: "application/pdf",
@@ -184,7 +198,7 @@ describe("PDF import PDF.js safety options", () => {
 
     expect(imported.rasterUsage.encodedBytes).toBe(1);
     expect(imported.rasterUsage.pixels).toBeGreaterThan(0);
-    expect(imported.rasterUsage.pixels).toBeLessThanOrEqual(100_000);
+    expect(imported.rasterUsage.pixels).toBeLessThanOrEqual(75_000);
     expect(getDocumentMock.mock.calls[0]?.[0]).toEqual(expect.objectContaining({
       maxImageSize: 32_000_000,
       canvasMaxAreaInBytes: 64_000_000,

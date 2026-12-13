@@ -350,6 +350,29 @@ export function MathToolsDialog({
   } : null;
   const previewArea = area && area.width >= 300 && area.height >= 220 ? area : null;
 
+  const insertDraft = (commit: MathToolCommit) => {
+    const tool = generatedPreview.tool;
+    if (!tool) return;
+    // An inline preview lives inside the panel. Fit new graphs to the usable
+    // board that will be revealed when it closes, independent of scroll or zoom.
+    if (!previewArea && bounds && !commit.update && !commit.position && !("pieces" in tool)
+      && !tool.scenePosition && tool.metadata.calibration === "logical-units") {
+      const width = Math.min(
+        bounds.editorRight - bounds.editorLeft - 32,
+        (bounds.bottom - bounds.top - 32) * tool.asset.width / tool.asset.height,
+      );
+      if (width > 0) {
+        onInsert(tool, { ...commit, position: {
+          clientX: (bounds.editorLeft + bounds.editorRight) / 2,
+          clientY: (bounds.top + bounds.bottom) / 2,
+          width,
+        } });
+        return;
+      }
+    }
+    onInsert(tool, commit);
+  };
+
   return (
     <div
       className="modal-backdrop math-tools-backdrop"
@@ -407,7 +430,7 @@ export function MathToolsDialog({
             updating={updating}
             onBack={() => changeCategory(category)}
             onChange={(next) => setConfigurations((current) => ({ ...current, [editingDefinition.id]: next }))}
-            onInsert={(commit) => generatedPreview.tool && onInsert(generatedPreview.tool, commit)}
+            onInsert={insertDraft}
           />
         ) : (
           <>

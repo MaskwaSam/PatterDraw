@@ -15650,6 +15650,258 @@ test("class blocks keep the current PDF if its recovery snapshot cannot be saved
   await expect.poll(() => autosavedPdfAnnotationCounts(page)).toEqual([1, 0]);
 });
 
+async function pauseFirstDropRead(page: Page, bytes: Uint8Array, name: string, type: string) {
+  const canvas = page.locator("canvas.excalidraw__canvas.interactive");
+  // Pause only the wrapper's initial sniff, before any file parser starts.
+  await canvas.evaluate((target, input) => {
+    const file = new File([Uint8Array.from(atob(input.data), (c) => c.charCodeAt(0))], input.name, { type: input.type });
+    const slice = file.slice.bind(file);
+    const readFile = file.arrayBuffer.bind(file);
+    const host = window as Window & { resumeClassDrop?: () => Promise<void> };
+    delete host.resumeClassDrop;
+    const pause = async (read: Promise<ArrayBuffer>) => {
+      file.slice = slice;
+      file.arrayBuffer = readFile;
+      await new Promise<void>((resolve) => {
+        host.resumeClassDrop = async () => {
+          resolve();
+          await read;
+          await new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done())));
+        };
+      });
+      return read;
+    };
+    file.arrayBuffer = () => pause(readFile());
+    file.slice = (...args) => {
+      const blob = slice(...args);
+      const read = blob.arrayBuffer.bind(blob);
+      blob.arrayBuffer = () => pause(read());
+      return blob;
+    };
+    const transfer = new DataTransfer();
+    transfer.items.add(file);
+    const bounds = target.getBoundingClientRect();
+    target.dispatchEvent(new DragEvent("drop", {
+      bubbles: true, cancelable: true, dataTransfer: transfer,
+      clientX: bounds.left + 400, clientY: bounds.top + 280,
+    }));
+  }, { data: Buffer.from(bytes).toString("base64"), name, type });
+  await page.waitForFunction(() => "resumeClassDrop" in window, undefined, { timeout: 5_000 });
+  return async () => {
+    await page.evaluate(() => (window as Window & { resumeClassDrop?: () => Promise<void> }).resumeClassDrop!());
+    await expect(page.locator(".busy-overlay")).toHaveCount(0);
+    await expect(page.getByTestId("scene-hydration-input-guard")).toHaveCount(0);
+  };
+}
+
+test("class blocks discard a delayed PDF drop before it can replace another class's annotated PDF", async ({ page }) => {
+  await chooseBlock(page, "B2");
+  await openTestPdf(page, 2);
+  await page.locator(".pdf-page-open").nth(1).click();
+  await typePdfTextAnnotation(page, "Biology notes");
+  await expect.poll(() => autosavedPdfAnnotationCounts(page)).toEqual([0, 1]);
+  const original = (await keyvalValue<BlockProject>(page, blockAutosaveKey))!;
+  await chooseBlock(page, "B1");
+  const resume = await pauseFirstDropRead(page, await labelledPdfBytes(["B1 only"]), "algebra.pdf", "application/pdf");
+  await chooseBlock(page, "B2");
+  await resume();
+  await expect(page.locator(".pdf-page-open")).toHaveCount(2);
+  await chooseBlock(page, "B1");
+  expect((await keyvalValue<BlockProject>(page, blockAutosaveKey))!.pdfPageOrder).toEqual([]);
+  await chooseBlock(page, "B2");
+  await page.reload();
+  await expect(page.locator(".pdf-page-open").nth(1)).toHaveAttribute("aria-current", "page");
+  await expect.poll(() => autosavedPdfAnnotationCounts(page)).toEqual([0, 1]);
+  const saved = (await keyvalValue<BlockProject>(page, blockAutosaveKey))!;
+  expect(saved.pdfDocuments).toEqual(original.pdfDocuments);
+  expect(saved.scenes[original.activeSceneId].elements).toContainEqual(expect.objectContaining({ text: "Biology notes" }));
+});
+
+test("page changes and a newer Open supersede an unread image or project drop", async ({ page }) => {
+  await openTestPdf(page, 2);
+  const canvas = createCanvas(100, 50);
+  canvas.getContext("2d").fillRect(0, 0, 100, 50);
+  for (const type of ["image/jpeg", "image/webp", "image/png"] as const) {
+    await page.locator(".pdf-page-open").first().click();
+    await expect(page.locator(".pdf-page-open").first()).toHaveAttribute("aria-current", "page");
+    await expect(page.getByTestId("scene-hydration-input-guard")).toHaveCount(0);
+    const bytes = type === "image/jpeg" ? canvas.toBuffer(type)
+      : type === "image/webp" ? canvas.toBuffer(type) : canvas.toBuffer("image/png");
+    const finishImage = await pauseFirstDropRead(page, bytes, "first-page." + type.slice(6), type);
+    await page.locator(".pdf-page-open").nth(1).click();
+    await expect(page.locator(".pdf-page-open").nth(1)).toHaveAttribute("aria-current", "page");
+    await finishImage();
+    await expect(page.locator(".pdf-annotation-count")).toHaveCount(0);
+  }
+  await typePdfTextAnnotation(page, "Second page");
+  await expect.poll(() => autosavedPdfAnnotationCounts(page)).toEqual([0, 1]);
+  await page.reload();
+  await page.getByRole("button", { name: "PDF", exact: true }).click();
+  await expect(page.locator(".pdf-page-open")).toHaveCount(2);
+  await expect(page.getByTestId("scene-hydration-input-guard")).toHaveCount(0);
+  expect(await autosavedPdfAnnotationCounts(page)).toEqual([0, 1]);
+  const finishPdf = await pauseFirstDropRead(page, await labelledPdfBytes(["Old drop"]), "old.pdf", "application/pdf");
+  await openTestPdf(page, 3);
+  await finishPdf();
+  await expect(page.locator(".pdf-page-open")).toHaveCount(3);
+  await page.reload();
+  await page.getByRole("button", { name: "PDF", exact: true }).click();
+  await expect(page.locator(".pdf-page-open")).toHaveCount(3);
+  expect(await autosavedPdfAnnotationCounts(page)).toEqual([0, 0, 0]);
+});
+
+async function pasteSolidClassImage(page: Page, colour: string, size: number) {
+  const canvas = page.locator("canvas.excalidraw__canvas.interactive");
+  await canvas.click({ position: { x: 540, y: 390 } });
+  await canvas.evaluate(async (target, { colour, size }) => {
+    const image = document.createElement("canvas");
+    image.height = image.width = size;
+    const context = image.getContext("2d")!;
+    context.fillStyle = colour;
+    context.fillRect(0, 0, size, size);
+    const png = await new Promise<Blob>((resolve) => image.toBlob((blob) => resolve(blob!), "image/png"));
+    const transfer = new DataTransfer();
+    transfer.items.add(new File([png], "example.png", { type: "image/png" }));
+    target.dispatchEvent(new ClipboardEvent("paste", { clipboardData: transfer, bubbles: true, cancelable: true }));
+  }, { colour, size });
+}
+
+test.describe("high-DPI classroom workbooks", () => {
+  test.use({ deviceScaleFactor: 2 });
+
+  test("a graph on a 20-page PDF survives backup, class switching and reload", async ({ page }) => {
+    await chooseBlock(page, "B1");
+    await openTestPdf(page, 20);
+    const expected = [1, ...Array(19).fill(0)];
+    await page.getByTestId("topbar-math").click();
+    const math = page.getByRole("dialog", { name: "Math tools", exact: true });
+    await math.getByTestId("math-quick-function-plotter").click();
+    await math.getByRole("button", { name: "Insert", exact: true }).click();
+    await expect(math).toBeHidden();
+    await expect.poll(() => autosavedPdfAnnotationCounts(page)).toEqual(expected);
+    const download = page.waitForEvent("download");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    const archive = unzipSync(new Uint8Array(await downloadBytes(await download)));
+    const manifest = JSON.parse(strFromU8(archive["project.json"])) as BlockProject;
+    expect(manifest.pdfPageOrder).toHaveLength(20);
+    expect(manifest.scenes[manifest.pdfPageOrder[0]].elements).toContainEqual(
+      expect.objectContaining({ customData: expect.objectContaining({
+        classroomMathTool: expect.objectContaining({ kind: "function-plot" }),
+      }) }),
+    );
+    await chooseBlock(page, "B2");
+    await page.reload();
+    await expect(page.getByRole("textbox", { name: "Project title" })).toHaveValue("B2");
+    await chooseBlock(page, "B1");
+    await expect.poll(() => autosavedPdfAnnotationCounts(page)).toEqual(expected);
+    await expect(page.getByText("Saved locally", { exact: true })).toBeVisible();
+  });
+});
+
+test("PDF image capacity protects pending Undo, accepts identical pastes and refuses an unsavable graph", async ({ page }) => {
+  // On the 16M-pixel tier this workbook leaves room for one 1350px square
+  // picture, but not two different pictures or a full graph on top of one.
+  await page.evaluate(() => Object.defineProperty(navigator, "deviceMemory", { value: 2, configurable: true }));
+  await chooseBlock(page, "B1");
+  await openTestPdf(page, 15);
+  const count = async () => (await autosavedPdfAnnotationCounts(page))[0];
+  await pasteSolidClassImage(page, "#b22222", 1350);
+  await expect.poll(count).toBe(1);
+  const clear = await openPdfAnnotationClearDialog(page, 1);
+  await clear.getByRole("button", { name: "Clear 1 annotation", exact: true }).click();
+  const undo = page.locator(".pdf-annotation-clear-toast").getByRole("button", { name: "Undo" });
+  await expect(undo).toBeVisible();
+  await expect(page.getByTestId("scene-hydration-input-guard")).toHaveCount(0);
+  await pasteSolidClassImage(page, "#3056d8", 1350);
+  await expect(page.locator(".error-toast")).toContainText(/while Undo is available/);
+  await expect.poll(count).toBe(0);
+  await pasteSolidClassImage(page, "#b22222", 1350);
+  await expect(page.locator(".pdf-annotation-count")).toHaveText("1");
+  await undo.click();
+  await expect.poll(count).toBe(2);
+  await page.getByTestId("topbar-math").click();
+  const math = page.getByRole("dialog", { name: "Math tools", exact: true });
+  await math.getByTestId("math-quick-function-plotter").click();
+  await math.getByRole("button", { name: "Insert", exact: true }).click();
+  await expect(page.locator(".error-toast")).toContainText(/image change.*too large to save/);
+  await math.getByRole("button", { name: "Close math tools" }).click();
+  await expect(page.locator(".pdf-annotation-count")).toHaveText("2");
+  await expect(page.getByText("Save error", { exact: true })).toHaveCount(0);
+  await chooseBlock(page, "B2");
+  await chooseBlock(page, "B1");
+  await expect.poll(count).toBe(2);
+  await page.reload();
+  await expect(page.locator(".pdf-page-open")).toHaveCount(15);
+  expect(await count()).toBe(2);
+});
+
+test("re-pasting a deleted photo during Clear Undo checks the replacement as well", async ({ page }) => {
+  await page.evaluate(() => Object.defineProperty(navigator, "deviceMemory", { value: 2, configurable: true }));
+  await openTestPdf(page, 15);
+  await drawPdfRectangleAnnotation(page, { x: 310, y: 230 }, { x: 390, y: 290 });
+  const counts = page.locator(".pdf-annotation-count");
+  await expect(counts).toHaveText("1");
+  const clear = await openPdfAnnotationClearDialog(page, 1);
+  await clear.getByRole("button", { name: "Clear 1 annotation", exact: true }).click();
+  const undo = page.locator(".pdf-annotation-clear-toast").getByRole("button", { name: "Undo" });
+  await expect(undo).toBeVisible();
+  await expect(page.getByTestId("scene-hydration-input-guard")).toHaveCount(0);
+  await expect(counts).toHaveCount(0);
+  await pasteSolidClassImage(page, "#941e1e", 1350);
+  await expect(counts).toHaveText("1");
+  await page.locator(".editor-host .excalidraw").focus();
+  await page.keyboard.press("Backspace");
+  await expect(counts).toHaveCount(0);
+  await pasteSolidClassImage(page, "#008080", 1350);
+  await expect(counts).toHaveText("1");
+  await pasteSolidClassImage(page, "#941e1e", 1350);
+  await expect(page.locator(".error-toast")).toContainText(/image change.*too large to save/);
+  await expect(counts).toHaveText("1");
+  await undo.click();
+  await expect(counts).toHaveText("2");
+  await expect.poll(async () => (await autosavedPdfAnnotationCounts(page))[0]).toBe(2);
+  await expect(page.getByText("Saved locally", { exact: true })).toBeVisible();
+  await page.reload();
+  await page.getByRole("button", { name: "PDF", exact: true }).click();
+  await expect(counts).toHaveText("2");
+});
+
+test("cancelled Clear keeps native-deleted photos out of a full PDF and checks clock capacity", async ({ page }) => {
+  await page.evaluate(() => Object.defineProperty(navigator, "deviceMemory", { value: 2, configurable: true }));
+  await openTestPdf(page, 15);
+  const count = async () => (await autosavedPdfAnnotationCounts(page))[0];
+  await pasteSolidClassImage(page, "#941e1e", 1408);
+  await expect.poll(count).toBe(1);
+  await page.locator(".editor-host .excalidraw").focus();
+  await page.keyboard.press("Backspace");
+  await expect.poll(count).toBe(0);
+  await pasteSolidClassImage(page, "#008080", 1408);
+  await expect.poll(count).toBe(1);
+  const clear = await openPdfAnnotationClearDialog(page, 1);
+  await clear.getByRole("button", { name: "Cancel" }).click();
+  await expect(page.getByText("Saved locally", { exact: true })).toBeVisible();
+  const backup = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  const manifest = JSON.parse(strFromU8(unzipSync(new Uint8Array(await downloadBytes(await backup)))["project.json"]));
+  expect(Object.keys(manifest.scenes[manifest.pdfPageOrder[0]].files)).toHaveLength(2);
+  await page.getByTestId("topbar-math").click();
+  const panel = page.getByRole("dialog", { name: "Math tools", exact: true });
+  const experimental = panel.getByRole("switch", { name: "Experimental features" });
+  if (!await experimental.isChecked()) await experimental.check();
+  await panel.getByTestId("math-tool-classroom-tab").click();
+  await panel.getByTestId("math-tool-classroom-clock").click();
+  const clock = page.getByRole("dialog", { name: "Add Clock", exact: true });
+  await clock.getByRole("button", { name: "Add Clock", exact: true }).click();
+  await expect(page.locator(".error-toast")).toContainText(/image change.*too large to save/);
+  await expect(clock).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".pdf-annotation-count")).toHaveText("1");
+  await page.reload();
+  await page.getByRole("button", { name: "PDF", exact: true }).click();
+  await expect(page.locator(".pdf-page-open")).toHaveCount(15);
+  expect(await count()).toBe(1);
+});
+
 test("class blocks protect an annotated PDF in recovery history before replacing it", async ({ page }) => {
   await chooseBlock(page, "B1");
   await openTestPdf(page, 2);

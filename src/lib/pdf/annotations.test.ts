@@ -645,21 +645,31 @@ describe("PDF annotation clear undo", () => {
     };
     expect(() => undoPdfAnnotationClear(fileCollision, cleared.transaction, { now: 6_000 })).toThrow(/file collision/i);
 
-    const identicalFileCollision: ClassroomProject = {
+    const differentMime = { ...localFile("annotation-file", "annotation"), mimeType: "image/jpeg" };
+    fileCollision.scenes.one.files["annotation-file"] = differentMime;
+    expect(() => undoPdfAnnotationClear(fileCollision, cleared.transaction, { now: 6_000 })).toThrow(/file collision/i);
+  });
+
+  it("reuses the same pasted file after Clear and keeps both images in order", () => {
+    const { project, scene } = undoFixture();
+    const cleared = clearPdfAnnotations(project, "one", "page", { now: 5_000 });
+    const current = cleared.project.scenes.one;
+    const pastedFile = { ...localFile("annotation-file", "annotation"), created: 6_000, lastRetrieved: 6_123 };
+    const pastedImage = element("pasted", "image", { fileId: "annotation-file" });
+    const repasted: ClassroomProject = {
       ...cleared.project,
       scenes: {
         ...cleared.project.scenes,
         one: {
-          ...collisionScene,
-          files: {
-            ...collisionScene.files,
-            "annotation-file": localFile("annotation-file", "annotation"),
-          },
+          ...current,
+          elements: [...current.elements, pastedImage],
+          files: { ...current.files, "annotation-file": pastedFile },
         },
       },
     };
-    expect(() => undoPdfAnnotationClear(identicalFileCollision, cleared.transaction, { now: 6_000 }))
-      .toThrow(/file collision/i);
+    const restored = undoPdfAnnotationClear(repasted, cleared.transaction, { now: 6_500 }).project.scenes.one;
+    expect(restored.elements).toEqual([...scene.elements, pastedImage]);
+    expect(restored.files).toEqual({ ...scene.files, "annotation-file": pastedFile });
   });
 
   it("allows reorder and background revision changes but rejects stale project/page state atomically", () => {

@@ -8,6 +8,7 @@ export function useEditorToolbarBounds(editorHost: HTMLElement | null, enabled =
     top: number;
     bottom: number;
     editorLeft: number;
+    editorRight: number;
     toolbarRight: number;
     topInset: number;
     bottomInset: number;
@@ -52,6 +53,7 @@ export function useEditorToolbarBounds(editorHost: HTMLElement | null, enabled =
         top: Math.max(0, top),
         bottom: Math.min(viewportHeight, bottom),
         editorLeft: editor.left,
+        editorRight: editor.width ? Math.min(editor.right, viewportWidth) : viewportWidth,
         toolbarRight,
         topInset: top - editorTop,
         bottomInset: editorBottom - bottom,
@@ -60,7 +62,7 @@ export function useEditorToolbarBounds(editorHost: HTMLElement | null, enabled =
       };
       setBounds((current) => current
         && current.top === next.top && current.bottom === next.bottom
-        && current.editorLeft === editor.left && current.toolbarRight === toolbarRight
+        && current.editorLeft === editor.left && current.editorRight === next.editorRight && current.toolbarRight === toolbarRight
         && current.topInset === next.topInset && current.bottomInset === next.bottomInset
         && current.viewportWidth === viewportWidth && current.viewportHeight === viewportHeight
         ? current : next);

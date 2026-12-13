@@ -639,7 +639,13 @@ function restoreOnePage(
       throw new Error("The PDF annotation undo snapshot contains an invalid local file.");
     }
     const collision = hasOwn(canonical.files, fileId) ? canonical.files[fileId] : undefined;
-    if (collision) {
+    // Pasting the same picture again reuses its content ID. Keep the live
+    // file (including its new timestamps) only if both images can share it.
+    if (collision && (
+      collision.id !== fileId
+      || typeof file.mimeType !== "string" || !file.mimeType || collision.mimeType !== file.mimeType
+      || typeof file.dataURL !== "string" || !file.dataURL || collision.dataURL !== file.dataURL
+    )) {
       throw new Error(`PDF page “${current.name}” contains a local-file collision.`);
     }
   }
