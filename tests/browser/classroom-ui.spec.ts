@@ -4250,6 +4250,59 @@ test("rejects a spoofed PDF extension before rendering pages", async ({ page }) 
   await expect(page.locator("#pdf-page-rail")).toHaveCount(0);
 });
 
+for (const action of ["open", "insert"] as const) {
+  test("keeps the editor usable when PDF tools cannot load during " + action, async ({ page }) => {
+    if (action === "insert") await openTestPdf(page);
+    const title = page.getByRole("textbox", { name: "Project title" });
+    const savedKey = "patterdraw:autosave:project:v1";
+    await title.fill("Keep this lesson");
+    await expect.poll(async () => (
+      await keyvalValue<{ title: string }>(page, savedKey)
+    )?.title).toBe("Keep this lesson");
+    const pdfKeys = await autosavePdfKeys(page);
+    // Reject at module evaluation, including the lazy recovery dependency.
+    // Deliver a valid script so unexpected console or page errors still fail.
+    const interrupted: string[] = [];
+    const interrupt = async (module: string) => {
+      await page.route("**/src/lib/pdf/" + module + ".ts*", async (route) => {
+        interrupted.push(module);
+        await route.fulfill({
+          contentType: "application/javascript",
+          body: 'throw new TypeError("PDF test module unavailable");',
+        });
+      });
+    };
+    const target = action === "open" ? "import-pdf" : "batch-import";
+    await interrupt(target);
+    await interrupt("import-compatibility");
+    const file = {
+      name: "unavailable.pdf", mimeType: "application/pdf",
+      buffer: Buffer.from(await labelledPdfBytes(["Do not insert"])),
+    };
+    const insert = page.getByRole("dialog", { name: "Insert PDF pages" });
+    if (action === "open") {
+      await page.getByLabel("Open project file").setInputFiles(file);
+    } else {
+      await page.getByRole("button", { name: "Add page", exact: true }).click();
+      await page.getByRole("menuitem", { name: /Insert PDF pages/ }).click();
+      await page.getByLabel("Select PDFs to insert").setInputFiles(file);
+      await insert.getByRole("button", { name: "Insert 1 page", exact: true }).click();
+    }
+    await expect(page.getByRole("alert")).toContainText("Save a backup before reloading", { timeout: 20_000 });
+    expect(interrupted).toContain(target);
+    await expect(page.getByTestId("patterdraw-fatal-screen")).toHaveCount(0);
+    if (action === "insert") await insert.getByRole("button", { name: "Cancel", exact: true }).click();
+    await expect(page.locator(".busy-overlay")).toHaveCount(0);
+    await expect(title).toHaveValue("Keep this lesson");
+    await expect(page.locator("#pdf-page-rail .pdf-page-item")).toHaveCount(action === "insert" ? 1 : 0);
+    await title.fill("Still editable");
+    await expect.poll(async () => (
+      await keyvalValue<{ title: string }>(page, savedKey)
+    )?.title).toBe("Still editable");
+    expect(await autosavePdfKeys(page)).toEqual(pdfKeys);
+  });
+}
+
 test("cancels an in-progress PDF import without committing partial pages", async ({ page }) => {
   const document = await PDFDocument.create();
   for (let index = 0; index < 3; index += 1) document.addPage([612, 792]);
@@ -4414,12 +4467,13 @@ test("keeps a direct PDF import atomic when another tab wins the autosave CAS", 
     sequence: number;
   }>(page, "patterdraw:autosave:revision:v1");
   if (!before || !revision) throw new Error("The baseline autosave revision was unavailable.");
-  await setKeyvalValue(page, "patterdraw:autosave:revision:v1", {
+  const winningRevision = {
     ...revision,
     revision: "external-tab-revision",
     writerId: "external-tab-writer",
     sequence: revision.sequence + 1,
-  });
+  };
+  await setKeyvalValue(page, "patterdraw:autosave:revision:v1", winningRevision);
 
   const document = await PDFDocument.create();
   document.addPage([612, 792]);
@@ -4433,6 +4487,11 @@ test("keeps a direct PDF import atomic when another tab wins the autosave CAS", 
   await expect(recoveryNotice).toContainText("Another tab saved a newer autosave", {
     timeout: DEVELOPMENT_EDITOR_MOUNT_TIMEOUT,
   });
+  await expect(recoveryNotice.getByRole("button", { name: "Download this board" })).toBeVisible();
+  await expect(page.getByText("Saved locally", { exact: true })).toHaveCount(0);
+  await expect(page.locator(".error-toast")).toHaveCount(0);
+  expect(await keyvalValue(page, "patterdraw:autosave:revision:v1")).toEqual(winningRevision);
+  expect(await autosavePdfKeys(page)).toEqual([]);
   await expect(page.locator(".app-shell")).toHaveClass(/is-board-mode/);
   await expect(page.locator("#pdf-page-rail")).toHaveCount(0);
   const after = await keyvalValue<{
@@ -4444,6 +4503,59 @@ test("keeps a direct PDF import atomic when another tab wins the autosave CAS", 
   expect(after?.pdfDocuments).toEqual(before.pdfDocuments);
   expect(after?.pdfPageOrder ?? []).toEqual(before.pdfPageOrder ?? []);
 });
+
+for (const action of ["Blank page", "Insert PDF pages"] as const) {
+  test("pauses autosave when another tab saves during " + action, async ({ page, context }) => {
+    test.setTimeout(90_000);
+    await openTestPdf(page);
+    await expect(page.getByText("Saved locally", { exact: true })).toBeVisible();
+    const second = await context.newPage();
+    try {
+      await second.goto(page.url());
+      await expect(second.getByText("Saved locally", { exact: true })).toBeVisible();
+      await installAutosaveMutationLockGate(page);
+      await page.getByRole("button", { name: "Add page", exact: true }).click();
+      await page.getByRole("menuitem", { name: new RegExp(action) }).click();
+      const insert = page.getByRole("dialog", { name: "Insert PDF pages" });
+      if (action === "Insert PDF pages") {
+        await page.getByLabel("Select PDFs to insert").setInputFiles({
+          name: "other.pdf", mimeType: "application/pdf",
+          buffer: Buffer.from(await labelledPdfBytes(["New handout"])),
+        });
+        await insert.getByRole("button", { name: "Insert 1 page", exact: true }).click();
+      }
+      await expect.poll(() => autosaveMutationLockRequestCount(page)).toBe(1);
+      const savedKey = "patterdraw:autosave:project:v1";
+      const revisionKey = "patterdraw:autosave:revision:v1";
+      await second.getByRole("textbox", { name: "Project title" }).fill("Newer copy in another tab");
+      await expect.poll(async () => (
+        await keyvalValue<{ title: string }>(second, savedKey)
+      )?.title).toBe("Newer copy in another tab");
+      await expect(second.getByText("Saved locally", { exact: true })).toBeVisible();
+      const winner = await keyvalValue(second, savedKey);
+      const revision = await keyvalValue(second, revisionKey);
+      const pdfKeys = await autosavePdfKeys(second);
+      expect(pdfKeys).toHaveLength(1);
+      await releaseAutosaveMutationLockGate(page);
+      const notice = page.getByRole("alert", { name: "Autosave is paused" });
+      await expect(notice).toContainText("Another tab saved a newer autosave");
+      await expect(insert).toHaveCount(0);
+      await expect(page.locator(".busy-overlay, .error-toast")).toHaveCount(0);
+      await expect(page.locator("#pdf-page-rail .pdf-page-item")).toHaveCount(1);
+      await expect(notice.getByRole("button", { name: "Download this board" })).toBeVisible();
+      await page.getByRole("textbox", { name: "Project title" }).fill("Local draft");
+      await page.evaluate(() => window.dispatchEvent(new Event("pagehide")));
+      await expect(notice).toBeVisible();
+      expect(await keyvalValue(page, savedKey)).toEqual(winner);
+      expect(await keyvalValue(page, revisionKey)).toEqual(revision);
+      expect(await autosavePdfKeys(page)).toEqual(pdfKeys);
+      expect(await autosaveMutationLockRequestCount(page)).toBe(1);
+    } finally {
+      await releaseAutosaveMutationLockGate(page);
+      await second.close();
+    }
+  });
+}
 
 test("does not publish a PDF candidate superseded before its durable commit", async ({ page }) => {
   test.setTimeout(90_000);

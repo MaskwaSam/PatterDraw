@@ -1404,6 +1404,11 @@ function clipboardCaptureToast(result: ClipboardWriteResult): string {
   return "Screenshot saved, but it could not be copied. Use Copy in the Screenshot Library to retry.";
 }
 
+function unavailableFileRecoveryMessage(error: unknown): string {
+  const detail = error instanceof Error ? error.message : String(error);
+  return `${detail} File recovery tools could not load. Save a backup before reloading PatterDraw online.`;
+}
+
 function autosaveFailureMessage(error: unknown): string {
   const detail = error instanceof Error ? error.message : String(error);
   if (/persisted images? (?:are|is) too large|complete project is too large/i.test(detail)) {
@@ -4539,6 +4544,20 @@ export default function App() {
     }
   }, [recordActiveProjectContentSize]);
 
+  const pauseAutosaveForConflict = useCallback((error: AutosaveConflictError) => {
+    // Both ordinary saves and atomic PDF commits can be the first write to
+    // discover that another tab has saved. Keep the live board available for
+    // download and require explicit recovery before any automatic retry.
+    autosaveSuspendedRef.current = true;
+    autosaveSuspensionGenerationRef.current = null;
+    autosaveNeedsUnloadWarningRef.current = true;
+    setSaveStatus("error");
+    setAutosaveRecoveryKind("conflict");
+    setAutosaveRecoveryDetail(error.message);
+    setAutosaveWarning(null);
+    setErrorMessage(null);
+  }, []);
+
   const flushAutosave = useCallback((urgent = false, queueBehindActive = false) => {
     if (autosaveSuspendedRef.current) return;
     if (urgent) autosaveUrgentRef.current = true;
@@ -4664,24 +4683,16 @@ export default function App() {
         autosaveExitFlushSnapshotRef.current = null;
         autosaveExitFlushQueuedRef.current = false;
         autosaveDirtyRef.current = true;
-        autosaveNeedsUnloadWarningRef.current = true;
-        setSaveStatus("error");
         if (error instanceof AutosaveConflictError) {
-          // Preserve this tab's board without retrying over a newer revision.
-          // The explicit recovery action below is the only path that may
-          // intentionally replace another tab's saved work.
-          autosaveSuspendedRef.current = true;
-          autosaveSuspensionGenerationRef.current = null;
-          setAutosaveRecoveryKind("conflict");
-          setAutosaveRecoveryDetail(error.message);
-          setAutosaveWarning(null);
-          setErrorMessage(null);
+          pauseAutosaveForConflict(error);
         } else {
+          autosaveNeedsUnloadWarningRef.current = true;
+          setSaveStatus("error");
           reportAutosaveFailure(error);
         }
       },
     );
-  }, [recordMeasuredAutosave, reportAutosaveFailure]);
+  }, [pauseAutosaveForConflict, recordMeasuredAutosave, reportAutosaveFailure]);
 
   const persistPdfCandidateBeforePublication = useCallback(async (
     candidateProject: ClassroomProject,
@@ -4707,7 +4718,10 @@ export default function App() {
     try {
       await autosaveQueueRef.current;
     } catch (error) {
-      if (error instanceof AutosaveConflictError && !options.forceOverwrite) throw error;
+      if (error instanceof AutosaveConflictError && !options.forceOverwrite) {
+        if (!options.signal?.aborted) pauseAutosaveForConflict(error);
+        throw error;
+      }
       // A prior storage failure does not make this candidate unsafe to try;
       // its own atomic transaction below is the authoritative capacity test.
     }
@@ -4773,6 +4787,12 @@ export default function App() {
         autosaveSavingRef.current = previous.saving;
       }
       autosaveSuspendedRef.current = previous.suspended;
+      if (error instanceof AutosaveConflictError && !options.signal?.aborted) {
+        pauseAutosaveForConflict(error);
+        // The caller still needs to restore any alarms it cancelled before
+        // the transaction. The recovery banner already explains the conflict.
+        throw error;
+      }
       if (!previous.suspended && (previous.dirty || liveBaseChanged)) {
         autosaveTimerRef.current = window.setTimeout(
           () => flushAutosave(previous.urgent || liveBaseChanged),
@@ -4823,7 +4843,7 @@ export default function App() {
     options.publish();
     recordActiveProjectContentSize(candidateProject.id, contentSize.totalBytes);
     return contentSize;
-  }, [flushAutosave, recordActiveProjectContentSize]);
+  }, [flushAutosave, pauseAutosaveForConflict, recordActiveProjectContentSize]);
 
   const pausePublishedClassroomAlarmIdentities = useCallback((
     identities: readonly ClassroomAlarmIdentity[],
@@ -7636,9 +7656,17 @@ export default function App() {
             return;
           }
         }
+        if (!isCurrentOperation() || error instanceof AutosaveConflictError) return;
+        // The same interruption that stopped the import can also make its
+        // recovery module unavailable. Do not lose the live editor to a
+        // second, unhandled module rejection inside this error handler.
+        const recoveryTools = await import("./lib/pdf/import-compatibility").catch(() => null);
         if (!isCurrentOperation()) return;
-        const { getPdfImportRecovery } = await import("./lib/pdf/import-compatibility");
-        if (!isCurrentOperation()) return;
+        if (!recoveryTools) {
+          setErrorMessage(unavailableFileRecoveryMessage(error));
+          return;
+        }
+        const { getPdfImportRecovery } = recoveryTools;
         if (compatibilityAttempt) {
           // Keep the original one-shot recovery decision available when a
           // teacher picks the wrong conversion (wrong page count, identical
@@ -14098,7 +14126,7 @@ export default function App() {
         signal: operation.signal,
       });
     } catch (error) {
-      if (isCurrentOperation() && !isAbortLikeError(error)) {
+      if (isCurrentOperation() && !isAbortLikeError(error) && !(error instanceof AutosaveConflictError)) {
         setErrorMessage(error instanceof Error ? error.message : String(error));
       }
     } finally {
@@ -14418,11 +14446,22 @@ export default function App() {
       });
     } catch (error) {
       if (isCurrentOperation() && !isAbortLikeError(error)) {
-        const [{ PdfBatchImportSelectionError }, { getPdfImportRecovery }] = await Promise.all([
+        if (error instanceof AutosaveConflictError) {
+          // A modal selection dialog would cover the recovery actions.
+          setPendingPdfInsert(null);
+          setPdfInsertProgress(null);
+          return;
+        }
+        const recoveryTools = await Promise.all([
           import("./lib/pdf/batch-import"),
           import("./lib/pdf/import-compatibility"),
-        ]);
+        ]).catch(() => null);
         if (!isCurrentOperation()) return;
+        if (!recoveryTools) {
+          setErrorMessage(unavailableFileRecoveryMessage(error));
+          return;
+        }
+        const [{ PdfBatchImportSelectionError }, { getPdfImportRecovery }] = recoveryTools;
         const batchFailure = error instanceof PdfBatchImportSelectionError
           ? error
           : null;
