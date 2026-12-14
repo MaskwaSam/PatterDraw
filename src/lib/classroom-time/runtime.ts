@@ -6,8 +6,10 @@ import type {
   ClassroomTimerRuntimeV1,
 } from "./types";
 import {
+  classroomRuntimeGenerationCreatedAtMs,
   parseClassroomPomodoroSettings,
   pomodoroPhaseDurationMs,
+  withoutClassroomRuntimeGeneration,
 } from "./types";
 import { MAX_TIMER_DURATION_MS, MIN_TIMER_DURATION_MS } from "./constants";
 
@@ -55,6 +57,18 @@ function safeDeadline(nowMs: number, remainingMs: number): number {
   return deadlineMs;
 }
 
+/**
+ * Carries the generation of a running runtime into its completed record. A
+ * legacy running runtime contributes the start its alarm descriptor already
+ * used (`deadlineMs - remainingMs`), so completion never invents a new one.
+ */
+function completedGeneration(
+  runtime: ClassroomTimerRuntimeV1 | ClassroomPomodoroRuntimeV1,
+): { generationCreatedAtMs?: number } {
+  const createdAtMs = classroomRuntimeGenerationCreatedAtMs(runtime);
+  return createdAtMs === null ? {} : { generationCreatedAtMs: createdAtMs };
+}
+
 export function snapshotTimerRuntime(
   runtime: ClassroomTimerRuntimeV1,
   durationMs: number,
@@ -85,7 +99,14 @@ export function startTimerRuntime(
   const remainingMs = runtime.status === "completed" || runtime.remainingMs <= 0
     ? durationMs
     : runtime.remainingMs;
-  return { status: "running", remainingMs, deadlineMs: safeDeadline(nowMs, remainingMs), completedAtMs: null };
+  // The generation start is encoded exactly as `deadlineMs - remainingMs`
+  // (here `nowMs`), keeping the persisted runtime in the strict V1 shape.
+  return {
+    status: "running",
+    remainingMs,
+    deadlineMs: safeDeadline(nowMs, remainingMs),
+    completedAtMs: null,
+  };
 }
 
 export function pauseTimerRuntime(
@@ -98,7 +119,13 @@ export function pauseTimerRuntime(
   if (runtime.status !== "running") return runtime;
   const snapshot = snapshotTimerRuntime(runtime, durationMs, nowMs);
   return snapshot.remainingMs === 0
-    ? { status: "completed", remainingMs: 0, deadlineMs: null, completedAtMs: runtime.deadlineMs ?? nowMs }
+    ? {
+      status: "completed",
+      remainingMs: 0,
+      deadlineMs: null,
+      completedAtMs: runtime.deadlineMs ?? nowMs,
+      ...completedGeneration(runtime),
+    }
     : { status: "paused", remainingMs: snapshot.remainingMs, deadlineMs: null, completedAtMs: null };
 }
 
@@ -109,7 +136,13 @@ export function completeTimerRuntime(
 ): ClassroomTimerRuntimeV1 {
   const snapshot = snapshotTimerRuntime(runtime, durationMs, nowMs);
   return snapshot.expired
-    ? { status: "completed", remainingMs: 0, deadlineMs: null, completedAtMs: runtime.deadlineMs ?? nowMs }
+    ? {
+      status: "completed",
+      remainingMs: 0,
+      deadlineMs: null,
+      completedAtMs: runtime.deadlineMs ?? nowMs,
+      ...completedGeneration(runtime),
+    }
     : runtime;
 }
 
@@ -138,7 +171,13 @@ export function startPomodoroRuntime(
   if (runtime.status === "running") return runtime;
   const duration = pomodoroPhaseDurationMs(settings, runtime.phase);
   const remainingMs = runtime.status === "completed" || runtime.remainingMs <= 0 ? duration : runtime.remainingMs;
-  return { ...runtime, status: "running", remainingMs, deadlineMs: safeDeadline(nowMs, remainingMs), completedAtMs: null };
+  return {
+    ...withoutClassroomRuntimeGeneration(runtime),
+    status: "running",
+    remainingMs,
+    deadlineMs: safeDeadline(nowMs, remainingMs),
+    completedAtMs: null,
+  };
 }
 
 export function pausePomodoroRuntime(
@@ -153,7 +192,7 @@ export function pausePomodoroRuntime(
     const advanced = advancePomodoroRuntime(runtime, settings, nowMs).runtime;
     if (advanced.status !== "running" || advanced.deadlineMs === null) return advanced;
     return {
-      ...advanced,
+      ...withoutClassroomRuntimeGeneration(advanced),
       status: "paused",
       remainingMs: advanced.deadlineMs - nowMs,
       deadlineMs: null,
@@ -161,9 +200,17 @@ export function pausePomodoroRuntime(
     };
   }
   const snapshot = snapshotPomodoroRuntime(runtime, settings, nowMs);
+  const rest = withoutClassroomRuntimeGeneration(runtime);
   return snapshot.remainingMs === 0
-    ? { ...runtime, status: "completed", remainingMs: 0, deadlineMs: null, completedAtMs: runtime.deadlineMs ?? nowMs }
-    : { ...runtime, status: "paused", remainingMs: snapshot.remainingMs, deadlineMs: null, completedAtMs: null };
+    ? {
+      ...rest,
+      status: "completed",
+      remainingMs: 0,
+      deadlineMs: null,
+      completedAtMs: runtime.deadlineMs ?? nowMs,
+      ...completedGeneration(runtime),
+    }
+    : { ...rest, status: "paused", remainingMs: snapshot.remainingMs, deadlineMs: null, completedAtMs: null };
 }
 
 function nextPomodoroPhase(
@@ -224,6 +271,9 @@ export function advancePomodoroRuntime(
       };
     }
     phase = nextPhase;
+    // An automatically started phase begins exactly at the prior deadline,
+    // not at a late wake-up. Its remainder is the full phase so the encoded
+    // generation start (`deadlineMs - remainingMs`) is that prior deadline.
     deadlineMs = safeDeadline(deadlineMs, nextDurationMs);
     if (nowMs < deadlineMs) {
       return {
@@ -232,7 +282,7 @@ export function advancePomodoroRuntime(
           status: "running",
           phase,
           completedFocusSessions,
-          remainingMs: deadlineMs - nowMs,
+          remainingMs: nextDurationMs,
           deadlineMs,
           completedAtMs: null,
         },
@@ -248,7 +298,7 @@ export function advancePomodoroRuntime(
       completedFocusSessions,
       remainingMs: pomodoroPhaseDurationMs(settings, phase),
       deadlineMs: null,
-      completedAtMs: nowMs,
+      completedAtMs: null,
     },
   };
 }

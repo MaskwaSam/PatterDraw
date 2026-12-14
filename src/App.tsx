@@ -1,3 +1,4 @@
+import { isWritableElement } from "@excalidraw/common";
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ClipboardEvent as ReactClipboardEvent, type DragEvent as ReactDragEvent, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
 import {
   CaptureUpdateAction,
@@ -6,6 +7,7 @@ import {
   Excalidraw,
   getDataURL,
   getCommonBounds,
+  getTextFromElements,
   newElementWith,
   sceneCoordsToViewportCoords,
   serializeAsJSON,
@@ -132,7 +134,9 @@ import {
   autosaveManifestHash,
   autosaveManifestsMatch,
   loadAutosave,
+  observedAutosaveBase,
   saveAutosave,
+  subscribeToAutosaveCommits,
   type UnreadableAutosaveTarget,
 } from "./lib/persistence";
 import {
@@ -381,7 +385,9 @@ import {
   advanceExpiredClassroomTimeWidget,
   applyClassroomAlarmCancellationAuthority,
   applyClassroomTimeControl,
-  cancelClassroomAlarmIdentitiesWithReceipt,
+  cancelExpectedClassroomAlarmGenerationsWithReceipt,
+  classroomAlarmBrowserStorageAvailability,
+  classroomAlarmTransactionReceiptHasPendingAuthority,
   classroomTimePreferencePatchForMetadata,
   classroomTimeRenderContext,
   claimAndMarkDueClassroomAlarmJobs,
@@ -421,6 +427,7 @@ import {
   upsertClassroomCalendarEvent,
   type ClassroomAlarmJobV1,
   type ClassroomAlarmIdentity,
+  type ClassroomAlarmCompletedGenerationExpectation,
   type ClassroomAlarmCancellationReceiptV1,
   type ClassroomAlarmStorage,
   type ClassroomAlarmTone,
@@ -438,7 +445,9 @@ import {
 } from "./lib/classroom-time";
 import {
   MAX_CLASSROOM_TIME_WIDGETS,
+  canonicalizeClassroomTimeWidgetsForClipboard,
   canonicalizeClassroomTimeWidgetsForPersistence,
+  classroomTimeWidgetAnchorCustomData,
   classroomTimeWidgetMetadata,
   classroomTimeWidgetOwnerId,
   classroomTimeWidgetRole,
@@ -451,6 +460,18 @@ import {
   ungroupClassroomTimeWidget,
   type ClassroomTimeRenderContext,
 } from "./lib/classroom-time/scene";
+import {
+  browserUnsavedAlarmGenerationStorage,
+  createUnsavedAlarmGenerationMarker,
+  ensureUnsavedAlarmGenerationTabLock,
+  projectUnsavedAlarmGenerationMetadata,
+  readUnsavedAlarmGenerationMarkers,
+  recordUnsavedAlarmGenerationMarker,
+  recoverUnsavedAlarmGenerationsAtStartup,
+  unsavedAlarmGenerationMarkersAfterCommit,
+  writeUnsavedAlarmGenerationMarkers,
+  type UnsavedAlarmGenerationJob,
+} from "./lib/classroom-time/unsaved-generation";
 import { createUnitCircleMathJaxAsset } from "./lib/math-tools/unit-circle-latex";
 import {
   activatePresentationInk,
@@ -1460,6 +1481,13 @@ function autosaveSnapshotsMatch(
   return snapshot?.project === project && snapshot.pdfBytes === pdfBytes;
 }
 
+class ObsoleteQueuedClassroomAlarmAutosaveError extends Error {
+  constructor() {
+    super("A newer local classroom timer snapshot replaced this queued autosave.");
+    this.name = "ObsoleteQueuedClassroomAlarmAutosaveError";
+  }
+}
+
 function latexSourceForElement(element: ExcalidrawElement | undefined): string | null {
   if (!element || element.type !== "image" || !element.customData) return null;
   const latex = (element.customData as Record<string, unknown>).classroomLatex;
@@ -1934,10 +1962,7 @@ function replaceClassroomTimeMetadata(
   metadata: ClassroomTimeWidgetMetadataV1,
 ): ExcalidrawElement {
   return newElementWith(element, {
-    customData: {
-      ...(element.customData || {}),
-      classroomTimeWidget: metadata,
-    },
+    customData: classroomTimeWidgetAnchorCustomData(element, metadata),
   });
 }
 
@@ -2270,6 +2295,99 @@ function classroomTimeOwnerIds(project: ClassroomProject): ReadonlySet<string> {
   return ownerIds;
 }
 
+function projectHasClassroomAlarmIdentity(project: ClassroomProject): boolean {
+  for (const scene of Object.values(project.scenes)) {
+    for (const element of scene.elements as unknown as readonly ExcalidrawElement[]) {
+      if (element.isDeleted) continue;
+      const metadata = classroomTimeWidgetMetadata(element);
+      if (!metadata) continue;
+      if (metadata.kind === "timer" || metadata.kind === "pomodoro") return true;
+      if (metadata.kind === "dashboard" && (metadata.panels.timer || metadata.panels.pomodoro)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function completedClassroomTimeAlarmGenerationsForElements(
+  projectId: string,
+  elements: readonly ExcalidrawElement[],
+  now = Date.now(),
+): readonly ClassroomAlarmCompletedGenerationExpectation[] {
+  const generations = new Map<string, ClassroomAlarmCompletedGenerationExpectation>();
+  const collect = (
+    metadata: ClassroomTimeWidgetMetadataV1,
+    target: "timer" | "pomodoro",
+    runtime: {
+      status: string;
+      remainingMs: number;
+      deadlineMs: number | null;
+      completedAtMs: number | null;
+      generationCreatedAtMs?: number | null;
+    },
+  ) => {
+    if (
+      (metadata.kind !== "timer" && metadata.kind !== "pomodoro" && metadata.kind !== "dashboard")
+      || !metadata.alarm.enabled
+    ) return;
+    const deadlineMs = runtime.status === "completed"
+      ? runtime.completedAtMs
+      : runtime.status === "running" && runtime.deadlineMs !== null && runtime.deadlineMs <= now
+        ? runtime.deadlineMs
+        : null;
+    if (deadlineMs === null) return;
+    const createdAtMs = runtime.status === "completed"
+      ? runtime.generationCreatedAtMs
+      : runtime.generationCreatedAtMs ?? Math.max(0, deadlineMs - runtime.remainingMs);
+    // Legacy completed runtimes did not persist the generation start. Treat
+    // them as unproven absence so the locked registry validator fails closed
+    // if any generation currently occupies the identity.
+    if (createdAtMs === null || createdAtMs === undefined) return;
+    const generation = {
+      sourceProjectId: projectId,
+      ownerId: metadata.ownerId,
+      target,
+      createdAtMs,
+      deadlineMs,
+    } as const;
+    const key = classroomAlarmIdentityKey(generation);
+    const existing = generations.get(key);
+    if (existing && (
+      existing.createdAtMs !== generation.createdAtMs
+      || existing.deadlineMs !== generation.deadlineMs
+    )) {
+      throw new Error("A project contains conflicting completed classroom alarm generations.");
+    }
+    generations.set(key, generation);
+  };
+  for (const element of elements) {
+    if (element.isDeleted) continue;
+    const metadata = classroomTimeWidgetMetadata(element);
+    if (!metadata) continue;
+    if (metadata.kind === "timer") collect(metadata, "timer", metadata.runtime);
+    else if (metadata.kind === "pomodoro") collect(metadata, "pomodoro", metadata.runtime);
+    else if (metadata.kind === "dashboard") {
+      if (metadata.panels.timer) collect(metadata, "timer", metadata.timerRuntime);
+      if (metadata.panels.pomodoro) collect(metadata, "pomodoro", metadata.pomodoroRuntime);
+    }
+  }
+  return [...generations.values()];
+}
+
+function projectCompletedClassroomTimeAlarmGenerations(
+  project: ClassroomProject,
+  now = Date.now(),
+): readonly ClassroomAlarmCompletedGenerationExpectation[] {
+  return Object.values(project.scenes).flatMap((scene) => (
+    completedClassroomTimeAlarmGenerationsForElements(
+      project.id,
+      scene.elements as unknown as readonly ExcalidrawElement[],
+      now,
+    )
+  ));
+}
+
 export function removedClassroomTimeAlarmIdentities(
   previous: ClassroomProject,
   next: ClassroomProject,
@@ -2284,10 +2402,194 @@ export function removedClassroomTimeAlarmIdentities(
     ]));
 }
 
-export function replacedClassroomTimeAlarmIdentities(
+// Image export includes geometric frame overlaps even without a frameId.
+function imageExportOwnerIds(elements: readonly ExcalidrawElement[]): ReadonlySet<string> {
+  return new Set(elements.flatMap((element) => {
+    const ownerId = !element.isDeleted && classroomTimeWidgetOwnerId(element);
+    return ownerId ? [ownerId] : [];
+  }));
+}
+
+export function effectiveClassroomTimeClipboardOwnerIds(
+  elements: readonly ExcalidrawElement[],
+  selection: Pick<AppState, "selectedElementIds" | "selectedGroupIds">,
+): ReadonlySet<string> {
+  const selectedIds = new Set(Object.keys(selection.selectedElementIds).filter((id) => (
+    selection.selectedElementIds[id]
+  )));
+  const selectedGroupIds = new Set(Object.keys(selection.selectedGroupIds).filter((id) => (
+    selection.selectedGroupIds[id]
+  )));
+  const selectedFrameIds = new Set(elements.flatMap((element) => (
+    selectedIds.has(element.id) && (element.type === "frame" || element.type === "magicframe")
+      ? [element.id]
+      : []
+  )));
+  // Match Excalidraw's effective Copy selection, including nested frame
+  // descendants, rather than only the IDs painted as explicitly selected.
+  let expanded = true;
+  while (expanded) {
+    expanded = false;
+    for (const element of elements) {
+      if (!element.frameId || !selectedFrameIds.has(element.frameId)) continue;
+      if ((element.type === "frame" || element.type === "magicframe")
+        && !selectedFrameIds.has(element.id)) {
+        selectedFrameIds.add(element.id);
+        expanded = true;
+      }
+    }
+  }
+  return new Set(elements.flatMap((element) => {
+    const effectivelySelected = selectedIds.has(element.id)
+      || (!!element.frameId && selectedFrameIds.has(element.frameId))
+      || element.groupIds.some((groupId) => selectedGroupIds.has(groupId));
+    if (!effectivelySelected) return [];
+    const ownerId = classroomTimeWidgetOwnerId(element);
+    return ownerId ? [ownerId] : [];
+  }));
+}
+
+function exactAlarmJobsForDescriptors(
+  descriptors: readonly ClassroomTimeAlarmDescriptor[],
+): readonly ClassroomAlarmJobV1[] {
+  const byIdentity = new Map<string, ClassroomAlarmJobV1>();
+  for (const descriptor of descriptors) {
+    const job = classroomAlarmJobFromDescriptor(descriptor);
+    const key = classroomAlarmIdentityKey(job);
+    const existing = byIdentity.get(key);
+    if (existing && !classroomAlarmJobMatchesDescriptor(existing, descriptor)) {
+      throw new Error("A project contains conflicting classroom alarm generations.");
+    }
+    byIdentity.set(key, job);
+  }
+  return [...byIdentity.values()];
+}
+
+export function removedClassroomTimeAlarmJobs(
+  previous: ClassroomProject,
+  next: ClassroomProject,
+): readonly ClassroomAlarmJobV1[] {
+  if (previous.id !== next.id) return [];
+  const retainedOwners = classroomTimeOwnerIds(next);
+  return exactAlarmJobsForDescriptors(
+    projectClassroomTimeAlarmDescriptors(previous).filter((descriptor) => (
+      !retainedOwners.has(descriptor.ownerId)
+    )),
+  );
+}
+
+export interface ClassroomAlarmCancellationExpectation {
+  jobs: readonly ClassroomAlarmJobV1[];
+  completedGenerations: readonly ClassroomAlarmCompletedGenerationExpectation[];
+  absentIdentities: readonly ClassroomAlarmIdentity[];
+}
+
+export function classroomAlarmCancellationExpectation(
+  descriptors: readonly ClassroomTimeAlarmDescriptor[],
+  requestedIdentities: readonly ClassroomAlarmIdentity[],
+  completedGenerations: readonly ClassroomAlarmCompletedGenerationExpectation[] = [],
+  now = Date.now(),
+): ClassroomAlarmCancellationExpectation {
+  const identities = [...new Map(requestedIdentities.map((identity) => [
+    classroomAlarmIdentityKey(identity),
+    identity,
+  ])).values()];
+  const requestedKeys = new Set(identities.map(classroomAlarmIdentityKey));
+  const completedByIdentity = new Map<string, ClassroomAlarmCompletedGenerationExpectation>();
+  const rememberCompleted = (generation: ClassroomAlarmCompletedGenerationExpectation) => {
+    const key = classroomAlarmIdentityKey(generation);
+    if (!requestedKeys.has(key)) return;
+    const existing = completedByIdentity.get(key);
+    if (existing && (
+      existing.createdAtMs !== generation.createdAtMs
+      || existing.deadlineMs !== generation.deadlineMs
+    )) {
+      throw new Error("A project contains conflicting completed classroom alarm generations.");
+    }
+    completedByIdentity.set(key, generation);
+  };
+  for (const generation of completedGenerations) rememberCompleted(generation);
+  for (const descriptor of descriptors) {
+    if (descriptor.deadlineMs <= now) rememberCompleted({
+      sourceProjectId: descriptor.sourceProjectId,
+      ownerId: descriptor.ownerId,
+      target: descriptor.target,
+      createdAtMs: descriptor.createdAtMs,
+      deadlineMs: descriptor.deadlineMs,
+    });
+  }
+  const jobs = exactAlarmJobsForDescriptors(descriptors.filter((descriptor) => {
+    const key = classroomAlarmIdentityKey(descriptor);
+    return requestedKeys.has(key) && !completedByIdentity.has(key);
+  }));
+  const jobKeys = new Set(jobs.map(classroomAlarmIdentityKey));
+  const exactCompletedGenerations = [...completedByIdentity.values()];
+  const completedKeys = new Set(exactCompletedGenerations.map(classroomAlarmIdentityKey));
+  return {
+    jobs,
+    completedGenerations: exactCompletedGenerations,
+    absentIdentities: identities.filter((identity) => (
+      !jobKeys.has(classroomAlarmIdentityKey(identity))
+      && !completedKeys.has(classroomAlarmIdentityKey(identity))
+    )),
+  };
+}
+
+export function customizedClassroomAlarmCancellationExpectation(
+  projectId: string,
+  anchor: ExcalidrawElement,
+  next: ClassroomTimeWidgetMetadataV1,
+  now = Date.now(),
+): ClassroomAlarmCancellationExpectation {
+  const previous = classroomTimeWidgetMetadata(anchor);
+  const oldDescriptors = activeClassroomTimeAlarmDescriptors(projectId, [anchor]);
+  const retained = activeClassroomTimeAlarmDescriptors(projectId, [replaceClassroomTimeMetadata(anchor, next)]);
+  const cancelled = oldDescriptors.filter((descriptor) => !retained.some((candidate) => (
+    candidate.id === descriptor.id
+    && classroomAlarmJobMatchesDescriptor(classroomAlarmJobFromDescriptor(descriptor), candidate)
+  )));
+  const identities: ClassroomAlarmIdentity[] = cancelled.map(({ sourceProjectId, ownerId, target }) => ({
+    sourceProjectId, ownerId, target,
+  }));
+  // Completed repeats no longer have running descriptors. Include the old
+  // generation only when this edit retires its alarm or its runtime.
+  const runtimeFor = (metadata: ClassroomTimeWidgetMetadataV1, target: "timer" | "pomodoro") => {
+    if (metadata.kind === target) return metadata.runtime;
+    if (metadata.kind !== "dashboard" || !metadata.panels[target]) return null;
+    return target === "timer" ? metadata.timerRuntime : metadata.pomodoroRuntime;
+  };
+  if (previous && "alarm" in previous && previous.alarm.enabled) {
+    for (const target of ["timer", "pomodoro"] as const) {
+      const before = runtimeFor(previous, target);
+      if (before?.status !== "completed") continue;
+      const after = runtimeFor(next, target);
+      if ("alarm" in next && next.alarm.enabled
+        && next.alarm.tone === previous.alarm.tone && next.alarm.repeat === previous.alarm.repeat
+        && after?.status === "completed" && after.completedAtMs === before.completedAtMs
+        && after.generationCreatedAtMs === before.generationCreatedAtMs) continue;
+      identities.push({ sourceProjectId: projectId, ownerId: previous.ownerId, target });
+    }
+  }
+  return classroomAlarmCancellationExpectation(
+    cancelled, identities, completedClassroomTimeAlarmGenerationsForElements(projectId, [anchor], now), now,
+  );
+}
+
+export function removedClassroomTimeAlarmCancellationExpectation(
+  previous: ClassroomProject,
+  next: ClassroomProject,
+): ClassroomAlarmCancellationExpectation {
+  return classroomAlarmCancellationExpectation(
+    projectClassroomTimeAlarmDescriptors(previous),
+    removedClassroomTimeAlarmIdentities(previous, next),
+    projectCompletedClassroomTimeAlarmGenerations(previous),
+  );
+}
+
+export function replacedClassroomTimeAlarmJobs(
   outgoing: ClassroomProject | null,
   incoming: ClassroomProject,
-): readonly ClassroomAlarmIdentity[] {
+): readonly ClassroomAlarmJobV1[] {
   if (!outgoing || outgoing.id !== incoming.id) return [];
   const incomingByIdentity = new Map(
     projectClassroomTimeAlarmDescriptors(incoming).map((descriptor) => [
@@ -2295,19 +2597,48 @@ export function replacedClassroomTimeAlarmIdentities(
       descriptor,
     ]),
   );
-  return [...new Map(projectClassroomTimeAlarmDescriptors(outgoing).flatMap((descriptor) => {
-    const retained = incomingByIdentity.get(classroomAlarmIdentityKey(descriptor));
-    if (
-      retained
-      && classroomAlarmJobMatchesDescriptor(classroomAlarmJobFromDescriptor(descriptor), retained)
-    ) return [];
+  return exactAlarmJobsForDescriptors(
+    projectClassroomTimeAlarmDescriptors(outgoing).filter((descriptor) => {
+      const retained = incomingByIdentity.get(classroomAlarmIdentityKey(descriptor));
+      return !retained || !classroomAlarmJobMatchesDescriptor(
+        classroomAlarmJobFromDescriptor(descriptor),
+        retained,
+      );
+    }),
+  );
+}
+
+export function replacedClassroomTimeAlarmIdentities(
+  outgoing: ClassroomProject | null,
+  incoming: ClassroomProject,
+): readonly ClassroomAlarmIdentity[] {
+  if (!outgoing || outgoing.id !== incoming.id) return [];
+  return [...new Map(replacedClassroomTimeAlarmJobs(outgoing, incoming).map((job) => {
     const identity = {
-      sourceProjectId: descriptor.sourceProjectId,
-      ownerId: descriptor.ownerId,
-      target: descriptor.target,
+      sourceProjectId: job.sourceProjectId,
+      ownerId: job.ownerId,
+      target: job.target,
     } as const;
-    return [[classroomAlarmIdentityKey(identity), identity] as const];
+    return [classroomAlarmIdentityKey(identity), identity] as const;
   })).values()];
+}
+
+export function replacedClassroomTimeAlarmCancellationExpectation(
+  outgoing: ClassroomProject | null,
+  incoming: ClassroomProject,
+): ClassroomAlarmCancellationExpectation {
+  if (!outgoing || outgoing.id !== incoming.id) {
+    return { jobs: [], completedGenerations: [], absentIdentities: [] };
+  }
+  const identities = [
+    ...replacedClassroomTimeAlarmIdentities(outgoing, incoming),
+    ...removedClassroomTimeAlarmIdentities(outgoing, incoming),
+  ];
+  return classroomAlarmCancellationExpectation(
+    projectClassroomTimeAlarmDescriptors(outgoing),
+    identities,
+    projectCompletedClassroomTimeAlarmGenerations(outgoing),
+  );
 }
 
 export function pauseClassroomAlarmIdentitiesInProject(
@@ -2714,6 +3045,53 @@ export function classroomAlarmTransactionReceiptMatchesProject(
   ));
 }
 
+function classroomAlarmTransactionReceiptHasExactOrNewerPendingAuthority(
+  registry: ClassroomAlarmRegistryV1,
+  receipt: ClassroomAlarmTransactionReceiptV1,
+  nowMs: number,
+): boolean {
+  const authoritativePending = applyClassroomAlarmCancellationAuthority(
+    registry.jobs,
+    registry.cancellationTombstones,
+    nowMs,
+  ).filter((job) => (
+    job.deliveryState === "pending"
+    && !hasClassroomAlarmDeliveredGeneration(registry, job, nowMs)
+  ));
+  return receipt.stagedJobs.length > 0 && receipt.stagedJobs.every((staged) => (
+    authoritativePending.some((pending) => {
+      if (classroomAlarmIdentityKey(pending) !== classroomAlarmIdentityKey(staged)) return false;
+      if (classroomAlarmJobMatchesDescriptor(pending, staged)) return true;
+      return pending.createdAtMs > staged.createdAtMs
+        || (pending.createdAtMs === staged.createdAtMs
+          && pending.deadlineMs > staged.deadlineMs);
+    })
+  ));
+}
+
+function classroomAlarmRegistryHasExactOrNewerPendingGeneration(
+  registry: ClassroomAlarmRegistryV1,
+  descriptor: ClassroomTimeAlarmDescriptor,
+  nowMs: number,
+): boolean {
+  const requested = classroomAlarmJobFromDescriptor(descriptor);
+  return applyClassroomAlarmCancellationAuthority(
+    registry.jobs,
+    registry.cancellationTombstones,
+    nowMs,
+  ).some((pending) => (
+    pending.deliveryState === "pending"
+    && !hasClassroomAlarmDeliveredGeneration(registry, pending, nowMs)
+    && classroomAlarmIdentityKey(pending) === classroomAlarmIdentityKey(descriptor)
+    && (
+      classroomAlarmJobMatchesDescriptor(pending, descriptor)
+      || pending.createdAtMs > requested.createdAtMs
+      || (pending.createdAtMs === requested.createdAtMs
+        && pending.deadlineMs > requested.deadlineMs)
+    )
+  ));
+}
+
 export function classroomAlarmIdentitiesForTransactionReceipts(
   receipts: readonly ClassroomAlarmTransactionReceiptV1[],
 ): readonly ClassroomAlarmIdentity[] {
@@ -2727,10 +3105,34 @@ export function classroomAlarmIdentitiesForTransactionReceipts(
   })).values()];
 }
 
+const SUPERSEDED_CLASSROOM_ALARM_WARNING = "A newer classroom timer change was saved in another tab. This tab left its older timer view unchanged; use the newer tab or reload before editing that timer.";
+
 export interface PreparedClassroomAlarmPublication {
+  supersededIdentities: readonly ClassroomAlarmIdentity[];
+  availability: "ready" | "unavailable";
   project: ClassroomProject;
   receipts: readonly ClassroomAlarmTransactionReceiptV1[];
+  deferredReceipts: readonly ClassroomAlarmTransactionReceiptV1[];
   pausedIdentities: readonly ClassroomAlarmIdentity[];
+}
+
+export function classroomAlarmRegistryHasNewerPendingGeneration(
+  registry: ClassroomAlarmRegistryV1,
+  descriptor: ClassroomTimeAlarmDescriptor,
+  now = Date.now(),
+): boolean {
+  return applyClassroomAlarmCancellationAuthority(
+    registry.jobs,
+    registry.cancellationTombstones,
+    now,
+  ).some((job) => (
+    job.deliveryState === "pending"
+    && classroomAlarmIdentityKey(job) === classroomAlarmIdentityKey(descriptor)
+    && (
+      job.createdAtMs > descriptor.createdAtMs
+      || (job.createdAtMs === descriptor.createdAtMs && job.deadlineMs > descriptor.deadlineMs)
+    )
+  ));
 }
 
 /**
@@ -2742,6 +3144,7 @@ export interface PreparedClassroomAlarmPublication {
 export function classroomTimeAlarmReconciliationNeeded(
   project: ClassroomProject,
   registry: ClassroomAlarmRegistryV1,
+  now = Date.now(),
 ): boolean {
   const descriptors = projectClassroomTimeAlarmDescriptors(project);
   if (!descriptors.length) return false;
@@ -2755,10 +3158,13 @@ export function classroomTimeAlarmReconciliationNeeded(
     ) return true;
     byIdentity.set(key, descriptor);
   }
-  return [...byIdentity.values()].some((descriptor) => !registry.jobs.some((job) => (
-    job.deliveryState === "pending"
-    && classroomAlarmJobMatchesDescriptor(job, descriptor)
-  )));
+  return [...byIdentity.values()].some((descriptor) => (
+    !registry.jobs.some((job) => (
+      job.deliveryState === "pending"
+      && classroomAlarmJobMatchesDescriptor(job, descriptor)
+    ))
+    && !classroomAlarmRegistryHasNewerPendingGeneration(registry, descriptor, now)
+  ));
 }
 
 /**
@@ -2777,6 +3183,7 @@ export async function prepareClassroomAlarmPublication(
 ): Promise<PreparedClassroomAlarmPublication> {
   const storage = options.storage;
   const receipts: ClassroomAlarmTransactionReceiptV1[] = [];
+  const newlyStagedReceipts: ClassroomAlarmTransactionReceiptV1[] = [];
   const pausedByIdentity = new Map<string, ClassroomAlarmIdentity>();
   const pauseJobs = (jobs: readonly ClassroomAlarmJobV1[]) => {
     for (const job of jobs) {
@@ -2788,13 +3195,42 @@ export async function prepareClassroomAlarmPublication(
       pausedByIdentity.set(classroomAlarmIdentityKey(identity), identity);
     }
   };
+  const unavailable = async (): Promise<PreparedClassroomAlarmPublication> => {
+    let deferredReceipts: readonly ClassroomAlarmTransactionReceiptV1[] = [];
+    if (newlyStagedReceipts.length) {
+      try {
+        const rollback = await rollbackClassroomAlarmPublicationReceiptsDetailed(
+          newlyStagedReceipts,
+          nowMs,
+          storage,
+        );
+        const unresolved = new Set(rollback.unresolvedTransactionIds);
+        deferredReceipts = newlyStagedReceipts.filter((receipt) => (
+          unresolved.has(receipt.transactionId)
+        ));
+      } catch {
+        // A surviving stage remains non-deliverable and will be resolved by a
+        // later verified registry pass. Never publish a guessed paused state.
+        deferredReceipts = [...newlyStagedReceipts];
+      }
+    }
+    return {
+      availability: "unavailable",
+      project: incomingProject,
+      receipts: [],
+      deferredReceipts,
+      pausedIdentities: [],
+      supersededIdentities: [],
+    };
+  };
 
   if (options.resolvePersistedTransactions) {
-    const persistedReceipts = listStagedClassroomAlarmTransactions(
-      readClassroomAlarmRegistry(storage),
-    );
+    const initialRegistry = tryReadClassroomAlarmRegistry(storage);
+    if (!initialRegistry) return unavailable();
+    const persistedReceipts = listStagedClassroomAlarmTransactions(initialRegistry);
     for (const persistedReceipt of persistedReceipts) {
-      const currentRegistry = readClassroomAlarmRegistry(storage);
+      const currentRegistry = tryReadClassroomAlarmRegistry(storage);
+      if (!currentRegistry) return unavailable();
       const exactMatch = matchStagedClassroomAlarmTransaction(
         currentRegistry,
         persistedReceipt.stagedJobs.map(pendingClassroomAlarmJob),
@@ -2813,9 +3249,24 @@ export async function prepareClassroomAlarmPublication(
           nowMs,
           storage,
         );
-        if (rolledBack.status !== "persisted") pauseJobs(persistedReceipt.stagedJobs);
+        if (rolledBack.readUnavailable) return unavailable();
+        if (rolledBack.status !== "persisted") {
+          const latest = tryReadClassroomAlarmRegistry(storage);
+          if (!latest) return unavailable();
+          if (!classroomAlarmTransactionReceiptHasExactOrNewerPendingAuthority(
+            latest,
+            persistedReceipt,
+            nowMs,
+          )) pauseJobs(persistedReceipt.stagedJobs);
+        }
       } catch {
-        pauseJobs(persistedReceipt.stagedJobs);
+        const latest = tryReadClassroomAlarmRegistry(storage);
+        if (!latest) return unavailable();
+        if (!classroomAlarmTransactionReceiptHasExactOrNewerPendingAuthority(
+          latest,
+          persistedReceipt,
+          nowMs,
+        )) pauseJobs(persistedReceipt.stagedJobs);
       }
     }
   }
@@ -2841,7 +3292,11 @@ export async function prepareClassroomAlarmPublication(
 
   for (const descriptor of descriptorsByIdentity.values()) {
     const requestedJob = classroomAlarmJobFromDescriptor(descriptor);
-    const registry = readClassroomAlarmRegistry(storage);
+    const registry = tryReadClassroomAlarmRegistry(storage);
+    if (!registry) return unavailable();
+    if (classroomAlarmRegistryHasNewerPendingGeneration(registry, descriptor, nowMs)) {
+      continue;
+    }
     const alreadyPending = registry.jobs.some((job) => (
       job.deliveryState === "pending"
       && classroomAlarmJobMatchesDescriptor(job, descriptor)
@@ -2875,12 +3330,43 @@ export async function prepareClassroomAlarmPublication(
         nowMs,
         storage,
       );
+      if (staged.readUnavailable) return unavailable();
       if (staged.status !== "persisted" || !staged.receipt) {
+        const latest = tryReadClassroomAlarmRegistry(storage);
+        if (!latest) return unavailable();
+        const exactOrNewerPending = latest.jobs.some((job) => (
+          job.deliveryState === "pending"
+          && classroomAlarmIdentityKey(job) === key
+          && (
+            classroomAlarmJobMatchesDescriptor(job, descriptor)
+            || classroomAlarmRegistryHasNewerPendingGeneration(latest, descriptor, nowMs)
+          )
+        ));
+        if (exactOrNewerPending) continue;
+        const overlappingStage = listStagedClassroomAlarmTransactions(latest).some((receipt) => (
+          receipt.stagedJobs.some((job) => classroomAlarmIdentityKey(job) === key)
+        ));
+        if (overlappingStage) return unavailable();
         pausedByIdentity.set(key, identity);
         continue;
       }
       receipts.push(staged.receipt);
+      newlyStagedReceipts.push(staged.receipt);
     } catch {
+      const latest = tryReadClassroomAlarmRegistry(storage);
+      if (!latest) return unavailable();
+      const exactOrNewerPending = latest.jobs.some((job) => (
+        job.deliveryState === "pending"
+        && classroomAlarmIdentityKey(job) === key
+        && (
+          classroomAlarmJobMatchesDescriptor(job, descriptor)
+          || classroomAlarmRegistryHasNewerPendingGeneration(latest, descriptor, nowMs)
+        )
+      ));
+      if (exactOrNewerPending) continue;
+      if (listStagedClassroomAlarmTransactions(latest).some((receipt) => (
+        receipt.stagedJobs.some((job) => classroomAlarmIdentityKey(job) === key)
+      ))) return unavailable();
       pausedByIdentity.set(key, identity);
     }
   }
@@ -2888,7 +3374,14 @@ export async function prepareClassroomAlarmPublication(
   const stagedAsPending = receipts.flatMap((receipt) => (
     receipt.stagedJobs.map(pendingClassroomAlarmJob)
   ));
-  const registry = readClassroomAlarmRegistry(storage);
+  const registry = tryReadClassroomAlarmRegistry(storage);
+  if (!registry) return unavailable();
+  for (const [key, descriptor] of descriptorsByIdentity) {
+    if (
+      pausedByIdentity.has(key)
+      && classroomAlarmRegistryHasExactOrNewerPendingGeneration(registry, descriptor, nowMs)
+    ) pausedByIdentity.delete(key);
+  }
   let project = pauseUnauthorizedClassroomTimeWidgetsInProject(
     incomingProject,
     { ...registry, jobs: [...registry.jobs, ...stagedAsPending] },
@@ -2902,9 +3395,53 @@ export async function prepareClassroomAlarmPublication(
     );
   }
   return {
+    availability: "ready",
     project,
     receipts,
+    deferredReceipts: [],
     pausedIdentities: [...pausedByIdentity.values()],
+    supersededIdentities: newerClassroomAlarmIdentitiesInProject(project, registry, nowMs),
+  };
+}
+
+export interface ClassroomAlarmPublicationRollbackResult {
+  status: "durable" | "failed" | "unavailable";
+  unresolvedTransactionIds: readonly string[];
+}
+
+export async function rollbackClassroomAlarmPublicationReceiptsDetailed(
+  receipts: readonly ClassroomAlarmTransactionReceiptV1[],
+  nowMs: number,
+  storage?: ClassroomAlarmStorage | null,
+  onRefreshedCancellationReceipt?: (
+    transactionReceipt: ClassroomAlarmTransactionReceiptV1,
+    cancellationReceipt: ClassroomAlarmCancellationReceiptV1,
+  ) => void,
+): Promise<ClassroomAlarmPublicationRollbackResult> {
+  let failed = false;
+  let readUnavailable = false;
+  const unresolvedTransactionIds = new Set<string>();
+  for (const receipt of [...receipts].reverse()) {
+    try {
+      const result = await rollbackClassroomAlarmTransaction(receipt, nowMs, storage);
+      if (result.readUnavailable) {
+        readUnavailable = true;
+        unresolvedTransactionIds.add(receipt.transactionId);
+      } else if (result.status !== "persisted") {
+        failed = true;
+        unresolvedTransactionIds.add(receipt.transactionId);
+      }
+      if (result.cancellationReceipt) {
+        onRefreshedCancellationReceipt?.(receipt, result.cancellationReceipt);
+      }
+    } catch {
+      failed = true;
+      unresolvedTransactionIds.add(receipt.transactionId);
+    }
+  }
+  return {
+    status: readUnavailable ? "unavailable" : failed ? "failed" : "durable",
+    unresolvedTransactionIds: [...unresolvedTransactionIds],
   };
 }
 
@@ -2917,19 +3454,24 @@ export async function rollbackClassroomAlarmPublicationReceipts(
     cancellationReceipt: ClassroomAlarmCancellationReceiptV1,
   ) => void,
 ): Promise<boolean> {
-  let durable = true;
-  for (const receipt of [...receipts].reverse()) {
-    try {
-      const result = await rollbackClassroomAlarmTransaction(receipt, nowMs, storage);
-      if (result.status !== "persisted") durable = false;
-      if (result.cancellationReceipt) {
-        onRefreshedCancellationReceipt?.(receipt, result.cancellationReceipt);
-      }
-    } catch {
-      durable = false;
-    }
+  return (await rollbackClassroomAlarmPublicationReceiptsDetailed(
+    receipts,
+    nowMs,
+    storage,
+    onRefreshedCancellationReceipt,
+  )).status === "durable";
+}
+
+export function pruneResolvedClassroomAlarmTransactionIds(
+  trackedTransactionIds: Set<string>,
+  registry: ClassroomAlarmRegistryV1,
+): void {
+  const stagedTransactionIds = new Set(
+    listStagedClassroomAlarmTransactions(registry).map(({ transactionId }) => transactionId),
+  );
+  for (const transactionId of trackedTransactionIds) {
+    if (!stagedTransactionIds.has(transactionId)) trackedTransactionIds.delete(transactionId);
   }
-  return durable;
 }
 
 export function classroomTimeAlarmDescriptorsNeedingTrustedStart(
@@ -3050,8 +3592,9 @@ export function pauseClassroomTimeElementsWithoutMatchingAlarmJob(
     let safeMetadata = metadata;
     for (const descriptor of activeClassroomTimeAlarmDescriptors(projectId, [element])) {
       // A native redraw can arrive in the middle of a storage outage. Keep
-      // only the exact generation already running in this scene. A new or
-      // restored deadline still needs a verified alarm.
+      // the exact generation already running in this scene, or an older local
+      // view that a verified newer generation has superseded. A new or
+      // restored deadline still needs verified alarm authority.
       const scheduled = authorityRegistry ? authorityRegistry.jobs.some((job) => (
         job.deliveryState === "pending"
         && job.id === descriptor.id
@@ -3060,7 +3603,10 @@ export function pauseClassroomTimeElementsWithoutMatchingAlarmJob(
         prior.id === descriptor.id
         && classroomAlarmJobMatchesDescriptor(classroomAlarmJobFromDescriptor(prior), descriptor)
       ));
-      if (!scheduled) {
+      const supersededByNewerGeneration = authorityRegistry
+        ? classroomAlarmRegistryHasNewerPendingGeneration(authorityRegistry, descriptor, now)
+        : false;
+      if (!scheduled && !supersededByNewerGeneration) {
         safeMetadata = applyClassroomTimeControl(
           safeMetadata,
           descriptor.target,
@@ -3074,6 +3620,117 @@ export function pauseClassroomTimeElementsWithoutMatchingAlarmJob(
     return replaceClassroomTimeMetadata(element, safeMetadata);
   });
   return changed ? paused : elements;
+}
+
+export function newerClassroomAlarmIdentitiesInProject(
+  project: ClassroomProject,
+  registry: ClassroomAlarmRegistryV1,
+  now = Date.now(),
+): readonly ClassroomAlarmIdentity[] {
+  const ownerIds = classroomTimeOwnerIds(project);
+  const descriptorsByIdentity = new Map(
+    projectClassroomTimeAlarmDescriptors(project).map((descriptor) => (
+      [classroomAlarmIdentityKey(descriptor), descriptor] as const
+    )),
+  );
+  const completedByIdentity = new Map(
+    projectCompletedClassroomTimeAlarmGenerations(project, now).map((generation) => (
+      [classroomAlarmIdentityKey(generation), generation] as const
+    )),
+  );
+  const newerByIdentity = new Map<string, ClassroomAlarmIdentity>();
+  const effectiveJobs = applyClassroomAlarmCancellationAuthority(
+    registry.jobs,
+    registry.cancellationTombstones,
+    now,
+  );
+  for (const job of effectiveJobs) {
+    if (job.deliveryState !== "pending"
+      || job.sourceProjectId !== project.id
+      || !ownerIds.has(job.ownerId)) continue;
+    const key = classroomAlarmIdentityKey(job);
+    const descriptor = descriptorsByIdentity.get(key);
+    // Delivery updates sound history without changing the generation. A
+    // completed timer no longer has a running descriptor to prove ownership.
+    const completed = completedByIdentity.get(key);
+    if (!descriptor && completed
+      && completed.createdAtMs === job.createdAtMs
+      && completed.deadlineMs === job.deadlineMs) continue;
+    // A locally idle owner is an older view of a remote Start just as surely
+    // as an earlier running deadline is an older view of an extension. Fence
+    // autosave before ordinary PDF/board navigation can publish that idle
+    // metadata over the tab that owns the pending alarm.
+    if (descriptor && !classroomAlarmRegistryHasNewerPendingGeneration(
+      registry,
+      descriptor,
+      now,
+    )) continue;
+    newerByIdentity.set(key, {
+      sourceProjectId: job.sourceProjectId,
+      ownerId: job.ownerId,
+      target: job.target,
+    });
+  }
+  return [...newerByIdentity.values()];
+}
+
+// Re-read at the write boundary. Storage events can lag behind a registry
+// update, and the queued snapshot can predate the currently displayed project.
+export function classroomAlarmWriteBlock(
+  project: ClassroomProject,
+  verificationPending: boolean,
+  readRegistry = tryReadClassroomAlarmRegistry,
+  readStorageAvailability = classroomAlarmBrowserStorageAvailability,
+): "unverified" | "superseded" | null {
+  if (!projectHasClassroomAlarmIdentity(project)) return null;
+  if (verificationPending) {
+    return readStorageAvailability() === "unavailable" ? null : "unverified";
+  }
+  const registry = readRegistry();
+  // Recheck access after the failed registry read. A one-shot property failure
+  // that has already recovered remains fenced; only a browser that still
+  // cannot expose localStorage at all may save the board without durable alarm
+  // authority. A present storage object whose getItem failed stays fenced.
+  if (!registry) {
+    return readStorageAvailability() === "unavailable" ? null : "unverified";
+  }
+  return newerClassroomAlarmIdentitiesInProject(project, registry).length ? "superseded" : null;
+}
+
+export function exactPublishedClassroomAlarmIdentities(
+  project: ClassroomProject,
+  jobs: readonly ClassroomAlarmJobV1[],
+  registry: ClassroomAlarmRegistryV1,
+  now = Date.now(),
+): readonly ClassroomAlarmIdentity[] {
+  const descriptors = projectClassroomTimeAlarmDescriptors(project);
+  const effectiveJobs = applyClassroomAlarmCancellationAuthority(
+    registry.jobs,
+    registry.cancellationTombstones,
+    now,
+  );
+  const identities = new Map<string, ClassroomAlarmIdentity>();
+  for (const job of jobs) {
+    const key = classroomAlarmIdentityKey(job);
+    if (!descriptors.some((descriptor) => (
+      classroomAlarmJobMatchesDescriptor(job, descriptor)
+    ))) continue;
+    const stillAuthorizedOrSuperseded = effectiveJobs.some((candidate) => (
+      candidate.deliveryState === "pending"
+      && classroomAlarmIdentityKey(candidate) === key
+      && (
+        candidate.createdAtMs > job.createdAtMs
+        || (candidate.createdAtMs === job.createdAtMs && candidate.deadlineMs >= job.deadlineMs)
+      )
+    ));
+    if (stillAuthorizedOrSuperseded) continue;
+    identities.set(key, {
+      sourceProjectId: job.sourceProjectId,
+      ownerId: job.ownerId,
+      target: job.target,
+    });
+  }
+  return [...identities.values()];
 }
 
 export function pauseUnauthorizedClassroomTimeWidgetsInProject(
@@ -3608,6 +4265,7 @@ export default function App() {
     projectId: string;
     tool: PdfActiveTool;
   } | null>(null);
+  const supersededClassroomAlarmIdentityKeysRef = useRef(new Set<string>());
   useEffect(() => {
     pdfSharedZoomRef.current = null;
     pdfActiveToolRef.current = null;
@@ -4025,6 +4683,7 @@ export default function App() {
   const roughnessBeforeLineRef = useRef<number | null>(null);
   const focusAfterMathToolsRef = useRef<"editor" | "trigger" | null>(null);
   const nativeImageExportOpenRef = useRef(false);
+  const preparingNativeImageExportRef = useRef(false);
   const nativeImageExportRequestGenerationRef = useRef(0);
   const libraryOpenRef = useRef(false);
   const nativeCanvasSearchOpenRef = useRef(false);
@@ -4558,8 +5217,35 @@ export default function App() {
     setErrorMessage(null);
   }, []);
 
+  const alarmWriteFenced = useCallback((candidate: ClassroomProject) => (
+    projectRef.current?.id === candidate.id && (
+      supersededClassroomAlarmIdentityKeysRef.current.size > 0
+      || (pendingAlarmReadRef.current && projectClassroomTimeAlarmDescriptors(candidate).length > 0)
+    )
+  ), []);
+
+  const assertAlarmWriteAuthority = useCallback((candidate: ClassroomProject) => {
+    const current = candidate.id === projectRef.current?.id;
+    const block = current && supersededClassroomAlarmIdentityKeysRef.current.size
+      ? "superseded"
+      : classroomAlarmWriteBlock(candidate, current && pendingAlarmReadRef.current);
+    if (block === "unverified") {
+      if (current) deferAlarmRead();
+      throw new Error("Cannot verify classroom alarms while device storage is unavailable. Try again when storage is available.");
+    }
+    if (block === "superseded") {
+      if (current) setErrorMessage(SUPERSEDED_CLASSROOM_ALARM_WARNING);
+      throw new Error(SUPERSEDED_CLASSROOM_ALARM_WARNING);
+    }
+  }, [deferAlarmRead]);
+
   const flushAutosave = useCallback((urgent = false, queueBehindActive = false) => {
     if (autosaveSuspendedRef.current) return;
+    // A different tab owns a newer timer generation than this project view.
+    // Do not let any later drawing or reconciliation update publish the stale
+    // timer snapshot over that tab's autosave; reload or a verified local
+    // timer control must resolve every marked identity first.
+    if (autosaveSnapshotRef.current && alarmWriteFenced(autosaveSnapshotRef.current.project)) return;
     if (urgent) autosaveUrgentRef.current = true;
     const snapshot = autosaveSnapshotRef.current;
     if (!snapshot || !autosaveDirtyRef.current) return;
@@ -4623,6 +5309,46 @@ export default function App() {
       snapshot.pdfBytes,
       {
         prepared: true,
+        precommitGuard: () => {
+          // A local timer control can publish another generation while this
+          // older ordinary save is waiting for IndexedDB. Reject the captured
+          // tuple, but do not misclassify the tab itself as stale when the
+          // current dirty tuple owns the exact verified registry generation.
+          // The replacement still goes through its own fresh precommit guard.
+          const current = snapshot.project.id === projectRef.current?.id;
+          const registry = tryReadClassroomAlarmRegistry();
+          const block = current && supersededClassroomAlarmIdentityKeysRef.current.size
+            ? "superseded"
+            : classroomAlarmWriteBlock(
+              snapshot.project,
+              current && pendingAlarmReadRef.current,
+              () => registry,
+            );
+          if (block === "superseded") {
+            const latest = autosaveSnapshotRef.current;
+            const latestReplacesCaptured = !!latest
+              && latest.project.id === snapshot.project.id
+              && projectRef.current === latest.project
+              && pdfBytesRef.current === latest.pdfBytes
+              && !autosaveSnapshotsMatch(latest, snapshot.project, snapshot.pdfBytes);
+            const latestHasVerifiedAuthority = latestReplacesCaptured
+              && (
+                autosaveDirtyRef.current
+                || autosaveSnapshotsMatch(
+                  autosaveCoveredSnapshotRef.current,
+                  latest.project,
+                  latest.pdfBytes,
+                )
+              )
+              && !pendingAlarmReadRef.current
+              && supersededClassroomAlarmIdentityKeysRef.current.size === 0
+              && classroomAlarmWriteBlock(latest.project, false, () => registry) === null;
+            if (latestHasVerifiedAuthority) {
+              throw new ObsoleteQueuedClassroomAlarmAutosaveError();
+            }
+          }
+          assertAlarmWriteAuthority(snapshot.project);
+        },
         onContentMeasured: (bytes) => recordMeasuredAutosave(snapshot, bytes),
       },
     ).then((contentSize) => {
@@ -4683,6 +5409,31 @@ export default function App() {
         autosaveExitFlushSnapshotRef.current = null;
         autosaveExitFlushQueuedRef.current = false;
         autosaveDirtyRef.current = true;
+        if (error instanceof ObsoleteQueuedClassroomAlarmAutosaveError) {
+          autosaveNeedsUnloadWarningRef.current = true;
+          autosaveUrgentRef.current = true;
+          setSaveStatus("saving");
+          // Let awaiters of the rejected snapshot run before starting its
+          // replacement. Atomic PDF paths clear this timer while suspending
+          // ordinary autosave; project switches explicitly drain it before
+          // they begin alarm preparation. The retry therefore cannot escape
+          // either serialization barrier or strand autosaveSavingRef.
+          if (autosaveTimerRef.current !== null) {
+            window.clearTimeout(autosaveTimerRef.current);
+          }
+          autosaveTimerRef.current = window.setTimeout(
+            () => {
+              const latest = autosaveSnapshotRef.current;
+              if (latest && alarmWriteFenced(latest.project)) {
+                setSaveStatus("error");
+                return;
+              }
+              flushAutosave(true);
+            },
+            0,
+          );
+          return;
+        }
         if (error instanceof AutosaveConflictError) {
           pauseAutosaveForConflict(error);
         } else {
@@ -4692,7 +5443,7 @@ export default function App() {
         }
       },
     );
-  }, [pauseAutosaveForConflict, recordMeasuredAutosave, reportAutosaveFailure]);
+  }, [alarmWriteFenced, assertAlarmWriteAuthority, pauseAutosaveForConflict, recordMeasuredAutosave, reportAutosaveFailure]);
 
   const persistPdfCandidateBeforePublication = useCallback(async (
     candidateProject: ClassroomProject,
@@ -4705,6 +5456,7 @@ export default function App() {
     },
   ) => {
     const assertBaseCurrent = () => {
+      assertAlarmWriteAuthority(candidateProject);
       if (options.isBaseCurrent && !options.isBaseCurrent()) {
         throw new Error(
           "The board changed while the PDF pages were being prepared. Nothing was imported; try again so the new content is included.",
@@ -4843,7 +5595,7 @@ export default function App() {
     options.publish();
     recordActiveProjectContentSize(candidateProject.id, contentSize.totalBytes);
     return contentSize;
-  }, [flushAutosave, pauseAutosaveForConflict, recordActiveProjectContentSize]);
+  }, [assertAlarmWriteAuthority, flushAutosave, pauseAutosaveForConflict, recordActiveProjectContentSize]);
 
   const pausePublishedClassroomAlarmIdentities = useCallback((
     identities: readonly ClassroomAlarmIdentity[],
@@ -4891,15 +5643,32 @@ export default function App() {
     }
     window.requestAnimationFrame(() => flushAutosave(true));
   }, [api, commitCurrentLiveScenePersistence, flushAutosave, stageProjectMutationForAutosave]);
+  const pausePublishedClassroomAlarmJobs = useCallback((
+    jobs: readonly ClassroomAlarmJobV1[],
+  ) => {
+    if (!jobs.length) return;
+    const registry = tryReadClassroomAlarmRegistry();
+    if (!registry) {
+      deferAlarmRead();
+      return;
+    }
+    const currentProject = commitCurrentLiveScenePersistence() ?? projectRef.current;
+    if (!currentProject) return;
+    const identities = exactPublishedClassroomAlarmIdentities(
+      currentProject,
+      jobs,
+      registry,
+      Date.now(),
+    );
+    if (identities.length) pausePublishedClassroomAlarmIdentities(identities);
+  }, [commitCurrentLiveScenePersistence, deferAlarmRead, pausePublishedClassroomAlarmIdentities]);
   // Alarm activation is also used by the one-shot startup loader. Keep its
   // callback stable when Excalidraw publishes a new imperative API, while
   // still routing activation failures through the newest live-editor owner.
   // Otherwise mounting the editor can restart startup autosave loading and a
   // late second result can replace an edit made immediately after launch.
-  const pausePublishedClassroomAlarmIdentitiesRef = useRef(
-    pausePublishedClassroomAlarmIdentities,
-  );
-  pausePublishedClassroomAlarmIdentitiesRef.current = pausePublishedClassroomAlarmIdentities;
+  const pausePublishedClassroomAlarmJobsRef = useRef(pausePublishedClassroomAlarmJobs);
+  pausePublishedClassroomAlarmJobsRef.current = pausePublishedClassroomAlarmJobs;
 
   const rollbackPreparedClassroomAlarmReceipts = useCallback(async (
     receipts: readonly ClassroomAlarmTransactionReceiptV1[],
@@ -4909,77 +5678,227 @@ export default function App() {
     ) => void,
   ): Promise<boolean> => {
     if (!receipts.length) return true;
+    const deferReceiptResolution = (
+      deferredReceipts: readonly ClassroomAlarmTransactionReceiptV1[],
+    ) => {
+      for (const receipt of deferredReceipts) {
+        classroomTimeStagedTransactionIdsRef.current.add(receipt.transactionId);
+      }
+      const currentProject = projectRef.current;
+      const matching = currentProject && deferredReceipts.some((receipt) => (
+        classroomAlarmTransactionReceiptMatchesProject(receipt, currentProject)
+      ));
+      if (currentProject && matching) {
+        deferredStartupAlarmsRef.current = {
+          fileOpenGeneration: fileOpenGenerationRef.current,
+          descriptors: projectClassroomTimeAlarmDescriptors(currentProject),
+        };
+      }
+      deferAlarmRead();
+    };
+    let detailed: ClassroomAlarmPublicationRollbackResult;
     try {
-      let durable = false;
-      try {
-        durable = await rollbackClassroomAlarmPublicationReceipts(
-          receipts,
-          Date.now(),
-          undefined,
-          onRefreshedCancellationReceipt,
-        );
-      } catch {
-        // The exact rollback may fail before or after its storage attempt.
-        // Re-cancel the same identities below so no staged generation can be
-        // treated as usable authority by the caller.
-      }
-      if (durable) return true;
-      const identities = classroomAlarmIdentitiesForTransactionReceipts(receipts);
-      try {
-        const cancelled = await cancelClassroomAlarmIdentitiesWithReceipt(
-          identities,
-          Date.now(),
-        );
-        if (cancelled.status !== "persisted") return false;
-        if (
-          receipts.length === 1
-          && receipts[0].mode === "cancelled-restore"
-          && cancelled.receipt
-        ) {
-          onRefreshedCancellationReceipt?.(receipts[0], cancelled.receipt);
-        }
-      } catch {
-        return false;
-      }
+      detailed = await rollbackClassroomAlarmPublicationReceiptsDetailed(
+        receipts,
+        Date.now(),
+        undefined,
+        onRefreshedCancellationReceipt,
+      );
+    } catch {
+      deferReceiptResolution(receipts);
       return true;
-    } finally {
+    }
+    if (detailed.status === "durable") {
       for (const receipt of receipts) {
         classroomTimeStagedTransactionIdsRef.current.delete(receipt.transactionId);
       }
+      return true;
     }
+    if (detailed.status === "unavailable") {
+      const unresolved = new Set(detailed.unresolvedTransactionIds);
+      deferReceiptResolution(receipts.filter((receipt) => (
+        unresolved.has(receipt.transactionId)
+      )));
+      for (const receipt of receipts) {
+        if (!unresolved.has(receipt.transactionId)) {
+          classroomTimeStagedTransactionIdsRef.current.delete(receipt.transactionId);
+        }
+      }
+      return true;
+    }
+    // A conflict can mean that another tab already activated this exact stage.
+    // Resolve from a fresh registry snapshot; never turn uncertainty into a
+    // broad identity cancellation that could remove the winning generation.
+    const registry = tryReadClassroomAlarmRegistry();
+    if (!registry) {
+      deferReceiptResolution(receipts);
+      return true;
+    }
+    const remainingTransactionIds = new Set(
+      listStagedClassroomAlarmTransactions(registry).map(({ transactionId }) => transactionId),
+    );
+    const stillStaged = receipts.filter((receipt) => (
+      remainingTransactionIds.has(receipt.transactionId)
+    ));
+    if (stillStaged.length) deferReceiptResolution(stillStaged);
+    for (const receipt of receipts) {
+      if (!remainingTransactionIds.has(receipt.transactionId)) {
+        classroomTimeStagedTransactionIdsRef.current.delete(receipt.transactionId);
+      }
+    }
+    return true;
+  }, [deferAlarmRead]);
+
+  // Same-tab recovery for the registry-first / IndexedDB-later window. Each
+  // current-project publication records its exact generation in this tab's
+  // sessionStorage before the job becomes pending; a later save that contains
+  // it clears the marker. Without a held tab lock nothing is recorded.
+  const unsavedAlarmGenerationTabTokenRef = useRef<string | null>(null);
+  useEffect(() => {
+    let active = true;
+    void ensureUnsavedAlarmGenerationTabLock().then((token) => {
+      if (active) unsavedAlarmGenerationTabTokenRef.current = token;
+    });
+    return () => {
+      active = false;
+    };
   }, []);
+  useEffect(() => subscribeToAutosaveCommits((notice) => {
+    const storage = browserUnsavedAlarmGenerationStorage();
+    const markers = readUnsavedAlarmGenerationMarkers(storage);
+    if (!markers.length) return;
+    const nowMs = Date.now();
+    writeUnsavedAlarmGenerationMarkers(storage, unsavedAlarmGenerationMarkersAfterCommit(markers, {
+      savedProject: notice.project,
+      previousBase: notice.previous,
+      committedBase: notice.committed,
+      liveProject: projectRef.current,
+      tabToken: unsavedAlarmGenerationTabTokenRef.current,
+      nowMs,
+    }), nowMs);
+  }), []);
+  const recordUnsavedClassroomAlarmGeneration = useCallback((
+    projectId: string,
+    metadata: ClassroomTimeWidgetMetadataV1,
+    job: UnsavedAlarmGenerationJob,
+  ) => {
+    const tabToken = unsavedAlarmGenerationTabTokenRef.current;
+    if (!tabToken) return;
+    const nowMs = Date.now();
+    const marker = createUnsavedAlarmGenerationMarker({
+      tabToken,
+      base: observedAutosaveBase(),
+      projectId,
+      metadata,
+      job,
+      nowMs,
+    });
+    if (marker) recordUnsavedAlarmGenerationMarker(browserUnsavedAlarmGenerationStorage(), marker, nowMs);
+  }, []);
+  const recordUnsavedClassroomAlarmJobs = useCallback((
+    jobs: readonly ClassroomAlarmJobV1[],
+  ) => {
+    const project = projectRef.current;
+    if (!project) return;
+    for (const job of jobs) {
+      const metadata = projectUnsavedAlarmGenerationMetadata(project, job);
+      if (metadata) recordUnsavedClassroomAlarmGeneration(project.id, metadata, job);
+    }
+  }, [recordUnsavedClassroomAlarmGeneration]);
 
   const activatePublishedClassroomAlarmReceipts = useCallback(async (
     receipts: readonly ClassroomAlarmTransactionReceiptV1[],
+    options: { recordUnsavedGenerations?: boolean } = {},
   ): Promise<boolean> => {
     if (!receipts.length) return true;
+    let durable = true;
+    const jobsNeedingPause: ClassroomAlarmJobV1[] = [];
+    const deferredTransactionIds = new Set<string>();
+    const deferReceiptVerification = (receipt: ClassroomAlarmTransactionReceiptV1) => {
+      deferredTransactionIds.add(receipt.transactionId);
+      classroomTimeStagedTransactionIdsRef.current.add(receipt.transactionId);
+      const currentProject = projectRef.current;
+      if (currentProject && classroomAlarmTransactionReceiptMatchesProject(receipt, currentProject)) {
+        deferredStartupAlarmsRef.current = {
+          fileOpenGeneration: fileOpenGenerationRef.current,
+          descriptors: projectClassroomTimeAlarmDescriptors(currentProject),
+        };
+      }
+      deferAlarmRead();
+    };
     try {
       for (const receipt of receipts) {
-        const activated = await activateClassroomAlarmTransaction(
-          receipt,
-          Date.now(),
-        );
-        if (activated.status !== "persisted") {
-          throw new Error(`alarm storage returned ${activated.status}`);
+        let activated = false;
+        // The receipt's project is already published; record it before the
+        // job becomes pending so a crash before its save can be recovered.
+        if (options.recordUnsavedGenerations !== false) {
+          recordUnsavedClassroomAlarmJobs(receipt.stagedJobs);
+        }
+        try {
+          const result = await activateClassroomAlarmTransaction(
+            receipt,
+            Date.now(),
+          );
+          if (result.readUnavailable) {
+            deferReceiptVerification(receipt);
+            continue;
+          }
+          activated = result.status === "persisted";
+        } catch {
+          activated = false;
+        }
+        if (!activated) {
+          const registry = tryReadClassroomAlarmRegistry();
+          if (!registry) {
+            deferReceiptVerification(receipt);
+            continue;
+          }
+          if (registry && classroomAlarmTransactionReceiptHasPendingAuthority(
+            registry,
+            receipt,
+            Date.now(),
+          )) continue;
+          try {
+            const rollback = await rollbackClassroomAlarmTransaction(receipt, Date.now());
+            if (rollback.readUnavailable) {
+              deferReceiptVerification(receipt);
+              continue;
+            }
+          } catch {
+            // A failed exact rollback remains staged and non-deliverable. Do
+            // not escalate to identity cancellation because that can delete a
+            // winner published by another tab.
+          }
+          const afterRollback = tryReadClassroomAlarmRegistry();
+          if (!afterRollback) {
+            deferReceiptVerification(receipt);
+            continue;
+          }
+          if (afterRollback && classroomAlarmTransactionReceiptHasPendingAuthority(
+            afterRollback,
+            receipt,
+            Date.now(),
+          )) continue;
+          if (listStagedClassroomAlarmTransactions(afterRollback).some((candidate) => (
+            candidate.transactionId === receipt.transactionId
+          ))) {
+            deferReceiptVerification(receipt);
+            continue;
+          }
+          durable = false;
+          jobsNeedingPause.push(...receipt.stagedJobs.map(pendingClassroomAlarmJob));
         }
       }
-      return true;
-    } catch {
-      const identities = classroomAlarmIdentitiesForTransactionReceipts(receipts);
-      try {
-        await cancelClassroomAlarmIdentitiesWithReceipt(identities, Date.now());
-      } catch {
-        // The matching project is paused below even when storage itself is
-        // unavailable, so a partially activated generation never looks safe.
-      }
-      pausePublishedClassroomAlarmIdentitiesRef.current(identities);
-      return false;
+      if (jobsNeedingPause.length) pausePublishedClassroomAlarmJobsRef.current(jobsNeedingPause);
+      return durable;
     } finally {
       for (const receipt of receipts) {
-        classroomTimeStagedTransactionIdsRef.current.delete(receipt.transactionId);
+        if (!deferredTransactionIds.has(receipt.transactionId)) {
+          classroomTimeStagedTransactionIdsRef.current.delete(receipt.transactionId);
+        }
       }
     }
-  }, []);
+  }, [deferAlarmRead, recordUnsavedClassroomAlarmJobs]);
 
   const trackPreparedClassroomAlarmReceipts = useCallback((
     receipts: readonly ClassroomAlarmTransactionReceiptV1[],
@@ -4997,14 +5916,14 @@ export default function App() {
     const visibleProject = projectRef.current;
     const visibleSceneId = hydratedSceneIdRef.current;
     if (!visibleProject) {
-      pausePublishedClassroomAlarmIdentities(cancellationReceipt.identities);
+      pausePublishedClassroomAlarmJobs(cancellationReceipt.cancelledJobs);
       return false;
     }
     const sourceProjectIsVisible = visibleProject.id === outgoingProject.id;
     const sourceProject = sourceProjectIsVisible ? visibleProject : outgoingProject;
+    if (!cancellationReceipt.cancelledJobs.length) return true;
     if (
-      !cancellationReceipt.cancelledJobs.length
-      || !cancellationReceipt.cancelledJobs.every((job) => (
+      !cancellationReceipt.cancelledJobs.every((job) => (
         projectClassroomTimeAlarmDescriptors(sourceProject).some((descriptor) => (
           classroomAlarmJobMatchesDescriptor(job, descriptor)
         ))
@@ -5013,7 +5932,7 @@ export default function App() {
       // The exact pre-open generation is no longer represented by the board,
       // or there was no durable job to restore. Keep the visible metadata from
       // advertising alarm authority that the registry does not have.
-      pausePublishedClassroomAlarmIdentities(cancellationReceipt.identities);
+      pausePublishedClassroomAlarmJobs(cancellationReceipt.cancelledJobs);
       return false;
     }
     const fence: ClassroomTimeSchedulerPublicationFence = {
@@ -5035,7 +5954,7 @@ export default function App() {
         Date.now(),
       );
       if (staged.status !== "persisted" || !staged.receipt) {
-        pausePublishedClassroomAlarmIdentities(cancellationReceipt.identities);
+        pausePublishedClassroomAlarmJobs(cancellationReceipt.cancelledJobs);
         return false;
       }
       stagedReceipt = staged.receipt;
@@ -5066,13 +5985,13 @@ export default function App() {
         )
       ) {
         if (!await rollbackPreparedClassroomAlarmReceipts([stagedReceipt])) {
-          pausePublishedClassroomAlarmIdentities(cancellationReceipt.identities);
+          pausePublishedClassroomAlarmJobs(cancellationReceipt.cancelledJobs);
           return false;
         }
         // Rolling back the restore keeps the original cancellation active.
         // A draw/navigation change invalidates publication even if the timer
         // descriptor itself looks unchanged, so fail safe in the live board.
-        pausePublishedClassroomAlarmIdentities(cancellationReceipt.identities);
+        pausePublishedClassroomAlarmJobs(cancellationReceipt.cancelledJobs);
         return false;
       }
       if (!sourceProjectIsVisible) {
@@ -5094,13 +6013,13 @@ export default function App() {
       ) {
         await rollbackPreparedClassroomAlarmReceipts([stagedReceipt]);
       }
-      pausePublishedClassroomAlarmIdentities(cancellationReceipt.identities);
+      pausePublishedClassroomAlarmJobs(cancellationReceipt.cancelledJobs);
       return false;
     }
   }, [
     activatePublishedClassroomAlarmReceipts,
     api,
-    pausePublishedClassroomAlarmIdentities,
+    pausePublishedClassroomAlarmJobs,
     rollbackPreparedClassroomAlarmReceipts,
     trackPreparedClassroomAlarmReceipts,
   ]);
@@ -5240,6 +6159,7 @@ export default function App() {
       .then(async (loaded) => {
         if (!isCurrentStartupLoad()) return;
         let resumePdf = false;
+        let consumedRecentProject = false;
         const switchIntent = readRecentProjectSwitch();
         if (
           switchIntent
@@ -5256,11 +6176,13 @@ export default function App() {
               prepared: true,
               replacePdfBlobs: true,
               consumeRecent: recent.summary,
+              precommitGuard: () => assertAlarmWriteAuthority(recent.project),
               expectedRevision: loaded.autosaveRevision,
               expectedManifestHash: loaded.autosaveManifestHash,
               signal: controller.signal,
             });
             if (!isCurrentStartupLoad()) return;
+            consumedRecentProject = true;
             loaded = {
               ...loaded,
               totalContentBytes: savedRecent.totalBytes,
@@ -5287,6 +6209,28 @@ export default function App() {
           }
           clearRecentProjectSwitch();
         }
+        let adoptedUnsavedAlarmGeneration = false;
+        if (loaded && !consumedRecentProject) {
+          // This tab may have crashed or reloaded after making a timer
+          // generation pending but before saving the project that carries it.
+          // Copy that exact runtime back only when its own marker, the loaded
+          // revision, and the registry prove nothing else intervened;
+          // otherwise the stale-generation fence below still applies.
+          const recovery = await recoverUnsavedAlarmGenerationsAtStartup({
+            project: loaded.project,
+            base: {
+              revision: loaded.autosaveRevision,
+              manifestHash: loaded.autosaveManifestHash,
+            },
+            readRegistry: () => tryReadClassroomAlarmRegistry(),
+            isCurrent: isCurrentStartupLoad,
+          });
+          if (!isCurrentStartupLoad()) return;
+          if (recovery.adopted.length) {
+            adoptedUnsavedAlarmGeneration = true;
+            loaded = { ...loaded, project: recovery.project };
+          }
+        }
         if (loaded) {
           const blocks = await loadClassBlocks().catch(() => null);
           if (!isCurrentStartupLoad()) return;
@@ -5303,13 +6247,23 @@ export default function App() {
           const descriptors = projectClassroomTimeAlarmDescriptors(loadedStartupProject);
           const waitForRegistry = descriptors.length > 0 && !tryReadClassroomAlarmRegistry();
           const preparedAlarms = waitForRegistry
-            ? { project: loadedStartupProject, receipts: [], pausedIdentities: [] }
+            ? {
+              availability: "unavailable" as const,
+              project: loadedStartupProject,
+              receipts: [],
+              deferredReceipts: [],
+              pausedIdentities: [],
+              supersededIdentities: [],
+            }
             : await prepareClassroomAlarmPublication(
                 loadedStartupProject,
                 Date.now(),
                 { resolvePersistedTransactions: true },
               );
-          trackPreparedClassroomAlarmReceipts(preparedAlarms.receipts);
+          trackPreparedClassroomAlarmReceipts([
+            ...preparedAlarms.receipts,
+            ...preparedAlarms.deferredReceipts,
+          ]);
           if (!isCurrentStartupLoad()) {
             if (!await rollbackPreparedClassroomAlarmReceipts(preparedAlarms.receipts)) {
               setErrorMessage("A superseded saved-board alarm preparation could not be rolled back durably.");
@@ -5317,11 +6271,17 @@ export default function App() {
             return;
           }
           const startupProject = preparedAlarms.project;
-          if (waitForRegistry) {
+          if (descriptors.length > 0 && preparedAlarms.availability === "unavailable") {
             deferredStartupAlarmsRef.current = { fileOpenGeneration: startupFileOpenGeneration, descriptors };
             deferAlarmRead();
           }
           slideFramesVisibleRef.current = framesVisible;
+          // A late-opening tab missed the storage event. Publish the fence
+          // synchronously with the project, before hydration can admit edits.
+          supersededClassroomAlarmIdentityKeysRef.current = new Set(
+            preparedAlarms.supersededIdentities.map(classroomAlarmIdentityKey),
+          );
+          if (preparedAlarms.supersededIdentities.length) setErrorMessage(SUPERSEDED_CLASSROOM_ALARM_WARNING);
           projectRef.current = startupProject;
           activeSceneIdRef.current = startupProject.activeSceneId;
           pdfBytesRef.current = loaded.pdfBytes;
@@ -5341,13 +6301,18 @@ export default function App() {
           // A cancellation fence can safely pause stale running metadata from
           // an interrupted prior edit. Persist that correction so the next
           // startup does not have to rediscover the same unsafe generation.
-          skipNextAutosaveEffectRef.current = startupProject === loadedStartupProject;
+          // An adopted generation is not yet in IndexedDB; save it promptly.
+          skipNextAutosaveEffectRef.current = startupProject === loadedStartupProject
+            && !adoptedUnsavedAlarmGeneration;
           setAreSlideFramesVisible(framesVisible);
           if (resumePdf) setWorkspaceMode("pdf");
           if (block) setActiveClass({ block, projectId: startupProject.id });
           setProject(startupProject);
           setPdfBytes(loaded.pdfBytes);
-          if (!await activatePublishedClassroomAlarmReceipts(preparedAlarms.receipts)) {
+          if (!await activatePublishedClassroomAlarmReceipts(
+            preparedAlarms.receipts,
+            { recordUnsavedGenerations: false },
+          )) {
             setErrorMessage("Saved classroom timers were paused because their alarm schedule could not be activated durably.");
           } else if (preparedAlarms.pausedIdentities.length) {
             setErrorMessage("Some saved classroom timers were paused because their prior alarm authority was no longer safe to resume.");
@@ -5359,15 +6324,22 @@ export default function App() {
             Date.now(),
             { resolvePersistedTransactions: true },
           );
-          trackPreparedClassroomAlarmReceipts(preparedAlarms.receipts);
+          trackPreparedClassroomAlarmReceipts([
+            ...preparedAlarms.receipts,
+            ...preparedAlarms.deferredReceipts,
+          ]);
           if (!isCurrentStartupLoad()) {
             await rollbackPreparedClassroomAlarmReceipts(preparedAlarms.receipts);
             return;
           }
+          supersededClassroomAlarmIdentityKeysRef.current.clear();
           projectRef.current = blankProject;
           activeSceneIdRef.current = blankProject.activeSceneId;
           setProject(blankProject);
-          await activatePublishedClassroomAlarmReceipts(preparedAlarms.receipts);
+          await activatePublishedClassroomAlarmReceipts(
+            preparedAlarms.receipts,
+            { recordUnsavedGenerations: false },
+          );
         }
       })
       .catch((error) => {
@@ -5381,6 +6353,7 @@ export default function App() {
           // board must not turn a transient IndexedDB/PDF-integrity failure
           // into permanent data loss before the teacher can recover storage.
           const fallbackProject = createBlankProject();
+          supersededClassroomAlarmIdentityKeysRef.current.clear();
           projectRef.current = fallbackProject;
           activeSceneIdRef.current = fallbackProject.activeSceneId;
           pdfBytesRef.current = {};
@@ -5411,6 +6384,7 @@ export default function App() {
     };
   }, [
     activatePublishedClassroomAlarmReceipts,
+    assertAlarmWriteAuthority,
     deferAlarmRead,
     recordActiveProjectContentSize,
     rollbackPreparedClassroomAlarmReceipts,
@@ -5632,7 +6606,7 @@ export default function App() {
       );
       commitPendingScenePersistence();
       const snapshot = autosaveSnapshotRef.current;
-      if (!snapshot) return;
+      if (!snapshot || alarmWriteFenced(snapshot.project)) return;
       // A late React commit can mark the same snapshot dirty after its exit
       // write was queued. Treat that tuple as already covered, even if a
       // second exit event reset the boolean guard in between.
@@ -5706,7 +6680,7 @@ export default function App() {
         window.clearTimeout(scenePersistenceTimerRef.current);
       }
     };
-  }, [commitLiveScenePersistence, commitPendingScenePersistence, flushAutosave]);
+  }, [alarmWriteFenced, commitLiveScenePersistence, commitPendingScenePersistence, flushAutosave]);
 
   const runSlideFrameAction = useCallback((action: SlideFrameAction) => {
     if (!api) return;
@@ -6044,7 +7018,7 @@ export default function App() {
   }, [api, project?.id, project?.activeSceneId, projectHydrationRevision, loadSceneIntoEditor]);
 
   useEffect(() => {
-    if (!api || !project || switchingSceneRef.current) return;
+    if (!api || !project || switchingSceneRef.current || nativeImageExportOpenRef.current) return;
     const sceneId = hydratedSceneIdRef.current;
     if (!sceneId || classroomTimeSchedulerIndexRef.current.widgetCount === 0) return;
     const scene = project.scenes[sceneId];
@@ -6141,6 +7115,54 @@ export default function App() {
     sceneId: string;
     urls: Map<FileId, DataURL>;
   } | null>(null);
+  const finishNativeImageExport = useCallback(() => {
+    preparingNativeImageExportRef.current = false;
+    nativeImageExportOpenRef.current = false;
+    if (restoreExportOptionsFocusRef.current) {
+      restoreExportOptionsFocusRef.current = false;
+      window.requestAnimationFrame(() => exportOptionsTriggerRef.current?.focus());
+    }
+    if (suspendDarkPdfDisplayRef.current) {
+      suspendDarkPdfDisplayRef.current = false;
+      setDarkPdfDisplayRevision((revision) => revision + 1);
+    }
+    const exportSceneId = hydratedSceneIdRef.current;
+    window.requestAnimationFrame(() => {
+      const currentProject = projectRef.current;
+      if (
+        !api
+        || nativeImageExportOpenRef.current
+        || !currentProject
+        || !exportSceneId
+        || hydratedSceneIdRef.current !== exportSceneId
+        || switchingSceneRef.current
+      ) return;
+      const restored = materializeClassroomTimeSceneForDisplay(
+        api.getSceneElementsIncludingDeleted(),
+        api.getFiles(),
+        currentProject.projectCalendar,
+        deviceClassroomCalendarRef.current,
+        Date.now(),
+        createLocalId,
+        editorThemeRef.current,
+      );
+      if (restored.addedFiles.length) api.addFiles([...restored.addedFiles]);
+      for (const fileId of restored.orphanedFileIds) delete api.getFiles()[fileId];
+      classroomTimeTickFenceRef.current.push({
+        sceneId: exportSceneId,
+        elementFingerprint: classroomTimeElementFingerprint(restored.elements),
+        fileFingerprint: classroomTimeFileFingerprint(api.getFiles()),
+      });
+      if (classroomTimeTickFenceRef.current.length > 8) {
+        classroomTimeTickFenceRef.current.shift();
+      }
+      api.updateScene({
+        elements: restored.elements,
+        captureUpdate: CaptureUpdateAction.NEVER,
+      });
+    });
+  }, [api]);
+
   const handleChange = useCallback<NonNullable<ExcalidrawProps["onChange"]>>((elements, appState, files) => {
     if (autosavePageExitRef.current) return;
     if (api && appState.errorMessage === NATIVE_IMAGE_NOT_ADDED) {
@@ -6176,17 +7198,12 @@ export default function App() {
       }
     }
     const isNativeImageExportOpen = appState.openDialog?.name === "imageExport";
-    if (nativeImageExportOpenRef.current && !isNativeImageExportOpen) {
-      if (restoreExportOptionsFocusRef.current) {
-        restoreExportOptionsFocusRef.current = false;
-        window.requestAnimationFrame(() => exportOptionsTriggerRef.current?.focus());
-      }
-      if (suspendDarkPdfDisplayRef.current) {
-        suspendDarkPdfDisplayRef.current = false;
-        setDarkPdfDisplayRevision((revision) => revision + 1);
-      }
+    if (isNativeImageExportOpen) {
+      preparingNativeImageExportRef.current = false;
+      nativeImageExportOpenRef.current = true;
+    } else if (nativeImageExportOpenRef.current && !preparingNativeImageExportRef.current) {
+      finishNativeImageExport();
     }
-    nativeImageExportOpenRef.current = isNativeImageExportOpen;
     const sidebarTab = appState.openSidebar?.name === "default" ? appState.openSidebar.tab : undefined;
     const redirectNativeSearchToProjectFind = sidebarTab === "search"
       && featurePreferencesRef.current.projectFind
@@ -6495,6 +7512,16 @@ export default function App() {
       }
       const cancellationIdentities = [...cancellationByKey.values()];
       if (cancellationIdentities.length) {
+        const cancellationExpectation = classroomAlarmCancellationExpectation(
+          previousDescriptors,
+          cancellationIdentities,
+          completedClassroomTimeAlarmGenerationsForElements(
+            currentProject.id,
+            previousElements,
+            now,
+          ),
+          now,
+        );
         const cancellationFence: ClassroomTimeSchedulerPublicationFence = {
           project: currentProject,
           activeSceneId: sceneId,
@@ -6505,8 +7532,10 @@ export default function App() {
         };
         void (async () => {
           try {
-            const cancellation = await cancelClassroomAlarmIdentitiesWithReceipt(
-              cancellationIdentities,
+            const cancellation = await cancelExpectedClassroomAlarmGenerationsWithReceipt(
+              cancellationExpectation.jobs,
+              cancellationExpectation.completedGenerations,
+              cancellationExpectation.absentIdentities,
               now,
             );
             if (cancellation.status !== "persisted") {
@@ -6581,6 +7610,13 @@ export default function App() {
               elements: safeElements,
               captureUpdate: CaptureUpdateAction.NEVER,
             });
+            // Registry reconciliation only visits surviving owners. Retire
+            // removed identities after this exact cancellation and publication.
+            for (const identity of cancellation.receipt?.identities ?? []) {
+              if (!nextOwners.has(identity.ownerId)) {
+                supersededClassroomAlarmIdentityKeysRef.current.delete(classroomAlarmIdentityKey(identity));
+              }
+            }
           } catch (error) {
             setErrorMessage(error instanceof Error ? error.message : String(error));
           }
@@ -6733,7 +7769,7 @@ export default function App() {
         });
       });
     }
-  }, [api, checkImageEdit, deferAlarmRead, queueScenePersistence, setFeaturePreference]);
+  }, [api, checkImageEdit, deferAlarmRead, finishNativeImageExport, queueScenePersistence, setFeaturePreference]);
 
   const toggleLibrary = useCallback(() => {
     if (!api) return;
@@ -6989,6 +8025,14 @@ export default function App() {
     const outgoingPdfBytes = pdfBytesRef.current;
     const outgoingBlock = activeClass?.projectId === outgoingProject?.id ? activeClass?.block : undefined;
     const preserveOutgoing = keepOutgoingInRecents || Boolean(outgoingBlock);
+    if (preserveOutgoing && outgoingProject) {
+      try {
+        assertAlarmWriteAuthority(outgoingProject);
+      } catch (error) {
+        setErrorMessage(error instanceof Error ? error.message : String(error));
+        return false;
+      }
+    }
     const parkProject = preserveOutgoing && outgoingProject
       && outgoingProject.id !== loaded.project.id
       && (outgoingBlock || projectNeedsSwitchProtection(outgoingProject))
@@ -6997,10 +8041,23 @@ export default function App() {
     flushAutosave(true);
     await autosaveQueueRef.current.catch(() => undefined);
     if (!isCurrentOperation()) return false;
+    // The completed write may have rejected an older same-tab timer snapshot
+    // or scheduled the ordinary urgent follow-up. Drain that newest outgoing
+    // tuple before alarm cancellation yields to another browser task; the
+    // replacement save below must not race an orphaned autosave timer.
+    if (autosaveTimerRef.current !== null) {
+      window.clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = null;
+    }
+    if (!autosaveSuspendedRef.current && autosaveDirtyRef.current) {
+      flushAutosave(true);
+      await autosaveQueueRef.current.catch(() => undefined);
+      if (!isCurrentOperation()) return false;
+    }
     const resumePdf = Boolean(consumeRecent && featurePreferencesRef.current.pdf
       && loaded.project.scenes[loaded.project.activeSceneId]?.pdfPage);
     let startupProject = resumePdf ? loaded.project : projectForBoardStartup(loaded.project, Boolean(consumeRecent?.classBlock));
-    const replacedAlarmIdentities = replacedClassroomTimeAlarmIdentities(
+    const replacedAlarmExpectation = replacedClassroomTimeAlarmCancellationExpectation(
       outgoingProject ?? null,
       startupProject,
     );
@@ -7010,9 +8067,13 @@ export default function App() {
       outgoingCancellationReceipt = null;
       return restoreAbandonedOpenClassroomAlarms(receipt, outgoingProject ?? null);
     };
-    if (replacedAlarmIdentities.length) {
-      const cancelled = await cancelClassroomAlarmIdentitiesWithReceipt(
-        replacedAlarmIdentities,
+    if (replacedAlarmExpectation.jobs.length
+      || replacedAlarmExpectation.completedGenerations.length
+      || replacedAlarmExpectation.absentIdentities.length) {
+      const cancelled = await cancelExpectedClassroomAlarmGenerationsWithReceipt(
+        replacedAlarmExpectation.jobs,
+        replacedAlarmExpectation.completedGenerations,
+        replacedAlarmExpectation.absentIdentities,
         Date.now(),
       );
       if (cancelled.status !== "persisted" || !cancelled.receipt) {
@@ -7042,6 +8103,16 @@ export default function App() {
       }
       throw error;
     }
+    if (preparedAlarms.availability === "unavailable") {
+      trackPreparedClassroomAlarmReceipts(preparedAlarms.deferredReceipts);
+      if (preparedAlarms.deferredReceipts.length) deferAlarmRead();
+      if (!await restoreOutgoingAlarmsAfterAbandon()) {
+        setErrorMessage("The project was not opened, and its prior classroom timers had to be paused because their exact alarm schedule could not be restored.");
+      } else if (isCurrentOperation()) {
+        setErrorMessage("The project was not opened because classroom alarm storage could not be read safely. Try again after checking browser storage.");
+      }
+      return false;
+    }
     trackPreparedClassroomAlarmReceipts(preparedAlarms.receipts);
     startupProject = preparedAlarms.project;
     if (!isCurrentOperation()) {
@@ -7050,6 +8121,18 @@ export default function App() {
       }
       if (!await restoreOutgoingAlarmsAfterAbandon()) {
         setErrorMessage("The superseded project open was stopped, but its prior classroom timers had to be paused because their exact alarm schedule could not be restored.");
+      }
+      return false;
+    }
+    // A replacement saves before mounting the project. Stop here if the
+    // final registry snapshot already proves that write would be stale.
+    if (preparedAlarms.supersededIdentities.length) {
+      const rolledBack = await rollbackPreparedClassroomAlarmReceipts(preparedAlarms.receipts);
+      const restored = await restoreOutgoingAlarmsAfterAbandon();
+      if (isCurrentOperation()) {
+        setErrorMessage(rolledBack && restored
+          ? "The project was not opened because a newer classroom timer change was saved in another tab. Reload the newer project first."
+          : "The project was not opened because its timers changed in another tab. Some prior alarms could not be restored.");
       }
       return false;
     }
@@ -7103,7 +8186,10 @@ export default function App() {
         parkProject,
         consumeRecent,
         createClassBlock,
-        precommitGuard: preserveOutgoing ? () => {
+        precommitGuard: () => {
+          assertAlarmWriteAuthority(startupProject);
+          if (!preserveOutgoing) return;
+          if (outgoingProject) assertAlarmWriteAuthority(outgoingProject);
           if (
             pdfBytesRef.current !== outgoingPdfBytes
             || (
@@ -7114,7 +8200,7 @@ export default function App() {
           ) {
             throw new Error("The current project changed during the switch. Try again.");
           }
-        } : undefined,
+        },
       },
     ).then((contentSize) => {
       recoveredBlock = contentSize.recoveredBlock;
@@ -7185,6 +8271,14 @@ export default function App() {
     // Only the incoming editor may mark the newly published project ready.
     autosaveStartupReadyRef.current = false;
     pdfBytesRef.current = loaded.pdfBytes;
+    // Storage events during the replacement save still saw the outgoing project.
+    const publishedRegistry = tryReadClassroomAlarmRegistry();
+    const superseded = publishedRegistry
+      ? newerClassroomAlarmIdentitiesInProject(startupProject, publishedRegistry)
+      : preparedAlarms.supersededIdentities;
+    supersededClassroomAlarmIdentityKeysRef.current = new Set(superseded.map(classroomAlarmIdentityKey));
+    if (superseded.length) setErrorMessage(SUPERSEDED_CLASSROOM_ALARM_WARNING);
+    if (!publishedRegistry) deferAlarmRead();
     projectRef.current = startupProject;
     // From this point the incoming project is the synchronously published
     // source of truth. The outgoing cancellation belongs to the successful
@@ -7255,7 +8349,12 @@ export default function App() {
       setAutosaveRecoveryKind(null);
       setAutosaveRecoveryDetail(null);
     }
-    if (!await activatePublishedClassroomAlarmReceipts(preparedAlarms.receipts)) {
+    // Ordinary file-open publication keeps its existing alarm behavior and
+    // records no same-tab recovery markers.
+    if (!await activatePublishedClassroomAlarmReceipts(
+      preparedAlarms.receipts,
+      { recordUnsavedGenerations: false },
+    )) {
       setErrorMessage("The opened project was loaded, but its classroom timers were paused because alarm activation failed.");
     } else if (preparedAlarms.pausedIdentities.length) {
       setErrorMessage("The project opened with some classroom timers paused because their prior alarm authority was no longer safe to resume.");
@@ -7263,15 +8362,16 @@ export default function App() {
   return true;
   }, [
     activeClass,
+    assertAlarmWriteAuthority,
     activatePublishedClassroomAlarmReceipts,
     api,
     beginSceneHydration,
     commitLiveScenePersistence,
     commitPendingScenePersistence,
+    deferAlarmRead,
     finalizePendingPdfUndo,
     flushAutosave,
     isCurrentFileOpenOperation,
-    pausePublishedClassroomAlarmIdentities,
     recordActiveProjectContentSize,
     reportAutosaveFailure,
     restoreAbandonedOpenClassroomAlarms,
@@ -7495,14 +8595,18 @@ export default function App() {
             throw new Error("The annotated PDF was kept open because its recovery copy could not be saved. Download a backup and check local storage.", { cause: error });
           }
         }
-        const removedAlarmIdentities = removedClassroomTimeAlarmIdentities(
+        const removedAlarmExpectation = removedClassroomTimeAlarmCancellationExpectation(
           currentBase,
           nextProject,
         );
         let cancellationReceipt: ClassroomAlarmCancellationReceiptV1 | null = null;
-        if (removedAlarmIdentities.length) {
-          const cancellation = await cancelClassroomAlarmIdentitiesWithReceipt(
-            removedAlarmIdentities,
+        if (removedAlarmExpectation.jobs.length
+          || removedAlarmExpectation.completedGenerations.length
+          || removedAlarmExpectation.absentIdentities.length) {
+          const cancellation = await cancelExpectedClassroomAlarmGenerationsWithReceipt(
+            removedAlarmExpectation.jobs,
+            removedAlarmExpectation.completedGenerations,
+            removedAlarmExpectation.absentIdentities,
             Date.now(),
           );
           if (cancellation.status !== "persisted" || !cancellation.receipt) {
@@ -8094,8 +9198,17 @@ export default function App() {
       if (!candidate) throw new Error("The main board is no longer available.");
       const cancellationFence = beginClassroomTimeAsyncOperation();
       const identities = removedClassroomTimeAlarmIdentities(current, candidate);
+      const cancellationExpectation = removedClassroomTimeAlarmCancellationExpectation(
+        current,
+        candidate,
+      );
       if (identities.length) {
-        const cancellation = await cancelClassroomAlarmIdentitiesWithReceipt(identities, Date.now());
+        const cancellation = await cancelExpectedClassroomAlarmGenerationsWithReceipt(
+          cancellationExpectation.jobs,
+          cancellationExpectation.completedGenerations,
+          cancellationExpectation.absentIdentities,
+          Date.now(),
+        );
         if (cancellation.status !== "persisted") {
           throw new Error("The board could not be cleared because its classroom alarms could not be cancelled safely.");
         }
@@ -8634,6 +9747,7 @@ export default function App() {
         snapshot.pdfBytes,
         {
           forceOverwrite: true, prepared: true, replacePdfBlobs: true,
+          precommitGuard: () => assertAlarmWriteAuthority(snapshot.project),
           unreadableTarget: unreadableTargetRef.current,
           onContentMeasured: (bytes) => recordMeasuredAutosave(snapshot, bytes),
         },
@@ -8679,7 +9793,7 @@ export default function App() {
       setBusyMessage(null);
     }
     if (followupNeeded) flushAutosave(true);
-  }, [autosaveRecoveryDetail, autosaveRecoveryKind, commitCurrentLiveScenePersistence, flushAutosave, recordMeasuredAutosave, reportAutosaveFailure]);
+  }, [assertAlarmWriteAuthority, autosaveRecoveryDetail, autosaveRecoveryKind, commitCurrentLiveScenePersistence, flushAutosave, recordMeasuredAutosave, reportAutosaveFailure]);
 
   const executePdfExport = useCallback(async (
     currentProject: ClassroomProject,
@@ -8903,54 +10017,49 @@ export default function App() {
   }, [api, project]);
 
   const openNativeImageExport = useCallback(async () => {
-    if (!api || !project) return;
+    if (!api || !project || nativeImageExportOpenRef.current) return;
     const requestGeneration = ++nativeImageExportRequestGenerationRef.current;
+    // Scene changes during preparation are not dialog closes. Fence display
+    // refreshes until Excalidraw reports the dialog, then until it closes.
+    preparingNativeImageExportRef.current = true;
+    nativeImageExportOpenRef.current = true;
     setExportOpen(false);
     setBusyMessage("Preparing image export…");
-    let suspendedPdfPreview = false;
-    const showDialog = () => {
-      nativeImageExportOpenRef.current = true;
-      restoreExportOptionsFocusRef.current = true;
-      api.updateScene({
-        appState: {
-          name: project.title,
-          exportWithDarkMode: false,
-          openDialog: { name: "imageExport" },
-        },
-        captureUpdate: CaptureUpdateAction.NEVER,
-      });
-    };
+    let opened = false;
     try {
       await waitForSceneHydrationToSettle(() => switchingSceneRef.current);
       if (requestGeneration !== nativeImageExportRequestGenerationRef.current) return;
-      if (api.getSceneElements().length === 0) return;
-      const capturedAt = Date.now();
-      const liveForExport = api.getSceneElementsIncludingDeleted();
-      const exportRenderContext = classroomTimeRenderContext(
-        liveForExport,
-        project.projectCalendar,
-        deviceClassroomCalendarRef.current,
-        capturedAt,
-        editorThemeRef.current,
-      );
-      const materialized = materializeClassroomTimeWidgetsForExport(
-        liveForExport,
-        capturedAt,
-        exportRenderContext,
-      );
-      if (materialized !== liveForExport && hydratedSceneIdRef.current) {
-        classroomTimeTickFenceRef.current.push({
-          sceneId: hydratedSceneIdRef.current,
-          elementFingerprint: classroomTimeElementFingerprint(materialized),
-          fileFingerprint: classroomTimeFileFingerprint(api.getFiles()),
-        });
-        if (classroomTimeTickFenceRef.current.length > 8) classroomTimeTickFenceRef.current.shift();
-        api.updateScene({ elements: materialized, captureUpdate: CaptureUpdateAction.NEVER });
-        await afterNextPaint();
-      }
+      const sceneId = hydratedSceneIdRef.current;
+      if (!sceneId) return;
+      const projectForImage = () => {
+        const current = projectRef.current;
+        if (!current || current.id !== project.id || switchingSceneRef.current
+          || hydratedSceneIdRef.current !== sceneId) return false;
+        const live = api.getSceneElementsIncludingDeleted();
+        const projected = canonicalizeClassroomTimeWidgetsForClipboard(
+          live,
+          current.projectCalendar,
+          imageExportOwnerIds(live),
+          Date.now(),
+          createLocalId,
+        );
+        if (projected !== live) {
+          classroomTimeTickFenceRef.current.push({
+            sceneId,
+            elementFingerprint: classroomTimeElementFingerprint(projected),
+            fileFingerprint: classroomTimeFileFingerprint(api.getFiles()),
+          });
+          if (classroomTimeTickFenceRef.current.length > 8) classroomTimeTickFenceRef.current.shift();
+          api.updateScene({ elements: projected, captureUpdate: CaptureUpdateAction.NEVER });
+        }
+        return true;
+      };
+      if (!projectForImage()) return;
+      await afterNextPaint();
+      if (requestGeneration !== nativeImageExportRequestGenerationRef.current
+        || switchingSceneRef.current || hydratedSceneIdRef.current !== sceneId) return;
       const scene = currentSceneRef.current;
       if (scene?.pdfPage) {
-        suspendedPdfPreview = true;
         suspendDarkPdfDisplayRef.current = true;
         darkPdfPreviewGenerationRef.current += 1;
         for (const controller of darkPdfRenderControllersRef.current) controller.abort();
@@ -8974,24 +10083,28 @@ export default function App() {
         }
         await afterNextPaint();
       }
-      if (requestGeneration !== nativeImageExportRequestGenerationRef.current) {
-        if (suspendedPdfPreview && suspendDarkPdfDisplayRef.current) {
-          suspendDarkPdfDisplayRef.current = false;
-          setDarkPdfDisplayRevision((revision) => revision + 1);
-        }
-        return;
-      }
-      showDialog();
+      // Read the live scene again after paint and PDF replacement. No await
+      // may separate this projection from the dialog's scene snapshot.
+      if (requestGeneration !== nativeImageExportRequestGenerationRef.current || !projectForImage()) return;
+      restoreExportOptionsFocusRef.current = true;
+      api.updateScene({
+        appState: {
+          name: project.title,
+          exportWithDarkMode: false,
+          openDialog: { name: "imageExport" },
+        },
+        captureUpdate: CaptureUpdateAction.NEVER,
+      });
+      opened = true;
     } catch (error) {
-      if (suspendedPdfPreview && !nativeImageExportOpenRef.current) {
-        suspendDarkPdfDisplayRef.current = false;
-        setDarkPdfDisplayRevision((revision) => revision + 1);
-      }
       setErrorMessage(error instanceof Error ? error.message : String(error));
     } finally {
+      if (!opened && requestGeneration === nativeImageExportRequestGenerationRef.current) {
+        finishNativeImageExport();
+      }
       setBusyMessage(null);
     }
-  }, [api, project, retireActiveDarkPdfDisplayFile]);
+  }, [api, finishNativeImageExport, project, retireActiveDarkPdfDisplayFile]);
 
   const openEquationEditor = useCallback(() => {
     if (!api) return;
@@ -9150,9 +10263,36 @@ export default function App() {
     registry: ClassroomAlarmRegistryV1,
   ) => {
     try {
-      pendingAlarmReadRef.current = false;
-      setAlarmReadWarning(false);
+      const finishVerification = () => {
+        pendingAlarmReadRef.current = false;
+        setAlarmReadWarning(false);
+      };
       const now = Date.now();
+      const publishedProject = projectRef.current;
+      if (!publishedProject) return;
+      const superseded = newerClassroomAlarmIdentitiesInProject(
+        publishedProject,
+        registry,
+        now,
+      );
+      const supersededKeys = new Set(superseded.map(classroomAlarmIdentityKey));
+      for (const ownerId of classroomTimeOwnerIds(publishedProject)) {
+        for (const target of ["timer", "pomodoro"] as const) {
+          const key = classroomAlarmIdentityKey({
+            sourceProjectId: publishedProject.id,
+            ownerId,
+            target,
+          });
+          if (supersededKeys.has(key)) {
+            supersededClassroomAlarmIdentityKeysRef.current.add(key);
+          } else {
+            supersededClassroomAlarmIdentityKeysRef.current.delete(key);
+          }
+        }
+      }
+      if (superseded.length) {
+        setErrorMessage(SUPERSEDED_CLASSROOM_ALARM_WARNING);
+      }
       const baseProject = commitCurrentLiveScenePersistence() ?? projectRef.current;
       if (!baseProject) return;
       const safeProject = pauseUnauthorizedClassroomTimeWidgetsInProject(
@@ -9161,7 +10301,11 @@ export default function App() {
         now,
         classroomTimeStagedTransactionIdsRef.current,
       );
-      if (safeProject === baseProject) return;
+      if (safeProject === baseProject) {
+        finishVerification();
+        if (supersededClassroomAlarmIdentityKeysRef.current.size === 0) flushAutosave(true);
+        return;
+      }
       classroomTimeAsyncOperationGenerationRef.current += 1;
       assertProjectFitsContentBudget(safeProject, pdfBytesRef.current);
       const sceneId = hydratedSceneIdRef.current;
@@ -9200,6 +10344,7 @@ export default function App() {
           captureUpdate: CaptureUpdateAction.NEVER,
         });
       }
+      finishVerification();
       flushAutosave(true);
     } catch (error) {
       setErrorMessage(error instanceof Error ? error.message : String(error));
@@ -9228,51 +10373,69 @@ export default function App() {
   const verifyDeferredClassroomAlarms = useCallback(async () => {
     let registry = tryReadClassroomAlarmRegistry();
     if (!registry) return;
+    pruneResolvedClassroomAlarmTransactionIds(
+      classroomTimeStagedTransactionIdsRef.current,
+      registry,
+    );
     const startup = deferredStartupAlarmsRef.current;
-    if (startup && startup.fileOpenGeneration === fileOpenGenerationRef.current) {
-      // A power loss may have left a published Start awaiting activation.
-      // Only finish that exact transaction from the original local lesson.
-      // Never reserve a job just because it is missing on a later read.
-      for (const receipt of listStagedClassroomAlarmTransactions(registry)) {
-        if (!receipt.stagedJobs.every((job) => startup.descriptors.some((descriptor) => (
-          classroomAlarmJobMatchesDescriptor(job, descriptor)
-        )))) continue;
-        const stillPublished = () => startup.fileOpenGeneration === fileOpenGenerationRef.current
-          && !!projectRef.current
-          && classroomAlarmTransactionReceiptMatchesProject(receipt, projectRef.current);
-        if (!stillPublished()) continue;
-        const pending = receipt.stagedJobs.map(pendingClassroomAlarmJob);
-        const isCurrentStage = (snapshot: ClassroomAlarmRegistryV1) => (
-          matchStagedClassroomAlarmTransaction(snapshot, pending, Date.now())?.transactionId === receipt.transactionId
-        );
-        if (!isCurrentStage(registry)) continue;
-        try {
-          await activateClassroomAlarmTransaction(receipt, Date.now(), undefined, stillPublished);
-        } catch {
-          // A competing change can retire the receipt while waiting for the
-          // lock. Resolve against the current jobs, never cancel by identity.
-        }
-        registry = tryReadClassroomAlarmRegistry();
-        if (!registry) return;
-        // A failed write can leave the exact job staged. Retry on a later
-        // tick only while both the lesson and the durable receipt match.
-        if (stillPublished() && isCurrentStage(registry)) return;
+    const startupIsCurrent = !!startup
+      && startup.fileOpenGeneration === fileOpenGenerationRef.current;
+    // A power loss, activation interruption, or unavailable rollback read can
+    // leave an exact stage awaiting resolution. Activate it only when the
+    // current published lesson still contains every staged generation;
+    // otherwise roll back that exact receipt. Never recreate a missing job or
+    // cancel by identity.
+    for (const receipt of listStagedClassroomAlarmTransactions(registry)) {
+      const tracked = classroomTimeStagedTransactionIdsRef.current.has(receipt.transactionId);
+      const matchesStartup = startupIsCurrent && receipt.stagedJobs.every((job) => (
+        startup.descriptors.some((descriptor) => classroomAlarmJobMatchesDescriptor(job, descriptor))
+      ));
+      if (!tracked && !matchesStartup) continue;
+      const pending = receipt.stagedJobs.map(pendingClassroomAlarmJob);
+      const isCurrentStage = (snapshot: ClassroomAlarmRegistryV1) => (
+        matchStagedClassroomAlarmTransaction(snapshot, pending, Date.now())?.transactionId
+          === receipt.transactionId
+      );
+      if (!isCurrentStage(registry)) continue;
+      const stillPublished = () => !!projectRef.current
+        && classroomAlarmTransactionReceiptMatchesProject(receipt, projectRef.current);
+      try {
+        const published = stillPublished();
+        if (published) recordUnsavedClassroomAlarmJobs(receipt.stagedJobs);
+        const result = published
+          ? await activateClassroomAlarmTransaction(receipt, Date.now(), undefined, stillPublished)
+          : await rollbackClassroomAlarmTransaction(receipt, Date.now());
+        if (result.readUnavailable) return;
+      } catch {
+        // A competing change can retire the receipt while waiting for the
+        // lock. Resolve against the current registry, never by identity.
       }
+      registry = tryReadClassroomAlarmRegistry();
+      if (!registry) return;
+      pruneResolvedClassroomAlarmTransactionIds(
+        classroomTimeStagedTransactionIdsRef.current,
+        registry,
+      );
+      // A failed write can leave the exact job staged. Retry on a later tick
+      // without publishing a guessed pause.
+      if (isCurrentStage(registry)) return;
     }
     deferredStartupAlarmsRef.current = null;
     reconcileExternalClassroomAlarmRegistry(registry);
-  }, [reconcileExternalClassroomAlarmRegistry]);
+  }, [reconcileExternalClassroomAlarmRegistry, recordUnsavedClassroomAlarmJobs]);
 
   // Build and validate the edit from the current scene *after* waiting for
   // the lock but *before* removing an alarm. A capacity or Undo rejection must
   // leave the original alarm intact. Publish only the candidate we validated.
   const applyClassroomTimeWidgetEdit = useCallback(async (
     fence: ClassroomTimeSchedulerPublicationFence,
-    identities: readonly ClassroomAlarmIdentity[],
+    expectation: ClassroomAlarmCancellationExpectation,
     prepare: () => () => void,
     nowMs = Date.now(),
   ): Promise<boolean> => {
-    if (!identities.length) {
+    if (!expectation.jobs.length
+      && !expectation.completedGenerations.length
+      && !expectation.absentIdentities.length) {
       const publish = prepare();
       publish();
       return true;
@@ -9281,17 +10444,24 @@ export default function App() {
     try {
       let publish: (() => void) | undefined;
       let preparationError: unknown;
-      const cancellation = await cancelClassroomAlarmIdentitiesWithReceipt(identities, nowMs, undefined, () => {
-        if (!isCurrentClassroomTimeAsyncOperation(fence, true)) {
-          throw new DOMException("The board changed before the alarm write.", "AbortError");
-        }
-        try {
-          publish = prepare();
-        } catch (error) {
-          preparationError = error;
-          throw error;
-        }
-      });
+      const cancellation = await cancelExpectedClassroomAlarmGenerationsWithReceipt(
+        expectation.jobs,
+        expectation.completedGenerations,
+        expectation.absentIdentities,
+        nowMs,
+        undefined,
+        () => {
+          if (!isCurrentClassroomTimeAsyncOperation(fence, true)) {
+            throw new DOMException("The board changed before the alarm write.", "AbortError");
+          }
+          try {
+            publish = prepare();
+          } catch (error) {
+            preparationError = error;
+            throw error;
+          }
+        },
+      );
       if (preparationError) throw preparationError;
       const cancelled = !!cancellation.receipt?.cancelledJobs.length;
       if (!isCurrentClassroomTimeAsyncOperation(fence, true) || isAbortLikeError(cancellation.error)) {
@@ -9357,24 +10527,10 @@ export default function App() {
             );
           }
         }
-        const safeDescriptors = activeClassroomTimeAlarmDescriptors(
-          currentProject.id,
-          [replaceClassroomTimeMetadata(anchor, safeMetadata)],
-        );
-        const cancelledIdentities = oldDescriptors.filter((descriptor) => {
-          const retained = safeDescriptors.find((candidate) => candidate.id === descriptor.id);
-          return !retained || !classroomAlarmJobMatchesDescriptor(
-            classroomAlarmJobFromDescriptor(descriptor),
-            retained,
-          );
-        }).map((descriptor) => ({
-          sourceProjectId: descriptor.sourceProjectId,
-          ownerId: descriptor.ownerId,
-          target: descriptor.target,
-        }));
+        const cancellation = customizedClassroomAlarmCancellationExpectation(currentProject.id, anchor, safeMetadata);
         if (!await applyClassroomTimeWidgetEdit(
           operationFence,
-          cancelledIdentities,
+          cancellation,
           () => {
             // Cancel, Escape or unmount can retire this draft while another
             // tab holds the alarm lock. Check before cancelling the old job.
@@ -9385,7 +10541,7 @@ export default function App() {
         if (signal.aborted) return;
         setClassroomTimeDialog((current) => current === classroomTimeDialog ? null : current);
         showClassroomTimeConfirmationToast(
-          cancelledIdentities.length
+          cancellation.jobs.length || cancellation.completedGenerations.length || cancellation.absentIdentities.length
             ? "Classroom time widget updated. Changed alarms are paused until you press Start."
             : "Classroom time widget updated.",
         );
@@ -9627,7 +10783,6 @@ export default function App() {
     const execute = async () => {
       let operationFence: ClassroomTimeSchedulerPublicationFence | null = null;
       let stagedReceipt: ClassroomAlarmTransactionReceiptV1 | null = null;
-      let stagedIdentity: ClassroomAlarmIdentity | null = null;
       try {
         operationFence = beginClassroomTimeAsyncOperation();
         if (!operationFence) return;
@@ -9669,7 +10824,6 @@ export default function App() {
           ownerId: selection.ownerId,
           target,
         } as const;
-        stagedIdentity = identity;
         const wallNowMs = Date.now();
         const nowMs = command === "start" || command === "skip"
           ? nextClassroomAlarmGenerationStartMs(
@@ -9688,13 +10842,40 @@ export default function App() {
           currentProject.id,
           [replaceClassroomTimeMetadata(anchor, metadata)],
         ).find((candidate) => candidate.id === `${selection.ownerId}:${target}`);
+        const previousRuntime = liveMetadata.kind === "timer" && target === "timer"
+          ? liveMetadata.runtime
+          : liveMetadata.kind === "pomodoro" && target === "pomodoro"
+            ? liveMetadata.runtime
+            : liveMetadata.kind === "dashboard" && target === "timer"
+              ? liveMetadata.timerRuntime
+              : liveMetadata.kind === "dashboard" && target === "pomodoro"
+                ? liveMetadata.pomodoroRuntime
+                : null;
         const mustCancel = command === "pause"
           || command === "reset"
-          || (command === "skip" && !descriptor);
+          || (command === "skip" && !descriptor)
+          || (command === "add-minute" && (
+            previousRuntime?.status === "completed"
+            || (previousRuntime?.status === "running"
+              && previousRuntime.deadlineMs !== null && previousRuntime.deadlineMs <= nowMs)
+          ));
         if (mustCancel) {
+          const previousDescriptor = activeClassroomTimeAlarmDescriptors(
+            currentProject.id,
+            [anchor],
+          ).find((candidate) => candidate.id === `${selection.ownerId}:${target}`);
           if (!await applyClassroomTimeWidgetEdit(
             operationFence,
-            [identity],
+            classroomAlarmCancellationExpectation(
+              previousDescriptor ? [previousDescriptor] : [],
+              [identity],
+              completedClassroomTimeAlarmGenerationsForElements(
+                currentProject.id,
+                [anchor],
+                nowMs,
+              ),
+              nowMs,
+            ),
             () => prepareLiveClassroomTimeWidgetUpdate(selection.ownerId, metadata),
             nowMs,
           )) return;
@@ -9711,7 +10892,11 @@ export default function App() {
               if (!isCurrentClassroomTimeAsyncOperation(fence, true)) {
                 throw new Error("This timer adjustment was superseded.");
               }
-              return prepareLiveClassroomTimeWidgetUpdate(selection.ownerId, metadata);
+              const publish = prepareLiveClassroomTimeWidgetUpdate(selection.ownerId, metadata);
+              // Runs inside the registry lock turn, immediately before the
+              // extended deadline becomes pending.
+              recordUnsavedClassroomAlarmGeneration(currentProject.id, metadata, descriptor);
+              return publish;
             },
           );
           if (adjustment.status !== "persisted") {
@@ -9735,7 +10920,7 @@ export default function App() {
           trackPreparedClassroomAlarmReceipts([stagedReceipt]);
           if (!isCurrentClassroomTimeAsyncOperation(operationFence, true)) {
             if (!await rollbackPreparedClassroomAlarmReceipts([stagedReceipt])) {
-              pausePublishedClassroomAlarmIdentities([identity]);
+              pausePublishedClassroomAlarmJobs(stagedReceipt.stagedJobs.map(pendingClassroomAlarmJob));
               throw new Error("A superseded classroom alarm could not be rolled back durably.");
             }
             return;
@@ -9763,6 +10948,27 @@ export default function App() {
             classroomTimeAlarmNoticeAfterSupersedingJob(current, publishedReceipt.stagedJobs[0].id)
           ));
         }
+        const identityKey = classroomAlarmIdentityKey(identity);
+        const latestRegistry = tryReadClassroomAlarmRegistry();
+        const latestProject = projectRef.current;
+        if (!latestRegistry || !latestProject) {
+          // A successful local UI update is not proof that this tab owns the
+          // alarm identity. Keep any stale-tab autosave fence until a registry
+          // read can verify that no remote generation supersedes this view.
+          supersededClassroomAlarmIdentityKeysRef.current.add(identityKey);
+          deferAlarmRead();
+        } else if (newerClassroomAlarmIdentitiesInProject(
+          latestProject,
+          latestRegistry,
+          Date.now(),
+        ).some((candidate) => classroomAlarmIdentityKey(candidate) === identityKey)) {
+          supersededClassroomAlarmIdentityKeysRef.current.add(identityKey);
+        } else {
+          supersededClassroomAlarmIdentityKeysRef.current.delete(identityKey);
+        }
+        if (supersededClassroomAlarmIdentityKeysRef.current.size === 0) {
+          window.requestAnimationFrame(() => flushAutosave(true));
+        }
         return true;
       } catch (error) {
         if (
@@ -9770,8 +10976,10 @@ export default function App() {
           && classroomTimeStagedTransactionIdsRef.current.has(stagedReceipt.transactionId)
         ) {
           const rolledBack = await rollbackPreparedClassroomAlarmReceipts([stagedReceipt]);
-          if (!rolledBack && stagedIdentity) {
-            pausePublishedClassroomAlarmIdentities([stagedIdentity]);
+          if (!rolledBack) {
+            pausePublishedClassroomAlarmJobs(
+              stagedReceipt.stagedJobs.map(pendingClassroomAlarmJob),
+            );
           }
         }
         setErrorMessage(error instanceof Error ? error.message : String(error));
@@ -9795,11 +11003,14 @@ export default function App() {
     api,
     activatePublishedClassroomAlarmReceipts,
     beginClassroomTimeAsyncOperation,
+    deferAlarmRead,
+    flushAutosave,
     isCurrentClassroomTimeAsyncOperation,
-    pausePublishedClassroomAlarmIdentities,
+    pausePublishedClassroomAlarmJobs,
     applyClassroomTimeWidgetEdit,
     prepareLiveClassroomTimeWidgetUpdate,
     presentationClassroomTimeSelection,
+    recordUnsavedClassroomAlarmGeneration,
     rollbackPreparedClassroomAlarmReceipts,
     selectedClassroomTime,
     trackPreparedClassroomAlarmReceipts,
@@ -9876,10 +11087,19 @@ export default function App() {
       try {
         const currentProject = projectRef.current;
         if (!currentProject) return;
-        const applied = await applyClassroomTimeWidgetEdit(operationFence, [
-          { sourceProjectId: currentProject.id, ownerId, target: "timer" },
-          { sourceProjectId: currentProject.id, ownerId, target: "pomodoro" },
-        ], () => {
+        const removalIdentities = (["timer", "pomodoro"] as const).map((target) => ({
+          sourceProjectId: currentProject.id,
+          ownerId,
+          target,
+        }));
+        const applied = await applyClassroomTimeWidgetEdit(
+          operationFence,
+          classroomAlarmCancellationExpectation(
+            projectClassroomTimeAlarmDescriptors(currentProject),
+            removalIdentities,
+            projectCompletedClassroomTimeAlarmGenerations(currentProject),
+          ),
+          () => {
           const now = Date.now();
           const baseProject = commitCurrentLiveScenePersistence();
           const scene = baseProject?.scenes[sceneId];
@@ -9924,7 +11144,8 @@ export default function App() {
             flushAutosave(true);
             setSelectedClassroomTime(null);
           };
-        });
+          },
+        );
         if (applied) showClassroomTimeConfirmationToast(action === "convert"
           ? "Widget converted to ordinary editable elements."
           : "Classroom time widget deleted. Use Undo to restore it.");
@@ -9958,12 +11179,19 @@ export default function App() {
     let preparedProjectPublished = false;
     try {
       const prepared = await prepareClassroomAlarmPublication(currentProject, nowMs);
+      if (prepared.availability === "unavailable") {
+        trackPreparedClassroomAlarmReceipts(prepared.deferredReceipts);
+        deferAlarmRead();
+        return;
+      }
       preparedReceipts = prepared.receipts;
       trackPreparedClassroomAlarmReceipts(prepared.receipts);
       if (!isCurrentClassroomTimeAsyncOperation(operationFence)) {
         if (!await rollbackPreparedClassroomAlarmReceipts(prepared.receipts)) {
-          pausePublishedClassroomAlarmIdentities(
-            classroomAlarmIdentitiesForTransactionReceipts(prepared.receipts),
+          pausePublishedClassroomAlarmJobs(
+            prepared.receipts.flatMap((receipt) => (
+              receipt.stagedJobs.map(pendingClassroomAlarmJob)
+            )),
           );
           setErrorMessage("A superseded classroom alarm recovery could not be rolled back durably.");
         }
@@ -10008,10 +11236,11 @@ export default function App() {
       preparedReceipts = [];
     } catch (error) {
       if (preparedReceipts.length) {
-        const identities = classroomAlarmIdentitiesForTransactionReceipts(preparedReceipts);
         const rolledBack = await rollbackPreparedClassroomAlarmReceipts(preparedReceipts);
         if (!rolledBack || preparedProjectPublished) {
-          pausePublishedClassroomAlarmIdentities(identities);
+          pausePublishedClassroomAlarmJobs(preparedReceipts.flatMap((receipt) => (
+            receipt.stagedJobs.map(pendingClassroomAlarmJob)
+          )));
         }
       }
       setErrorMessage(error instanceof Error ? error.message : String(error));
@@ -10023,7 +11252,7 @@ export default function App() {
     deferAlarmRead,
     flushAutosave,
     isCurrentClassroomTimeAsyncOperation,
-    pausePublishedClassroomAlarmIdentities,
+    pausePublishedClassroomAlarmJobs,
     rollbackPreparedClassroomAlarmReceipts,
     stageProjectMutationForAutosave,
     trackPreparedClassroomAlarmReceipts,
@@ -10187,6 +11416,7 @@ export default function App() {
         orphanedFileIds: readonly FileId[];
       } | null = null;
       const autoStartDescriptorsByIdentity = new Map<string, ClassroomTimeAlarmDescriptor>();
+      const autoStartPredecessorsByIdentity = new Map<string, ClassroomTimeAlarmDescriptor>();
 
       const transitionSceneIds = [...schedulerIndex.scenes.values()]
         .filter((entry) => (
@@ -10210,6 +11440,12 @@ export default function App() {
           if (element.isDeleted) return element;
           const metadata = classroomTimeWidgetMetadata(element);
           if (!metadata) return element;
+          if (previousAlarmDescriptors.some((descriptor) => (
+            descriptor.ownerId === metadata.ownerId
+            && supersededClassroomAlarmIdentityKeysRef.current.has(
+              classroomAlarmIdentityKey(descriptor),
+            )
+          ))) return element;
           // Reads may recover partway through this tick. Wait for the next
           // verified snapshot before a Pomodoro can start a new alarm.
           if (pendingAlarmReadRef.current && previousAlarmDescriptors.some(
@@ -10254,6 +11490,17 @@ export default function App() {
             throw new Error("A classroom alarm identity was advanced inconsistently across project scenes.");
           }
           autoStartDescriptorsByIdentity.set(key, descriptor);
+          const predecessor = previousAlarmDescriptors.find((candidate) => (
+            classroomAlarmIdentityKey(candidate) === key
+          ));
+          const existingPredecessor = autoStartPredecessorsByIdentity.get(key);
+          if (predecessor && existingPredecessor && !classroomAlarmJobMatchesDescriptor(
+            classroomAlarmJobFromDescriptor(existingPredecessor),
+            predecessor,
+          )) {
+            throw new Error("A classroom alarm predecessor was advanced inconsistently across project scenes.");
+          }
+          if (predecessor) autoStartPredecessorsByIdentity.set(key, predecessor);
         }
         const files = mergeSceneFiles(
           sourceFiles,
@@ -10300,6 +11547,12 @@ export default function App() {
             !blockedAutoStartKeys.has(classroomAlarmIdentityKey(descriptor))
           ));
           const requestedJobs = reservableAutoStarts.map(classroomAlarmJobFromDescriptor);
+          const previousJobs = requestedJobs.flatMap((job) => {
+            const predecessor = autoStartPredecessorsByIdentity.get(
+              classroomAlarmIdentityKey(job),
+            );
+            return predecessor ? [classroomAlarmJobFromDescriptor(predecessor)] : [];
+          });
           let reservationFailure: unknown = null;
           if (requestedJobs.length) {
             const expectedFence: ClassroomTimeSchedulerPublicationFence = {
@@ -10315,7 +11568,12 @@ export default function App() {
                 : null,
             };
             try {
-              const reservation = await stageSchedulerClassroomAlarmJobs(requestedJobs, now);
+              const reservation = await stageSchedulerClassroomAlarmJobs(
+                requestedJobs,
+                now,
+                undefined,
+                previousJobs,
+              );
               if (reservation.status === "persisted" && reservation.receipt) {
                 stagedSchedulerReceipt = reservation.receipt;
                 trackPreparedClassroomAlarmReceipts([stagedSchedulerReceipt]);
@@ -10349,8 +11607,8 @@ export default function App() {
                 stagedSchedulerReceipt
                 && !await rollbackPreparedClassroomAlarmReceipts([stagedSchedulerReceipt])
               ) {
-                pausePublishedClassroomAlarmIdentities(
-                  classroomAlarmIdentitiesForTransactionReceipts([stagedSchedulerReceipt]),
+                pausePublishedClassroomAlarmJobs(
+                  stagedSchedulerReceipt.stagedJobs.map(pendingClassroomAlarmJob),
                 );
                 setErrorMessage("A superseded Pomodoro alarm could not be rolled back durably. Reload this board before relying on that timer.");
               }
@@ -10479,11 +11737,10 @@ export default function App() {
           stagedSchedulerReceipt.transactionId,
         )
       ) {
-        const identities = classroomAlarmIdentitiesForTransactionReceipts([
-          stagedSchedulerReceipt,
-        ]);
         if (!await rollbackPreparedClassroomAlarmReceipts([stagedSchedulerReceipt])) {
-          pausePublishedClassroomAlarmIdentities(identities);
+          pausePublishedClassroomAlarmJobs(
+            stagedSchedulerReceipt.stagedJobs.map(pendingClassroomAlarmJob),
+          );
         }
       }
       setErrorMessage(error instanceof Error ? error.message : String(error));
@@ -10496,7 +11753,7 @@ export default function App() {
     deliverClassroomAlarmBatch,
     flushAutosave,
     isCurrentClassroomTimeAsyncOperation,
-    pausePublishedClassroomAlarmIdentities,
+    pausePublishedClassroomAlarmJobs,
     rollbackPreparedClassroomAlarmReceipts,
     stageProjectMutationForAutosave,
     trackPreparedClassroomAlarmReceipts,
@@ -11718,7 +12975,7 @@ export default function App() {
   useEffect(() => {
     if (!featurePreferences.obsCaptureArea || !api || presentation) return;
     nativeImageExportRequestGenerationRef.current += 1;
-    nativeImageExportOpenRef.current = false;
+    if (nativeImageExportOpenRef.current) finishNativeImageExport();
     pendingProjectSearchTargetRef.current = null;
     resetTransientPointerTools();
     if (slideFrameDrawingActiveRef.current) stopSlideFrameDrawing();
@@ -11759,6 +13016,7 @@ export default function App() {
   }, [
     api,
     featurePreferences.obsCaptureArea,
+    finishNativeImageExport,
     presentation,
     resetTransientPointerTools,
     stopSlideFrameDrawing,
@@ -13375,10 +14633,16 @@ export default function App() {
         currentProject,
         cleared.project,
       );
+      const cancellationExpectation = removedClassroomTimeAlarmCancellationExpectation(
+        currentProject,
+        cleared.project,
+      );
       let cancellationReceipt: ClassroomAlarmCancellationReceiptV1 | null = null;
       if (cancelledAlarmIdentities.length) {
-        const cancellation = await cancelClassroomAlarmIdentitiesWithReceipt(
-          cancelledAlarmIdentities,
+        const cancellation = await cancelExpectedClassroomAlarmGenerationsWithReceipt(
+          cancellationExpectation.jobs,
+          cancellationExpectation.completedGenerations,
+          cancellationExpectation.absentIdentities,
           now,
         );
         if (cancellation.status !== "persisted" || !cancellation.receipt) {
@@ -13793,10 +15057,16 @@ export default function App() {
         currentProject,
         deleted.project,
       );
+      const cancellationExpectation = removedClassroomTimeAlarmCancellationExpectation(
+        currentProject,
+        deleted.project,
+      );
       let cancellationReceipt: ClassroomAlarmCancellationReceiptV1 | null = null;
       if (cancelledAlarmIdentities.length) {
-        const cancellation = await cancelClassroomAlarmIdentitiesWithReceipt(
-          cancelledAlarmIdentities,
+        const cancellation = await cancelExpectedClassroomAlarmGenerationsWithReceipt(
+          cancellationExpectation.jobs,
+          cancellationExpectation.completedGenerations,
+          cancellationExpectation.absentIdentities,
           Date.now(),
         );
         if (cancellation.status !== "persisted" || !cancellation.receipt) {
@@ -13894,10 +15164,16 @@ export default function App() {
           currentProject,
           deleted.project,
         );
+        const cancellationExpectation = removedClassroomTimeAlarmCancellationExpectation(
+          currentProject,
+          deleted.project,
+        );
         let cancellationReceipt: ClassroomAlarmCancellationReceiptV1 | null = null;
         if (cancelledAlarmIdentities.length) {
-          const cancellation = await cancelClassroomAlarmIdentitiesWithReceipt(
-            cancelledAlarmIdentities,
+          const cancellation = await cancelExpectedClassroomAlarmGenerationsWithReceipt(
+            cancellationExpectation.jobs,
+            cancellationExpectation.completedGenerations,
+            cancellationExpectation.absentIdentities,
             Date.now(),
           );
           if (cancellation.status !== "persisted" || !cancellation.receipt) {
@@ -14570,74 +15846,136 @@ export default function App() {
     return () => document.removeEventListener("paste", handleDocumentPasteCapture, true);
   }, [api, insertDroppedLocalImage]);
 
-  const handleEditorCopyCapture = useCallback((event: ReactClipboardEvent<HTMLDivElement>) => {
-    if (!api || switchingSceneRef.current || !projectRef.current) return;
-    const target = event.target instanceof Element ? event.target : null;
-    if (isEditableKeyboardTarget(target)) return;
-    const appState = api.getAppState();
-    const visibleElements = api.getSceneElements();
-    const selectedOwners = new Set(visibleElements.flatMap((element) => {
-      if (!appState.selectedElementIds[element.id]) return [];
-      const ownerId = classroomTimeWidgetOwnerId(element);
-      return ownerId ? [ownerId] : [];
-    }));
-    if (!selectedOwners.size) return;
-    const prepared = attachProjectCalendarTransferCache(
-      visibleElements,
-      projectRef.current,
-      selectedOwners,
-    );
-    if (prepared === visibleElements) return;
-    const preparedById = new Map(prepared.map((element) => [element.id, element]));
-    const liveElements = api.getSceneElementsIncludingDeleted();
-    const nextElements = liveElements.map((element) => {
-      const ownerId = classroomTimeWidgetOwnerId(element);
-      return ownerId && selectedOwners.has(ownerId)
-        ? preparedById.get(element.id) ?? element
-        : element;
-    });
-    if (nextElements.every((element, index) => element === liveElements[index])) return;
-    const sceneId = activeSceneIdRef.current;
-    if (!sceneId) return;
-    classroomTimeTickFenceRef.current.push({
-      sceneId,
-      elementFingerprint: classroomTimeElementFingerprint(nextElements),
-      fileFingerprint: classroomTimeFileFingerprint(api.getFiles()),
-    });
-    if (classroomTimeTickFenceRef.current.length > 8) classroomTimeTickFenceRef.current.shift();
-    api.updateScene({ elements: nextElements, captureUpdate: CaptureUpdateAction.NEVER });
-    if (classroomTimeClipboardRestoreTimerRef.current !== null) {
-      window.clearTimeout(classroomTimeClipboardRestoreTimerRef.current);
-    }
-    classroomTimeClipboardRestoreTimerRef.current = window.setTimeout(() => {
-      classroomTimeClipboardRestoreTimerRef.current = null;
-      if (!api || switchingSceneRef.current || activeSceneIdRef.current !== sceneId) return;
-      const currentElements = api.getSceneElementsIncludingDeleted();
-      let changed = false;
-      const restored = currentElements.map((element) => {
-        const metadata = classroomTimeWidgetMetadata(element);
-        if (
-          !metadata
-          || (metadata.kind !== "calendar" && metadata.kind !== "dashboard")
-          || !selectedOwners.has(metadata.ownerId)
-          || metadata.calendar.transferCache === null
-        ) return element;
-        changed = true;
-        return replaceClassroomTimeMetadata(element, {
-          ...metadata,
-          calendar: { ...metadata.calendar, transferCache: null },
-        });
+  const prepareEditorClipboardProjection = useCallback((image = false): boolean => {
+    if (!api || switchingSceneRef.current || !projectRef.current) return false;
+    try {
+      const visibleElements = api.getSceneElements();
+      const projectedOwners = image
+        ? imageExportOwnerIds(visibleElements)
+        : effectiveClassroomTimeClipboardOwnerIds(visibleElements, api.getAppState());
+      if (!projectedOwners.size) return true;
+      const canonical = canonicalizeClassroomTimeWidgetsForClipboard(
+        visibleElements,
+        projectRef.current.projectCalendar,
+        projectedOwners,
+        Date.now(),
+        createLocalId,
+      );
+      const prepared = image
+        ? canonical
+        : attachProjectCalendarTransferCache(
+            canonical,
+            projectRef.current,
+            projectedOwners,
+          );
+      if (prepared === visibleElements) return true;
+      const preparedById = new Map(prepared.map((element) => [element.id, element]));
+      const liveElements = api.getSceneElementsIncludingDeleted();
+      const nextElements = liveElements.map((element) => {
+        const ownerId = classroomTimeWidgetOwnerId(element);
+        return ownerId && projectedOwners.has(ownerId)
+          ? preparedById.get(element.id) ?? element
+          : element;
       });
-      if (!changed) return;
+      if (nextElements.every((element, index) => element === liveElements[index])) return true;
+      const sceneId = activeSceneIdRef.current;
+      if (!sceneId) return false;
       classroomTimeTickFenceRef.current.push({
         sceneId,
-        elementFingerprint: classroomTimeElementFingerprint(restored),
+        elementFingerprint: classroomTimeElementFingerprint(nextElements),
         fileFingerprint: classroomTimeFileFingerprint(api.getFiles()),
       });
       if (classroomTimeTickFenceRef.current.length > 8) classroomTimeTickFenceRef.current.shift();
-      api.updateScene({ elements: restored, captureUpdate: CaptureUpdateAction.NEVER });
-    }, 0);
+      api.updateScene({ elements: nextElements, captureUpdate: CaptureUpdateAction.NEVER });
+      if (classroomTimeClipboardRestoreTimerRef.current !== null) {
+        window.clearTimeout(classroomTimeClipboardRestoreTimerRef.current);
+      }
+      classroomTimeClipboardRestoreTimerRef.current = window.setTimeout(() => {
+        classroomTimeClipboardRestoreTimerRef.current = null;
+        if (!api || switchingSceneRef.current || nativeImageExportOpenRef.current
+          || activeSceneIdRef.current !== sceneId) return;
+        const currentElements = api.getSceneElementsIncludingDeleted();
+        const withoutTransferCache = currentElements.map((element) => {
+          const metadata = classroomTimeWidgetMetadata(element);
+          if (
+            !metadata
+            || (metadata.kind !== "calendar" && metadata.kind !== "dashboard")
+            || !projectedOwners.has(metadata.ownerId)
+            || metadata.calendar.transferCache === null
+          ) return element;
+          return replaceClassroomTimeMetadata(element, {
+            ...metadata,
+            calendar: { ...metadata.calendar, transferCache: null },
+          });
+        });
+        const currentProject = projectRef.current;
+        if (!currentProject) return;
+        const restored = materializeClassroomTimeSceneForDisplay(
+          withoutTransferCache,
+          api.getFiles(),
+          currentProject.projectCalendar,
+          deviceClassroomCalendarRef.current,
+          Date.now(),
+          createLocalId,
+          editorThemeRef.current,
+        );
+        if (restored.addedFiles.length) api.addFiles([...restored.addedFiles]);
+        for (const fileId of restored.orphanedFileIds) delete api.getFiles()[fileId];
+        classroomTimeTickFenceRef.current.push({
+          sceneId,
+          elementFingerprint: classroomTimeElementFingerprint(restored.elements),
+          fileFingerprint: classroomTimeFileFingerprint(api.getFiles()),
+        });
+        if (classroomTimeTickFenceRef.current.length > 8) classroomTimeTickFenceRef.current.shift();
+        api.updateScene({ elements: restored.elements, captureUpdate: CaptureUpdateAction.NEVER });
+      }, 0);
+      return true;
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      api.setToast({
+        message: `Classroom Time content could not be copied safely. ${detail}`,
+      });
+      return false;
+    }
   }, [api]);
+
+  const handleEditorCopyCapture = useCallback((event: ReactClipboardEvent<HTMLDivElement>) => {
+    const target = event.target instanceof Element ? event.target : null;
+    if (isWritableElement(target)) return;
+    if (!prepareEditorClipboardProjection()) {
+      event.preventDefault();
+      event.stopPropagation();
+      event.nativeEvent.stopImmediatePropagation();
+    }
+  }, [prepareEditorClipboardProjection]);
+
+  useEffect(() => {
+    const prepareDocumentClipboard = (event: ClipboardEvent) => {
+      const host = editorHostRef.current;
+      const target = event.target instanceof Element ? event.target : null;
+      const activeElement = document.activeElement;
+      if (
+        !host
+        || ((!target || !host.contains(target))
+          && (!activeElement || !host.contains(activeElement)))
+        || isWritableElement(target)
+      ) return;
+      // Excalidraw registers document-level Copy/Cut handlers. After a
+      // context menu closes, the clipboard event target may be document/body
+      // even though focus remains inside the editor, so the host's React
+      // capture handler alone is not a complete boundary.
+      if (!prepareEditorClipboardProjection()) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+    };
+    document.addEventListener("copy", prepareDocumentClipboard, true);
+    document.addEventListener("cut", prepareDocumentClipboard, true);
+    return () => {
+      document.removeEventListener("copy", prepareDocumentClipboard, true);
+      document.removeEventListener("cut", prepareDocumentClipboard, true);
+    };
+  }, [prepareEditorClipboardProjection]);
 
   const handleClassroomTimeDuplicate = useCallback<NonNullable<ExcalidrawProps["onDuplicate"]>>((
     nextElements,
@@ -14681,6 +16019,20 @@ export default function App() {
       });
       const activeScene = currentProject.scenes[sceneId];
       if (!activeScene) return [...previousElements];
+      const rawCandidateProject: ClassroomProject = {
+        ...currentProject,
+        projectCalendar,
+        scenes: {
+          ...currentProject.scenes,
+          [sceneId]: {
+            ...activeScene,
+            elements: importedElements as unknown as SerializedScene["elements"],
+          },
+        },
+      };
+      if (countProjectClassroomTimeWidgets(rawCandidateProject) > MAX_CLASSROOM_TIME_WIDGETS) {
+        throw new Error(`A project can contain at most ${MAX_CLASSROOM_TIME_WIDGETS} classroom time widgets.`);
+      }
       const reconciled = reconcileClassroomTimeWidgets(importedElements, {
         now,
         files: editorApi.getFiles(),
@@ -14868,6 +16220,45 @@ export default function App() {
       return;
     }
     const target = event.target instanceof Element ? event.target : null;
+    if (target?.closest('.context-menu [data-testid="copyText"]')) {
+      event.preventDefault();
+      event.stopPropagation();
+      event.nativeEvent.stopImmediatePropagation();
+      if (!prepareEditorClipboardProjection() || !api) return;
+      const appState = api.getAppState();
+      const selectedIds = appState.selectedElementIds;
+      const selected = api.getSceneElements().filter((element) => {
+        if (selectedIds[element.id]) return true;
+        if ("containerId" in element
+          && element.containerId
+          && selectedIds[element.containerId]) return true;
+        return false;
+      });
+      const text = getTextFromElements(selected);
+      void navigator.clipboard.writeText(text).then(
+        () => api.setToast({ message: "Selected text copied to the clipboard." }),
+        (error) => setErrorMessage(`Selected text could not be copied: ${error instanceof Error ? error.message : String(error)}`),
+      );
+      return;
+    }
+    const imageClipboardTarget = target?.closest([
+      '.context-menu [data-testid="copyAsPng"]',
+      '.context-menu [data-testid="copyAsSvg"]',
+    ].join(", "));
+    if (imageClipboardTarget || target?.closest([
+      '.context-menu [data-testid="copy"]',
+      '.context-menu [data-testid="cut"]',
+    ].join(", "))) {
+      // Context-menu actions call Excalidraw's clipboard action directly and
+      // do not dispatch a DOM copy/cut event. Project the scene before its
+      // click handler reads the effective selection.
+      if (!prepareEditorClipboardProjection(Boolean(imageClipboardTarget))) {
+        event.preventDefault();
+        event.stopPropagation();
+        event.nativeEvent.stopImmediatePropagation();
+        return;
+      }
+    }
     const libraryAddTarget = target?.closest(
       '.context-menu [data-testid="addToLibrary"], .layer-ui__library .library-unit__pulse, .layer-ui__library .library-unit__adder',
     );
@@ -14983,7 +16374,7 @@ export default function App() {
     event.preventDefault();
     event.stopPropagation();
     api?.setToast({ message: "Use Ctrl/⌘+V to paste local content safely." });
-  }, [addPreparedClassroomTimeLibraryItem, api]);
+  }, [addPreparedClassroomTimeLibraryItem, api, prepareEditorClipboardProjection]);
 
   const generateNativeImageFileId = useCallback<NonNullable<ExcalidrawProps["generateIdForFile"]>>(
     async (file) => {
@@ -15025,8 +16416,35 @@ export default function App() {
       event.nativeEvent.stopImmediatePropagation();
       return;
     }
-    if (isEditableKeyboardTarget(event.target)) return;
+    // Match Excalidraw's own shortcut gate. Selected-shape controls such
+    // as radios accept keyboard focus but still trigger native exports.
+    if (isWritableElement(event.target)) return;
     const target = event.target instanceof HTMLElement ? event.target : null;
+    const exportModifier = /Mac|iPod|iPhone|iPad/.test(navigator.platform) ? event.metaKey : event.ctrlKey;
+    if (event.key.toLowerCase() === "e" && event.shiftKey && exportModifier) {
+      event.preventDefault();
+      event.stopPropagation();
+      event.nativeEvent.stopImmediatePropagation();
+      void openNativeImageExport();
+      return;
+    }
+    const copyAsPng = event.code === "KeyC" && event.altKey && event.shiftKey;
+    if (
+      ((event.ctrlKey || event.metaKey)
+        && (event.key.toLowerCase() === "c" || event.key.toLowerCase() === "x"))
+      || copyAsPng
+    ) {
+      // Excalidraw's keyboard Cut and Copy-as-PNG actions call clipboard
+      // actions directly, so browsers do not consistently dispatch a DOM
+      // clipboard event first. Project while the shortcut is in capture.
+      if (!prepareEditorClipboardProjection(copyAsPng)) {
+        event.preventDefault();
+        event.stopPropagation();
+        event.nativeEvent.stopImmediatePropagation();
+        return;
+      }
+    }
+    if (isEditableKeyboardTarget(event.target)) return;
     // Project Find owns keyboard interaction inside its query/results. Keep
     // editor-level shortcuts from consuming a focused button's activation.
     if (target?.closest(".project-find-panel")) return;
@@ -15051,7 +16469,7 @@ export default function App() {
       event.nativeEvent.stopImmediatePropagation();
       api?.setToast({ message: "External links are disabled in PatterDraw." });
     }
-  }, [api, startBucketFill]);
+  }, [api, openNativeImageExport, prepareEditorClipboardProjection, startBucketFill]);
 
   const handleLinkOpen = useCallback<NonNullable<ExcalidrawProps["onLinkOpen"]>>((_element, event) => {
     event.preventDefault();
@@ -15675,6 +17093,7 @@ export default function App() {
           onDragEndCapture={handleEditorDragEndCapture}
           onDropCapture={handleEditorDropCapture}
           onCopyCapture={handleEditorCopyCapture}
+          onCutCapture={handleEditorCopyCapture}
           onDragOver={handleScreenshotDragOver}
           onDrop={handleScreenshotDrop}
         >

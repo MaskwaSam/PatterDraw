@@ -7,20 +7,28 @@ import {
   type ClassroomCalendarEventV1,
 } from "./calendar";
 import {
+  CLASSROOM_TIME_GENERATION_CUSTOM_DATA_KEY,
+  classroomRuntimeGenerationCreatedAtMs,
   createDefaultClassroomTimeWidgetMetadata,
   parseClassroomTimeChildData,
   parseClassroomTimeWidgetMetadata,
   type ClassroomTimeWidgetKind,
   type ClassroomTimeWidgetMetadataV1,
 } from "./types";
+import { parseClassroomTimeWidgetMetadata as parseBaselineClassroomTimeWidgetMetadata } from "./__fixtures__/baseline-f779ffcc-types";
 import {
+  completeTimerRuntime,
   materializeClassroomTimeWidgetSnapshot,
+  resetTimerRuntime,
   startTimerRuntime,
 } from "./runtime";
 import {
   assertClassroomTimeWidgetSceneLimits,
+  canonicalizeClassroomTimeWidgetsForClipboard,
   canonicalizeClassroomTimeWidgetsForPersistence,
   classroomTimeLogicalOwnerIds,
+  classroomTimeWidgetAnchorCustomData,
+  classroomTimeWidgetMetadata,
   classroomTimeWidgetOwnerId,
   createClassroomTimeWidgetScene,
   expandClassroomTimeWidgetElementIds,
@@ -638,6 +646,53 @@ describe("classroom time widget reconciliation", () => {
 });
 
 describe("classroom time persistence canonicalization", () => {
+  it("projects selected clipboard widgets to project-only calendar rows", () => {
+    const now = Date.UTC(2026, 7, 19, 18, 5, 6);
+    const ownerId = "clipboard-calendar";
+    const projectCalendar = createClassroomCalendarStoreV1("project", [{
+      ...calendarEvent("clipboard-project", "2026-08-20", "Public lesson"),
+      note: "Bring rulers",
+    }]);
+    const created = createClassroomTimeWidgetScene({
+      metadata: createDefaultClassroomTimeWidgetMetadata("calendar", ownerId),
+      x: 0,
+      y: 0,
+      now,
+      createId: sequence("clipboard-calendar"),
+      renderContext: {
+        calendarEventsByOwner: {
+          [ownerId]: [{
+            date: "2026-08-19",
+            label: "Device Secret",
+            note: "Private clipboard note",
+            color: "#D946EF",
+          }],
+        },
+      },
+    });
+    const unrelated = create("clock", "unrelated-clock").elements;
+    const input = [...unrelated, ...created.elements];
+    const shell = anchor(created.elements);
+    const projected = canonicalizeClassroomTimeWidgetsForClipboard(
+      input,
+      projectCalendar,
+      new Set([ownerId]),
+      now,
+      sequence("clipboard-project-only"),
+    );
+
+    expect(JSON.stringify(input)).toContain("Device Secret");
+    expect(JSON.stringify(projected)).not.toMatch(/Device Secret|Private clipboard note|#D946EF/);
+    expect(JSON.stringify(projected)).toContain("Public lesson — Bring rulers");
+    unrelated.forEach((element, index) => expect(projected[index]).toBe(element));
+    const projectedShell = projected.find((element) => (
+      classroomTimeWidgetOwnerId(element) === ownerId && isClassroomTimeWidgetAnchor(element)
+    ));
+    expect(projectedShell?.type === "image" && shell.type === "image"
+      ? projectedShell.fileId
+      : null).toBe(shell.type === "image" ? shell.fileId : null);
+  });
+
   it("retains project labels while tombstoning and scrubbing every transient calendar row", () => {
     const now = Date.UTC(2026, 7, 19, 18, 5, 6);
     const projectCalendar = createClassroomCalendarStoreV1("project", [
@@ -1263,5 +1318,359 @@ describe("classroom time export and logical ownership", () => {
       return anchor(created.elements);
     });
     expect(() => assertClassroomTimeWidgetSceneLimits(anchors)).toThrow(/at most 64/);
+  });
+
+  it("tombstones an overflow widget without detaching its private calendar rows", () => {
+    const now = Date.UTC(2026, 7, 19, 18, 5, 6);
+    const acceptedAnchors = Array.from({ length: 64 }, (_, index) => (
+      anchor(create("clock", `accepted-${index}`).elements)
+    ));
+    const ownerId = "overflow-private-calendar";
+    const overflow = createClassroomTimeWidgetScene({
+      metadata: createDefaultClassroomTimeWidgetMetadata("calendar", ownerId),
+      x: 0,
+      y: 0,
+      now,
+      createId: sequence("overflow-private"),
+      renderContext: {
+        calendarEventsByOwner: {
+          [ownerId]: [{
+            date: "2026-08-19",
+            label: "Overflow Device Secret",
+            note: "Overflow private note",
+            color: "#D946EF",
+          }],
+        },
+      },
+    });
+    const reconciled = reconcileClassroomTimeWidgets(
+      [...acceptedAnchors, ...overflow.elements],
+      { now, createId: sequence("overflow-reconcile") },
+    );
+    const rejected = reconciled.elements.filter((element) => (
+      classroomTimeWidgetOwnerId(element) === ownerId
+    ));
+
+    expect(rejected).toHaveLength(overflow.elements.length);
+    expect(rejected.every((element) => element.isDeleted)).toBe(true);
+    expect(JSON.stringify(rejected)).not.toMatch(/Overflow Device Secret|Overflow private note|#D946EF/);
+    expect(reconciled.elements.filter((element) => (
+      !element.isDeleted && isClassroomTimeWidgetAnchor(element)
+    ))).toHaveLength(64);
+  });
+});
+
+describe("classroom time completed-generation persistence", () => {
+  const STARTED_AT = 1_000_000;
+  const TIMER_MS = 5 * 60_000;
+  const BASELINE_TIMER_RUNTIME_KEYS = ["completedAtMs", "deadlineMs", "remainingMs", "status"];
+  const BASELINE_POMODORO_RUNTIME_KEYS = [...BASELINE_TIMER_RUNTIME_KEYS, "completedFocusSessions", "phase"].sort();
+
+  function completedTimer(ownerId: string, startedAt = STARTED_AT): ClassroomTimeWidgetMetadataV1 {
+    const running = timerMetadata(ownerId, startedAt, TIMER_MS);
+    if (running.kind !== "timer") throw new Error("Expected timer metadata.");
+    const runtime = completeTimerRuntime(running.runtime, TIMER_MS, startedAt + TIMER_MS + 30_000);
+    expect(runtime).toMatchObject({ status: "completed", generationCreatedAtMs: startedAt });
+    return { ...running, runtime };
+  }
+
+  function completedPomodoro(ownerId: string): ClassroomTimeWidgetMetadataV1 {
+    const base = createDefaultClassroomTimeWidgetMetadata("pomodoro", ownerId);
+    if (base.kind !== "pomodoro") throw new Error("Expected Pomodoro metadata.");
+    return {
+      ...base,
+      runtime: {
+        ...base.runtime,
+        status: "completed",
+        remainingMs: 0,
+        completedAtMs: STARTED_AT + base.pomodoro.focusDurationMs,
+        generationCreatedAtMs: STARTED_AT,
+      },
+    };
+  }
+
+  function completedDashboard(ownerId: string): ClassroomTimeWidgetMetadataV1 {
+    const base = createDefaultClassroomTimeWidgetMetadata("dashboard", ownerId);
+    if (base.kind !== "dashboard") throw new Error("Expected dashboard metadata.");
+    return {
+      ...base,
+      timerRuntime: {
+        status: "completed",
+        remainingMs: 0,
+        deadlineMs: null,
+        completedAtMs: STARTED_AT + base.timer.durationMs,
+        generationCreatedAtMs: STARTED_AT,
+      },
+      pomodoroRuntime: {
+        ...base.pomodoroRuntime,
+        status: "completed",
+        remainingMs: 0,
+        completedAtMs: STARTED_AT + 7_000 + base.pomodoro.focusDurationMs,
+        generationCreatedAtMs: STARTED_AT + 7_000,
+      },
+    };
+  }
+
+  function scene(widget: ClassroomTimeWidgetMetadataV1, prefix: string) {
+    return createClassroomTimeWidgetScene({ metadata: widget, x: 0, y: 0, now: 50_000, createId: sequence(prefix) });
+  }
+
+  function withCustomData(element: ExcalidrawElement, customData: Record<string, unknown>): ExcalidrawElement {
+    return { ...element, customData } as ExcalidrawElement;
+  }
+
+  function persisted(elements: readonly ExcalidrawElement[], files: BinaryFiles): readonly ExcalidrawElement[] {
+    const canonical = canonicalizeClassroomTimeWidgetsForPersistence(elements, files, null, 60_000, sequence("persist"));
+    return JSON.parse(JSON.stringify(canonical.elements)) as ExcalidrawElement[];
+  }
+
+  function generations(element: ExcalidrawElement): Record<string, number | null> {
+    const parsed = classroomTimeWidgetMetadata(element);
+    if (!parsed) throw new Error("Expected widget metadata.");
+    if (parsed.kind === "timer" || parsed.kind === "pomodoro") {
+      return { [parsed.kind]: classroomRuntimeGenerationCreatedAtMs(parsed.runtime) };
+    }
+    if (parsed.kind === "dashboard") {
+      return {
+        timer: classroomRuntimeGenerationCreatedAtMs(parsed.timerRuntime),
+        pomodoro: classroomRuntimeGenerationCreatedAtMs(parsed.pomodoroRuntime),
+      };
+    }
+    return {};
+  }
+
+  function expectBaselineReadable(element: ExcalidrawElement): void {
+    const raw = element.customData?.classroomTimeWidget as Record<string, unknown>;
+    const baseline = parseBaselineClassroomTimeWidgetMetadata(raw);
+    expect(baseline).not.toBeNull();
+    for (const key of ["runtime", "timerRuntime", "pomodoroRuntime"] as const) {
+      const runtime = raw[key] as Record<string, unknown> | undefined;
+      if (!runtime) continue;
+      expect(Object.keys(runtime).sort()).toEqual(
+        key === "pomodoroRuntime" || raw.kind === "pomodoro" ? BASELINE_POMODORO_RUNTIME_KEYS : BASELINE_TIMER_RUNTIME_KEYS,
+      );
+    }
+  }
+
+  it.each([
+    ["timer", completedTimer("generation-timer"), { timer: STARTED_AT }],
+    ["pomodoro", completedPomodoro("generation-pomodoro"), { pomodoro: STARTED_AT }],
+    ["dashboard", completedDashboard("generation-dashboard"), { timer: STARTED_AT, pomodoro: STARTED_AT + 7_000 }],
+  ] as const)("round-trips a completed %s generation through a baseline-readable sidecar", (kind, widget, expected) => {
+    // The in-memory form is exactly what the deployed strict parser rejects.
+    expect(parseBaselineClassroomTimeWidgetMetadata(widget)).toBeNull();
+    const created = scene(widget, `round-trip-${kind}`);
+    const shell = anchor(created.elements);
+    expectBaselineReadable(shell);
+    const sidecar = shell.customData?.[CLASSROOM_TIME_GENERATION_CUSTOM_DATA_KEY] as Record<string, unknown>;
+    expect(sidecar).toMatchObject({ version: 1, ownerId: widget.ownerId, anchorId: shell.id });
+    expect(Object.keys(sidecar).sort()).toEqual(["anchorId", "ownerId", "version", ...Object.keys(expected)].sort());
+    expect(generations(shell)).toEqual(expected);
+    expect(classroomTimeWidgetMetadata(shell)).toEqual(widget);
+
+    const saved = persisted(created.elements, filesFor(created));
+    const savedShell = anchor(saved);
+    expect(savedShell.version).toBe(shell.version);
+    expect(savedShell.customData).toEqual(shell.customData);
+    expectBaselineReadable(savedShell);
+    expect(generations(savedShell)).toEqual(expected);
+  });
+
+  it("moves an in-memory completed generation into the sidecar on persistence", () => {
+    const created = scene(createDefaultClassroomTimeWidgetMetadata("timer", "inline-generation"), "inline");
+    const shell = anchor(created.elements);
+    const completed = { ...completedTimer("inline-generation") };
+    // App-style write: the field is embedded and no sidecar exists yet.
+    const live = created.elements.map((element) => element.id === shell.id
+      ? withCustomData(element, { ...(element.customData ?? {}), classroomTimeWidget: completed })
+      : element);
+    expect(generations(anchor(live))).toEqual({ timer: STARTED_AT });
+
+    const savedShell = anchor(persisted(live, filesFor(created)));
+    expectBaselineReadable(savedShell);
+    expect(savedShell.customData?.[CLASSROOM_TIME_GENERATION_CUSTOM_DATA_KEY]).toEqual({
+      version: 1,
+      ownerId: "inline-generation",
+      anchorId: shell.id,
+      timer: { createdAtMs: STARTED_AT, deadlineMs: STARTED_AT + TIMER_MS },
+    });
+    expect(generations(savedShell)).toEqual({ timer: STARTED_AT });
+  });
+
+  it("writes and removes the sidecar through the anchor customData helper", () => {
+    const created = scene(completedTimer("helper-owner"), "helper");
+    const shell = withCustomData(anchor(created.elements), {
+      ...(anchor(created.elements).customData ?? {}),
+      unrelated: { keep: true },
+    });
+    const parsed = classroomTimeWidgetMetadata(shell);
+    if (parsed?.kind !== "timer") throw new Error("Expected timer metadata.");
+
+    const reset = classroomTimeWidgetAnchorCustomData(shell, { ...parsed, runtime: resetTimerRuntime(TIMER_MS) });
+    expect(reset).toEqual({ unrelated: { keep: true }, classroomTimeWidget: { ...parsed, runtime: resetTimerRuntime(TIMER_MS) } });
+    const restarted = classroomTimeWidgetAnchorCustomData(shell, {
+      ...parsed,
+      runtime: startTimerRuntime(parsed.runtime, TIMER_MS, STARTED_AT + 10 * 60_000),
+    });
+    expect(restarted).not.toHaveProperty(CLASSROOM_TIME_GENERATION_CUSTOM_DATA_KEY);
+    expect(Object.keys((restarted.classroomTimeWidget as { runtime: object }).runtime).sort())
+      .toEqual(BASELINE_TIMER_RUNTIME_KEYS);
+    const recompleted = classroomTimeWidgetAnchorCustomData(shell, parsed);
+    expect(recompleted[CLASSROOM_TIME_GENERATION_CUSTOM_DATA_KEY]).toEqual(shell.customData?.[CLASSROOM_TIME_GENERATION_CUSTOM_DATA_KEY]);
+  });
+
+  it.each([
+    ["reset", resetTimerRuntime(TIMER_MS)],
+    ["pause", { status: "paused", remainingMs: 60_000, deadlineMs: null, completedAtMs: null }],
+    ["restart", startTimerRuntime(resetTimerRuntime(TIMER_MS), TIMER_MS, STARTED_AT + 20 * 60_000)],
+  ] as const)("ignores and removes a retained sidecar after %s", (_name, runtime) => {
+    const created = scene(completedTimer("retained-owner"), "retained");
+    const shell = anchor(created.elements);
+    const parsed = classroomTimeWidgetMetadata(shell);
+    if (parsed?.kind !== "timer") throw new Error("Expected timer metadata.");
+    // App-style spread keeps the old sidecar beside the new runtime.
+    const live = created.elements.map((element) => element.id === shell.id
+      ? withCustomData(element, { ...(element.customData ?? {}), classroomTimeWidget: { ...parsed, runtime } })
+      : element);
+    expect(classroomRuntimeGenerationCreatedAtMs(
+      (classroomTimeWidgetMetadata(anchor(live)) as { runtime: Parameters<typeof classroomRuntimeGenerationCreatedAtMs>[0] }).runtime,
+    )).not.toBe(STARTED_AT);
+    const savedShell = anchor(persisted(live, filesFor(created)));
+    expect(savedShell.customData).not.toHaveProperty(CLASSROOM_TIME_GENERATION_CUSTOM_DATA_KEY);
+    expectBaselineReadable(savedShell);
+  });
+
+  it("rejects and removes stale, foreign, and malformed sidecars", () => {
+    const created = scene(completedTimer("strict-owner"), "strict");
+    const shell = anchor(created.elements);
+    const raw = shell.customData?.classroomTimeWidget;
+    const good = shell.customData?.[CLASSROOM_TIME_GENERATION_CUSTOM_DATA_KEY] as Record<string, unknown>;
+    const timerEntry = good.timer as Record<string, number>;
+    const invalid: readonly unknown[] = [
+      { ...good, ownerId: "another-owner" },
+      { ...good, anchorId: "another-anchor" },
+      { ...good, timer: { ...timerEntry, deadlineMs: timerEntry.deadlineMs - 1 } },
+      { ...good, timer: { ...timerEntry, createdAtMs: timerEntry.deadlineMs + 1 } },
+      { ...good, timer: { createdAtMs: 0, deadlineMs: 400_000_000 } },
+      { ...good, timer: { ...timerEntry, extra: 1 } },
+      { ...good, version: 2 },
+      { ...good, extra: true },
+      { version: 1, ownerId: "strict-owner", anchorId: shell.id },
+      { ...good, pomodoro: timerEntry },
+      "not-a-sidecar",
+      null,
+    ];
+    for (const sidecar of invalid) {
+      const live = created.elements.map((element) => element.id === shell.id
+        ? withCustomData(element, { classroomTimeWidget: raw, [CLASSROOM_TIME_GENERATION_CUSTOM_DATA_KEY]: sidecar })
+        : element);
+      const liveShell = anchor(live);
+      const expectedTimer = typeof sidecar === "object" && sidecar && "pomodoro" in sidecar ? STARTED_AT : null;
+      expect(generations(liveShell)).toEqual({ timer: expectedTimer });
+      const savedShell = anchor(persisted(live, filesFor(created)));
+      expectBaselineReadable(savedShell);
+      if (expectedTimer === null) {
+        expect(savedShell.customData).not.toHaveProperty(CLASSROOM_TIME_GENERATION_CUSTOM_DATA_KEY);
+      } else {
+        // An entry for an absent target is repaired away; the valid one stays.
+        expect(savedShell.customData?.[CLASSROOM_TIME_GENERATION_CUSTOM_DATA_KEY]).toEqual(good);
+      }
+      expect(generations(savedShell)).toEqual({ timer: expectedTimer });
+    }
+  });
+
+  it("prefers an embedded completed generation over a disagreeing sidecar", () => {
+    const created = scene(completedTimer("embedded-owner"), "embedded");
+    const shell = anchor(created.elements);
+    const parsed = classroomTimeWidgetMetadata(shell);
+    if (parsed?.kind !== "timer") throw new Error("Expected timer metadata.");
+    const embedded = { ...parsed, runtime: { ...parsed.runtime, generationCreatedAtMs: STARTED_AT + 1 } };
+    const live = created.elements.map((element) => element.id === shell.id
+      ? withCustomData(element, { ...(element.customData ?? {}), classroomTimeWidget: embedded })
+      : element);
+    expect(generations(anchor(live))).toEqual({ timer: STARTED_AT + 1 });
+    const savedShell = anchor(persisted(live, filesFor(created)));
+    expect(generations(savedShell)).toEqual({ timer: STARTED_AT + 1 });
+    expectBaselineReadable(savedShell);
+  });
+
+  it("fails safe when a baseline repair strips the sidecar", () => {
+    const created = scene(completedTimer("baseline-strip"), "baseline-strip");
+    const shell = anchor(created.elements);
+    const baselineRepaired = withCustomData(shell, { classroomTimeWidget: shell.customData?.classroomTimeWidget });
+    expect(generations(baselineRepaired)).toEqual({ timer: null });
+    const savedShell = anchor(persisted(
+      created.elements.map((element) => element.id === shell.id ? baselineRepaired : element),
+      filesFor(created),
+    ));
+    expect(savedShell.customData).not.toHaveProperty(CLASSROOM_TIME_GENERATION_CUSTOM_DATA_KEY);
+    expect(generations(savedShell)).toEqual({ timer: null });
+  });
+
+  it("never transfers completed authority through rekey, paste, or a moved sidecar", () => {
+    const created = scene(completedDashboard("source-owner"), "source");
+    const shell = anchor(created.elements);
+
+    const forked = forkClassroomTimeWidgets(created.elements, 90_000, sequence("rekeyed"));
+    const forkedShell = anchor(forked.elements);
+    expect(classroomTimeWidgetOwnerId(forkedShell)).toBe(forked.ownerIdMap["source-owner"]);
+    expect(forkedShell.customData).not.toHaveProperty(CLASSROOM_TIME_GENERATION_CUSTOM_DATA_KEY);
+    expect(JSON.stringify(forkedShell.customData)).not.toContain("generationCreatedAtMs");
+    expect(generations(forkedShell)).toEqual({ timer: null, pomodoro: null });
+    expectBaselineReadable(forkedShell);
+
+    // A raw paste that keeps the owner but receives a new anchor element ID.
+    const pasted = { ...shell, id: "pasted-anchor" } as ExcalidrawElement;
+    expect(generations(pasted)).toEqual({ timer: null, pomodoro: null });
+
+    // A sidecar copied onto a different owner's anchor is ignored and removed.
+    const other = scene(completedDashboard("other-owner"), "other");
+    const otherShell = anchor(other.elements);
+    const moved = withCustomData(otherShell, {
+      classroomTimeWidget: otherShell.customData?.classroomTimeWidget,
+      [CLASSROOM_TIME_GENERATION_CUSTOM_DATA_KEY]: {
+        ...(shell.customData?.[CLASSROOM_TIME_GENERATION_CUSTOM_DATA_KEY] as object),
+        anchorId: otherShell.id,
+      },
+    });
+    expect(generations(moved)).toEqual({ timer: null, pomodoro: null });
+    const savedOther = anchor(persisted(
+      other.elements.map((element) => element.id === otherShell.id ? moved : element),
+      filesFor(other),
+    ));
+    expect(savedOther.customData).not.toHaveProperty(CLASSROOM_TIME_GENERATION_CUSTOM_DATA_KEY);
+
+    // Ungrouping strips both the marker and the sidecar.
+    const ungrouped = ungroupClassroomTimeWidget(created.elements, "source-owner", 90_000);
+    const detached = ungrouped.find((element) => element.id === shell.id);
+    expect(detached?.customData?.[CLASSROOM_TIME_GENERATION_CUSTOM_DATA_KEY]).toBeUndefined();
+  });
+
+  it("keeps running records in the baseline key set through persistence", () => {
+    const running = timerMetadata("running-owner", STARTED_AT, TIMER_MS);
+    const created = scene(running, "running");
+    const shell = anchor(created.elements);
+    expect(shell.customData).not.toHaveProperty(CLASSROOM_TIME_GENERATION_CUSTOM_DATA_KEY);
+    expectBaselineReadable(shell);
+    // An intermediate-build running field is normalized into the remainder.
+    const intermediate = withCustomData(shell, {
+      classroomTimeWidget: {
+        ...running,
+        runtime: { status: "running", remainingMs: TIMER_MS - 10_000, deadlineMs: STARTED_AT + TIMER_MS, completedAtMs: null, generationCreatedAtMs: STARTED_AT },
+      },
+    });
+    expect(generations(intermediate)).toEqual({ timer: STARTED_AT });
+    const savedShell = anchor(persisted(
+      created.elements.map((element) => element.id === shell.id ? intermediate : element),
+      filesFor(created),
+    ));
+    expectBaselineReadable(savedShell);
+    expect((savedShell.customData?.classroomTimeWidget as { runtime: unknown }).runtime).toEqual({
+      status: "running",
+      remainingMs: TIMER_MS,
+      deadlineMs: STARTED_AT + TIMER_MS,
+      completedAtMs: null,
+    });
+    expect(generations(savedShell)).toEqual({ timer: STARTED_AT });
   });
 });

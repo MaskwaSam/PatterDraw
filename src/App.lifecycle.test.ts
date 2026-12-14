@@ -84,12 +84,15 @@ const {
   classroomAlarmIdentitiesForTransactionReceipts,
   classroomAlarmTransactionReceiptMatchesProject,
   classroomTimeAlarmReconciliationNeeded,
+  classroomAlarmWriteBlock,
   classroomTimeAlarmNoticeAfterSupersedingJob,
   classroomTimeAlarmNoticeCanDismiss,
   classroomAlarmStartWarning,
   classroomTimeActiveTargetAfterSelection,
   classroomTimeAlarmDescriptorsNeedingTrustedStart,
   classroomTimeControlPublicationFenceMatches,
+  classroomAlarmCancellationExpectation,
+  customizedClassroomAlarmCancellationExpectation,
   classroomTimeOperationSceneSignature,
   classroomTimeDisplayTickContentFingerprint,
   classroomTimeDisplayTickElementsMatch,
@@ -98,6 +101,8 @@ const {
   createClassroomTimeSchedulerIndex,
   createPendingSceneProjectUpdate,
   darkPdfDisplaySceneIsCurrent,
+  effectiveClassroomTimeClipboardOwnerIds,
+  exactPublishedClassroomAlarmIdentities,
   forkNativeClassroomTimeWidgetDuplicates,
   finalizeClassroomTimeSchedulerAlarmReservation,
   hydrationChangeMatchesSnapshot,
@@ -106,6 +111,7 @@ const {
   materializeProjectClassroomTimeWidgets,
   materializeClassroomTimeSceneForDisplay,
   nativeExcalidrawProject,
+  newerClassroomAlarmIdentitiesInProject,
   canonicalizePdfBackgroundForPersistence,
   pauseClassroomTimeElementsWithoutMatchingAlarmJob,
   pauseUnauthorizedClassroomTimeWidgetsInProject,
@@ -121,11 +127,15 @@ const {
   preservePendingScenePersistence,
   prefersReducedMotion,
   prepareClassroomAlarmPublication,
+  pruneResolvedClassroomAlarmTransactionIds,
   prepareClassroomTimeLibraryItemForSelection,
   prepareSameProjectClassroomAlarmReplacement,
   readBoundedProjectFileBytes,
+  removedClassroomTimeAlarmJobs,
   replacedClassroomTimeAlarmIdentities,
+  replacedClassroomTimeAlarmJobs,
   rollbackClassroomAlarmPublicationReceipts,
+  rollbackClassroomAlarmPublicationReceiptsDetailed,
   sceneOperationIsCurrent,
   scheduleClassroomTimeConfirmationToast,
   shouldAllowNativePersonalLibraryCanvasDrop,
@@ -143,10 +153,13 @@ const {
   advanceExpiredClassroomTimeWidget,
   applyClassroomTimeControl,
   cancelClassroomAlarmIdentitiesWithReceipt,
+  cancelExactClassroomAlarmJobsWithReceipt,
+  cancelExpectedClassroomAlarmGenerationsWithReceipt,
   createClassroomCalendarStoreV1,
   createDefaultClassroomTimeWidgetMetadata,
   createProjectCalendarTransferCache,
   dueClassroomAlarmJobs,
+  listStagedClassroomAlarmTransactions,
   readClassroomAlarmRegistry,
   stageCancelledClassroomAlarmReceipt,
   stageSchedulerClassroomAlarmJobs,
@@ -189,13 +202,20 @@ const alarmStorage = (registry?: Record<string, unknown>) => {
   };
 };
 
-const runningAlarmProject = (projectId: string, ownerId: string) => {
+const runningAlarmProject = (projectId: string, ownerId: string, completed = false) => {
   const timer = createDefaultClassroomTimeWidgetMetadata("timer", ownerId);
   if (timer.kind !== "timer") throw new Error("Timer defaults changed kind.");
   const created = createClassroomTimeWidgetScene({
     metadata: {
       ...timer,
-      runtime: {
+      alarm: { ...timer.alarm, repeat: completed || timer.alarm.repeat },
+      runtime: completed ? {
+        status: "completed",
+        remainingMs: 0,
+        deadlineMs: null,
+        completedAtMs: 61_000,
+        generationCreatedAtMs: 1_000,
+      } : {
         status: "running",
         remainingMs: 60_000,
         deadlineMs: 61_000,
@@ -259,6 +279,41 @@ describe("classroom alarm descriptor boundary", () => {
       "version",
       "widgetKind",
     ]);
+  });
+
+  it("preserves the exact creation timestamp when an observed running generation has expired", () => {
+    const descriptor = {
+      id: "completed-owner:timer",
+      sourceProjectId: "completed-project",
+      ownerId: "completed-owner",
+      widgetKind: "timer" as const,
+      target: "timer" as const,
+      label: "Completed timer",
+      deadlineMs: 2_000,
+      createdAtMs: 1_250,
+      tone: "warm-chime" as const,
+      repeat: true,
+    };
+    const identity = {
+      sourceProjectId: descriptor.sourceProjectId,
+      ownerId: descriptor.ownerId,
+      target: descriptor.target,
+    };
+
+    expect(classroomAlarmCancellationExpectation(
+      [descriptor],
+      [identity],
+      [],
+      2_001,
+    )).toEqual({
+      jobs: [],
+      completedGenerations: [{
+        ...identity,
+        createdAtMs: descriptor.createdAtMs,
+        deadlineMs: descriptor.deadlineMs,
+      }],
+      absentIdentities: [],
+    });
   });
 
   it("removes only the superseded job from a multi-alarm completion notice", () => {
@@ -352,6 +407,33 @@ describe("classroom alarm descriptor boundary", () => {
 });
 
 describe("classroom calendar library transfer boundary", () => {
+  it("includes Calendar owners nested inside the selected frame for clipboard projection", () => {
+    const created = createClassroomTimeWidgetScene({
+      metadata: createDefaultClassroomTimeWidgetMetadata("calendar", "framed-calendar-owner"),
+      x: 0,
+      y: 0,
+      now: 1_000,
+      createId: idSequence("framed-calendar"),
+    });
+    const framed = created.elements.map((element) => ({ ...element, frameId: "selected-frame" }));
+    const frame = {
+      ...created.elements[0],
+      id: "selected-frame",
+      type: "frame",
+      frameId: null,
+      groupIds: [],
+      customData: undefined,
+    } as unknown as typeof created.elements[number];
+
+    expect([...effectiveClassroomTimeClipboardOwnerIds(
+      [frame, ...framed],
+      {
+        selectedElementIds: { "selected-frame": true },
+        selectedGroupIds: {},
+      } as Parameters<typeof effectiveClassroomTimeClipboardOwnerIds>[1],
+    )]).toEqual(["framed-calendar-owner"]);
+  });
+
   it("allows only a genuine native Personal Library card drag to reach the canvas", () => {
     const mime = "application/vnd.excalidrawlib+json";
     expect(shouldAllowNativePersonalLibraryCanvasDrop(true, [mime], false)).toBe(true);
@@ -2025,6 +2107,219 @@ describe("crash-safe classroom alarm publication", () => {
     return descriptor;
   };
 
+  it("fences unverified timer writes until reconciliation and rechecks the queued generation", () => {
+    const clock = vi.spyOn(Date, "now").mockReturnValue(2_000);
+    try {
+      const project = runningAlarmProject("queued-project", "queued-owner");
+      const job = classroomAlarmJobFromDescriptor(descriptorFor(project));
+      const registry = {
+        version: 1 as const, revision: 1, jobs: [job],
+        deliveredTombstones: [], cancellationTombstones: [],
+      };
+      const read = vi.fn(() => registry);
+      expect(classroomAlarmWriteBlock(project, true, read, () => "available")).toBe("unverified");
+      expect(classroomAlarmWriteBlock(
+        runningAlarmProject("completed-queued-project", "completed-queued-owner", true),
+        true,
+        read,
+        () => "available",
+      )).toBe("unverified");
+      const paused = pauseUnauthorizedClassroomTimeWidgetsInProject(project, {
+        version: 1, revision: 0, jobs: [], deliveredTombstones: [], cancellationTombstones: [],
+      }, 2_000);
+      expect(classroomAlarmWriteBlock(paused, true, read, () => "available")).toBe("unverified");
+      expect(classroomAlarmWriteBlock(createBlankProject(), true, read)).toBeNull();
+      expect(read).not.toHaveBeenCalled();
+      expect(classroomAlarmWriteBlock(
+        project,
+        false,
+        () => null,
+        () => "available",
+      )).toBe("unverified");
+      expect(classroomAlarmWriteBlock(
+        project,
+        true,
+        read,
+        () => "unavailable",
+      )).toBeNull();
+      expect(classroomAlarmWriteBlock(
+        project,
+        false,
+        () => null,
+        () => "unavailable",
+      )).toBeNull();
+      expect(classroomAlarmWriteBlock(
+        project,
+        false,
+        () => null,
+        () => "available",
+      )).toBe("unverified");
+      expect(classroomAlarmWriteBlock(
+        project,
+        false,
+        () => null,
+        () => "not-browser",
+      )).toBe("unverified");
+      expect(classroomAlarmWriteBlock(project, false, read)).toBeNull();
+      registry.jobs = [{ ...job, deadlineMs: job.deadlineMs + 60_000 }];
+      expect(classroomAlarmWriteBlock(project, false, read)).toBe("superseded");
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("recognizes and preserves a passive tab superseded by a newer deadline", async () => {
+    const project = runningAlarmProject("passive-project", "passive-owner");
+    const descriptor = descriptorFor(project);
+    const newer = {
+      ...classroomAlarmJobFromDescriptor(descriptor),
+      deadlineMs: descriptor.deadlineMs + 60_000,
+    };
+    const registry = {
+      version: 1 as const,
+      revision: 1,
+      jobs: [newer],
+      deliveredTombstones: [],
+      cancellationTombstones: [],
+    };
+    expect(newerClassroomAlarmIdentitiesInProject(project, registry, 2_000)).toEqual([{
+      sourceProjectId: project.id,
+      ownerId: "passive-owner",
+      target: "timer",
+    }]);
+    const scene = project.scenes[project.activeSceneId];
+    const source = scene.elements as Parameters<typeof pauseClassroomTimeElementsWithoutMatchingAlarmJob>[0];
+    expect(pauseClassroomTimeElementsWithoutMatchingAlarmJob(
+      source,
+      project.id,
+      registry,
+      2_000,
+    )).toBe(source);
+    expect(classroomTimeAlarmReconciliationNeeded(project, registry, 2_000)).toBe(false);
+    expect(exactPublishedClassroomAlarmIdentities(
+      project,
+      [classroomAlarmJobFromDescriptor(descriptor)],
+      registry,
+      2_000,
+    )).toEqual([]);
+    const prepared = await prepareClassroomAlarmPublication(project, 2_000, {
+      storage: alarmStorage(registry),
+    });
+    expect(prepared).toMatchObject({
+      availability: "ready",
+      project,
+      receipts: [],
+      pausedIdentities: [],
+      supersededIdentities: [{ sourceProjectId: project.id, ownerId: "passive-owner", target: "timer" }],
+    });
+  });
+
+  it("accepts only the exact pending repeat of a completed timer", () => {
+    const running = runningAlarmProject("repeat-project", "repeat-owner");
+    const completed = runningAlarmProject(running.id, "repeat-owner", true);
+    const repeat = {
+      ...classroomAlarmJobFromDescriptor(descriptorFor(running)),
+      repeat: true,
+      soundCount: 2,
+      soundWindowStartedAtMs: 61_000,
+      lastSoundAtMs: 71_000,
+    };
+    const newer = (job: typeof repeat) => newerClassroomAlarmIdentitiesInProject(completed, {
+      version: 1,
+      revision: 2,
+      jobs: [job],
+      deliveredTombstones: [],
+      cancellationTombstones: [],
+    }, 72_000);
+    const identity = { sourceProjectId: running.id, ownerId: "repeat-owner", target: "timer" };
+    expect(newer(repeat)).toEqual([]);
+    expect(newer({ ...repeat, createdAtMs: repeat.createdAtMs + 1 })).toEqual([identity]);
+    expect(newer({ ...repeat, deadlineMs: repeat.deadlineMs + 1 })).toEqual([identity]);
+  });
+
+  it("Customize cancels only changed completed generations and rejects a newer Start", async () => {
+    const project = runningAlarmProject("customize-project", "customize-owner", true);
+    const elements = project.scenes[project.activeSceneId].elements as Parameters<
+      typeof activeClassroomTimeAlarmDescriptors
+    >[1];
+    const anchor = elements.find((element) => classroomTimeWidgetMetadata(element));
+    const timer = anchor && classroomTimeWidgetMetadata(anchor);
+    if (!anchor || timer?.kind !== "timer") throw new Error("Completed timer is missing.");
+    const identity = { sourceProjectId: project.id, ownerId: timer.ownerId, target: "timer" };
+    const expected = {
+      jobs: [], absentIdentities: [],
+      completedGenerations: [{ ...identity, createdAtMs: 1_000, deadlineMs: 61_000 }],
+    };
+    const customize = (next: typeof timer) =>
+      customizedClassroomAlarmCancellationExpectation(project.id, anchor, next, 72_000);
+    expect(customize(timer)).toEqual({ jobs: [], completedGenerations: [], absentIdentities: [] });
+    expect(customize({ ...timer, alarm: { ...timer.alarm, repeat: false } })).toEqual(expected);
+    expect(customize({ ...timer, runtime: {
+      status: "idle", remainingMs: 60_000, completedAtMs: null, deadlineMs: null,
+    } })).toEqual(expected);
+    const disabled = customize({ ...timer, alarm: { ...timer.alarm, enabled: false } });
+    expect(disabled).toEqual(expected);
+    const newer = {
+      ...classroomAlarmJobFromDescriptor(descriptorFor(runningAlarmProject(project.id, timer.ownerId))),
+      createdAtMs: 70_000, deadlineMs: 130_000,
+    };
+    const storage = alarmStorage({
+      version: 1, revision: 1, jobs: [newer], deliveredTombstones: [], cancellationTombstones: [],
+    });
+    expect(readClassroomAlarmRegistry(storage).jobs).toEqual([newer]);
+    const result = await cancelExpectedClassroomAlarmGenerationsWithReceipt(
+      disabled.jobs, disabled.completedGenerations, disabled.absentIdentities, 72_000, storage,
+    );
+    expect(result.status).toBe("rolled-back");
+    expect(result.receipt).toBeNull();
+    expect(readClassroomAlarmRegistry(storage).jobs).toEqual([newer]);
+
+    const defaults = createDefaultClassroomTimeWidgetMetadata("dashboard", timer.ownerId);
+    if (defaults.kind !== "dashboard") throw new Error("Dashboard defaults changed kind.");
+    const dashboard = {
+      ...defaults, alarm: timer.alarm, timerRuntime: timer.runtime,
+      panels: { ...defaults.panels, timer: true },
+    };
+    const dashboardAnchor = createClassroomTimeWidgetScene({
+      metadata: dashboard, x: 0, y: 0, now: 72_000, createId: idSequence("customize-dashboard"),
+    }).elements.find((element) => classroomTimeWidgetMetadata(element));
+    if (!dashboardAnchor) throw new Error("Dashboard is missing.");
+    expect(customizedClassroomAlarmCancellationExpectation(project.id, dashboardAnchor, {
+      ...dashboard, panels: { ...dashboard.panels, timer: false },
+    }, 72_000)).toEqual(expected);
+  });
+
+  it("treats a pending remote Start as newer than a locally idle owner", () => {
+    const running = runningAlarmProject("idle-passive-project", "idle-passive-owner");
+    const descriptor = descriptorFor(running);
+    const pending = classroomAlarmJobFromDescriptor(descriptor);
+    const idle = pauseUnauthorizedClassroomTimeWidgetsInProject(running, {
+      version: 1,
+      revision: 0,
+      jobs: [],
+      deliveredTombstones: [],
+      cancellationTombstones: [],
+    }, 2_000);
+    expect(activeClassroomTimeAlarmDescriptors(
+      idle.id,
+      idle.scenes[idle.activeSceneId].elements as Parameters<
+        typeof activeClassroomTimeAlarmDescriptors
+      >[1],
+    )).toEqual([]);
+
+    expect(newerClassroomAlarmIdentitiesInProject(idle, {
+      version: 1,
+      revision: 1,
+      jobs: [pending],
+      deliveredTombstones: [],
+      cancellationTombstones: [],
+    }, 2_000)).toEqual([{
+      sourceProjectId: idle.id,
+      ownerId: "idle-passive-owner",
+      target: "timer",
+    }]);
+  });
+
   it("keeps recovered jobs staged until the matching project is published and activated", async () => {
     const project = runningAlarmProject("publication-project", "publication-owner");
     const storage = alarmStorage();
@@ -2049,6 +2344,244 @@ describe("crash-safe classroom alarm publication", () => {
     );
     expect(activated.status).toBe("persisted");
     expect(activated.registry.jobs[0].deliveryState).toBe("pending");
+  });
+
+  it.each(["exact", "newer"] as const)(
+    "reclassifies a concurrent %s pending winner instead of pausing recovery metadata",
+    async (generation) => {
+      const project = runningAlarmProject(
+        `concurrent-recovery-${generation}`,
+        `concurrent-recovery-owner-${generation}`,
+      );
+      const requested = classroomAlarmJobFromDescriptor(descriptorFor(project));
+      const winner = generation === "exact" ? requested : {
+        ...requested,
+        createdAtMs: requested.createdAtMs + 1,
+        deadlineMs: requested.deadlineMs + 60_000,
+      };
+      const base = alarmStorage();
+      let reads = 0;
+      const storage = {
+        getItem: (key: string) => {
+          reads += 1;
+          if (reads === 2) {
+            base.setItem(key, JSON.stringify({
+              version: 1,
+              revision: 1,
+              jobs: [winner],
+              deliveredTombstones: [],
+              cancellationTombstones: [],
+            }));
+          }
+          return base.getItem(key);
+        },
+        setItem: base.setItem,
+        removeItem: base.removeItem,
+      };
+
+      const prepared = await prepareClassroomAlarmPublication(project, 2_000, { storage });
+
+      expect(prepared).toMatchObject({
+        availability: "ready",
+        project,
+        receipts: [],
+        pausedIdentities: [],
+      });
+      expect(readClassroomAlarmRegistry(storage).jobs).toEqual([winner]);
+    },
+  );
+
+  it.each(["exact", "newer"] as const)(
+    "preserves a concurrent %s winner that replaces a persisted recovery stage",
+    async (generation) => {
+      const project = runningAlarmProject(
+        `persisted-winner-${generation}`,
+        `persisted-winner-owner-${generation}`,
+      );
+      const requested = classroomAlarmJobFromDescriptor(descriptorFor(project));
+      const base = alarmStorage();
+      const staged = await stageTrustedClassroomAlarmJobs([requested], 2_000, base);
+      if (!staged.receipt) throw new Error("The persisted recovery stage is missing.");
+      const winner = generation === "exact" ? requested : {
+        ...requested,
+        createdAtMs: requested.createdAtMs + 1,
+      };
+      let reads = 0;
+      const storage = {
+        getItem: (key: string) => {
+          reads += 1;
+          if (reads === 2) {
+            base.setItem(key, JSON.stringify({
+              version: 1,
+              revision: readClassroomAlarmRegistry(base).revision + 1,
+              jobs: [winner],
+              deliveredTombstones: [],
+              cancellationTombstones: [],
+            }));
+          }
+          return base.getItem(key);
+        },
+        setItem: base.setItem,
+        removeItem: base.removeItem,
+      };
+
+      const prepared = await prepareClassroomAlarmPublication(project, 2_001, {
+        resolvePersistedTransactions: true,
+        storage,
+      });
+
+      expect(prepared).toMatchObject({
+        availability: "ready",
+        project,
+        receipts: [],
+        pausedIdentities: [],
+      });
+      expect(readClassroomAlarmRegistry(storage).jobs).toEqual([winner]);
+    },
+  );
+
+  it("revalidates a queued pause against the final registry snapshot", async () => {
+    const project = runningAlarmProject("final-revalidation-project", "final-revalidation-owner");
+    const requested = classroomAlarmJobFromDescriptor(descriptorFor(project));
+    const collision = {
+      ...requested,
+      sourceProjectId: "different-project",
+      ownerId: "different-owner",
+    };
+    const winner = {
+      ...requested,
+      createdAtMs: requested.createdAtMs + 1,
+      deadlineMs: requested.deadlineMs + 60_000,
+    };
+    const base = alarmStorage({
+      version: 1,
+      revision: 0,
+      jobs: [collision],
+      deliveredTombstones: [],
+      cancellationTombstones: [],
+    });
+    let reads = 0;
+    const storage = {
+      getItem: (key: string) => {
+        reads += 1;
+        if (reads === 2) {
+          base.setItem(key, JSON.stringify({
+            version: 1,
+            revision: 1,
+            jobs: [winner],
+            deliveredTombstones: [],
+            cancellationTombstones: [],
+          }));
+        }
+        return base.getItem(key);
+      },
+      setItem: base.setItem,
+      removeItem: base.removeItem,
+    };
+
+    const prepared = await prepareClassroomAlarmPublication(project, 2_000, { storage });
+
+    expect(prepared).toMatchObject({
+      availability: "ready",
+      project,
+      receipts: [],
+      pausedIdentities: [],
+    });
+    expect(readClassroomAlarmRegistry(storage).jobs).toEqual([winner]);
+  });
+
+  it("preserves the running project when a later preparation registry read is unavailable", async () => {
+    const project = runningAlarmProject("read-interruption-project", "read-interruption-owner");
+    const pending = classroomAlarmJobFromDescriptor(descriptorFor(project));
+    const base = alarmStorage({ version: 1, revision: 0, jobs: [pending] });
+    let reads = 0;
+    let failed = false;
+    const storage = {
+      getItem: (key: string) => {
+        reads += 1;
+        if (!failed && reads === 2) {
+          failed = true;
+          throw new Error("Synthetic later registry read interruption");
+        }
+        return base.getItem(key);
+      },
+      setItem: base.setItem,
+      removeItem: base.removeItem,
+    };
+
+    const prepared = await prepareClassroomAlarmPublication(project, 2_000, { storage });
+
+    expect(prepared.availability).toBe("unavailable");
+    expect(prepared.project).toBe(project);
+    expect(prepared.receipts).toEqual([]);
+    expect(prepared.pausedIdentities).toEqual([]);
+    expect(readClassroomAlarmRegistry(storage).jobs).toEqual([pending]);
+  });
+
+  it.each([2, 3])(
+    "defers recovery when registry read %i fails inside staging",
+    async (failedRead) => {
+      const project = runningAlarmProject(`stage-read-${failedRead}`, `stage-owner-${failedRead}`);
+      const base = alarmStorage();
+      let reads = 0;
+      let failed = false;
+      const storage = {
+        getItem: (key: string) => {
+          reads += 1;
+          if (!failed && reads === failedRead) {
+            failed = true;
+            throw new Error(`Synthetic staging registry read ${failedRead} interruption`);
+          }
+          return base.getItem(key);
+        },
+        setItem: base.setItem,
+        removeItem: base.removeItem,
+      };
+
+      const prepared = await prepareClassroomAlarmPublication(project, 2_000, { storage });
+
+      expect(prepared.availability).toBe("unavailable");
+      expect(prepared.project).toBe(project);
+      expect(prepared.receipts).toEqual([]);
+      expect(prepared.pausedIdentities).toEqual([]);
+      expect(readClassroomAlarmRegistry(storage).jobs).toEqual([]);
+    },
+  );
+
+  it("returns the exact unresolved stage when final verification and rollback reads are unavailable", async () => {
+    const project = runningAlarmProject("deferred-rollback-project", "deferred-rollback-owner");
+    const base = alarmStorage();
+    let reads = 0;
+    let failLateReads = true;
+    const storage = {
+      getItem: (key: string) => {
+        reads += 1;
+        if (failLateReads && reads >= 5) {
+          throw new Error(`Synthetic registry read ${reads} interruption`);
+        }
+        return base.getItem(key);
+      },
+      setItem: base.setItem,
+      removeItem: base.removeItem,
+    };
+
+    const prepared = await prepareClassroomAlarmPublication(project, 2_000, { storage });
+    failLateReads = false;
+
+    expect(prepared.availability).toBe("unavailable");
+    expect(prepared.project).toBe(project);
+    expect(prepared.receipts).toEqual([]);
+    expect(prepared.pausedIdentities).toEqual([]);
+    expect(prepared.deferredReceipts).toHaveLength(1);
+    expect(listStagedClassroomAlarmTransactions(readClassroomAlarmRegistry(storage)))
+      .toHaveLength(1);
+    expect(await rollbackClassroomAlarmPublicationReceipts(
+      prepared.deferredReceipts,
+      2_001,
+      storage,
+    )).toBe(true);
+    expect(listStagedClassroomAlarmTransactions(readClassroomAlarmRegistry(storage)))
+      .toEqual([]);
   });
 
   it("resolves a startup or file-open crash-stage only for an exact incoming project descriptor", async () => {
@@ -2113,6 +2646,47 @@ describe("crash-safe classroom alarm publication", () => {
     )).toBe(true);
     expect(readClassroomAlarmRegistry(storage).jobs).toEqual([original]);
     expect(readClassroomAlarmRegistry(storage).stagedTransactions).toBeUndefined();
+  });
+
+  it("reports an unavailable exact rollback without discarding its staged receipt", async () => {
+    const project = runningAlarmProject("rollback-read-project", "rollback-read-owner");
+    const requested = classroomAlarmJobFromDescriptor(descriptorFor(project));
+    const base = alarmStorage();
+    const staged = await stageTrustedClassroomAlarmJobs([requested], 2_000, base);
+    if (!staged.receipt) throw new Error("The rollback fixture stage is missing.");
+    let failed = false;
+    const storage = {
+      getItem: (key: string) => {
+        if (!failed) {
+          failed = true;
+          throw new Error("Synthetic rollback registry read interruption");
+        }
+        return base.getItem(key);
+      },
+      setItem: base.setItem,
+      removeItem: base.removeItem,
+    };
+
+    const interrupted = await rollbackClassroomAlarmPublicationReceiptsDetailed(
+      [staged.receipt],
+      2_001,
+      storage,
+    );
+
+    expect(interrupted).toEqual({
+      status: "unavailable",
+      unresolvedTransactionIds: [staged.receipt.transactionId],
+    });
+    expect(listStagedClassroomAlarmTransactions(readClassroomAlarmRegistry(storage)))
+      .toHaveLength(1);
+
+    expect(await rollbackClassroomAlarmPublicationReceiptsDetailed(
+      [staged.receipt],
+      2_002,
+      storage,
+    )).toEqual({ status: "durable", unresolvedTransactionIds: [] });
+    expect(listStagedClassroomAlarmTransactions(readClassroomAlarmRegistry(storage)))
+      .toEqual([]);
   });
 
   it.each(["blocked", "delivering"] as const)(
@@ -2191,6 +2765,9 @@ describe("crash-safe classroom alarm publication", () => {
   it("cancels only changed alarms for a same-project replacement", () => {
     const outgoing = runningAlarmProject("same-open-project", "same-open-owner");
     const sameProjectBlank = { ...createBlankProject(), id: outgoing.id };
+    const expected = classroomAlarmJobFromDescriptor(descriptorFor(outgoing));
+    expect(replacedClassroomTimeAlarmJobs(outgoing, sameProjectBlank)).toEqual([expected]);
+    expect(removedClassroomTimeAlarmJobs(outgoing, sameProjectBlank)).toEqual([expected]);
     expect(replacedClassroomTimeAlarmIdentities(outgoing, sameProjectBlank)).toEqual([{
       sourceProjectId: outgoing.id,
       ownerId: "same-open-owner",
@@ -2200,17 +2777,21 @@ describe("crash-safe classroom alarm publication", () => {
       outgoing,
       { ...sameProjectBlank, id: "different-open-project" },
     )).toEqual([]);
+    expect(replacedClassroomTimeAlarmJobs(
+      outgoing,
+      { ...sameProjectBlank, id: "different-open-project" },
+    )).toEqual([]);
   });
 
   it("restores the exact outgoing generation when a same-project open is abandoned", async () => {
     const outgoing = runningAlarmProject("same-open-restore", "same-open-restore-owner");
     const original = classroomAlarmJobFromDescriptor(descriptorFor(outgoing));
     const incoming = { ...createBlankProject(), id: outgoing.id };
-    const identities = replacedClassroomTimeAlarmIdentities(outgoing, incoming);
+    const jobs = replacedClassroomTimeAlarmJobs(outgoing, incoming);
     const storage = alarmStorage({ version: 1, revision: 0, jobs: [original] });
 
-    const cancellation = await cancelClassroomAlarmIdentitiesWithReceipt(
-      identities,
+    const cancellation = await cancelExactClassroomAlarmJobsWithReceipt(
+      jobs,
       2_000,
       storage,
     );
@@ -2342,6 +2923,26 @@ describe("crash-safe classroom alarm publication", () => {
       2_001,
       new Set([staged.receipt!.transactionId]),
     )).toBe(project);
+  });
+
+  it("releases deferred transaction fences only after the stage is resolved", async () => {
+    const project = runningAlarmProject("deferred-stage-project", "deferred-stage-owner");
+    const descriptor = descriptorFor(project);
+    const storage = alarmStorage();
+    const staged = await stageTrustedClassroomAlarmJobs(
+      [classroomAlarmJobFromDescriptor(descriptor)],
+      2_000,
+      storage,
+    );
+    if (!staged.receipt) throw new Error("Deferred stage receipt is missing.");
+    const tracked = new Set([staged.receipt.transactionId, "already-resolved"]);
+
+    pruneResolvedClassroomAlarmTransactionIds(tracked, readClassroomAlarmRegistry(storage));
+    expect([...tracked]).toEqual([staged.receipt.transactionId]);
+
+    await activateClassroomAlarmTransaction(staged.receipt, 2_001, storage);
+    pruneResolvedClassroomAlarmTransactionIds(tracked, readClassroomAlarmRegistry(storage));
+    expect([...tracked]).toEqual([]);
   });
 });
 

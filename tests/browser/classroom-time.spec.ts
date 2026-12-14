@@ -275,6 +275,19 @@ function liveWidgetAnchors(project: StoredProject | undefined): Array<{
   });
 }
 
+function projectWidgetAnchors(project: StoredProject | undefined): Array<{
+  element: StoredElement;
+  metadata: WidgetMetadata;
+}> {
+  return Object.values(project?.scenes ?? {}).flatMap((scene) => (
+    scene.elements.flatMap((element) => {
+      if (element.isDeleted) return [];
+      const metadata = widgetMetadata(element);
+      return metadata ? [{ element, metadata }] : [];
+    })
+  ));
+}
+
 async function keyvalValue<T>(page: Page, key: string): Promise<T | undefined> {
   return page.evaluate(async (storedKey) => {
     const database = await new Promise<IDBDatabase>((resolve, reject) => {
@@ -407,6 +420,74 @@ async function waitForOnlyWidget(page: Page, kind: ClassroomWidgetKind): Promise
   return metadata;
 }
 
+async function selectOnlyLiveWidget(page: Page, kind: ClassroomWidgetKind): Promise<void> {
+  await page.evaluate((expectedKind) => {
+    type LiveElement = {
+      id: string;
+      customData?: { classroomTimeWidget?: { kind?: string } };
+    };
+    const app = (window as unknown as {
+      h?: {
+        app?: {
+          scene?: { getNonDeletedElements?: () => LiveElement[] };
+          setState?: (state: Record<string, unknown>) => void;
+        };
+      };
+    }).h?.app;
+    const anchor = app?.scene?.getNonDeletedElements?.().find((element) => (
+      element.customData?.classroomTimeWidget?.kind === expectedKind
+    ));
+    if (!anchor || !app?.setState) throw new Error(`The ${expectedKind} widget is unavailable.`);
+    app.setState({ selectedElementIds: { [anchor.id]: true } });
+  }, kind);
+}
+
+async function selectLiveTextAndGetViewportPoint(
+  page: Page,
+  text: string,
+): Promise<{ x: number; y: number }> {
+  return page.evaluate((expectedText) => {
+    type LiveText = StoredElement & {
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+    };
+    type EditorState = {
+      zoom: { value: number };
+      offsetLeft: number;
+      offsetTop: number;
+      scrollX: number;
+      scrollY: number;
+    };
+    const app = (window as unknown as {
+      h?: {
+        app?: {
+          scene?: { getNonDeletedElements?: () => LiveText[] };
+          setState?: (state: Record<string, unknown>) => void;
+          state?: EditorState;
+        };
+      };
+    }).h?.app;
+    const element = app?.scene?.getNonDeletedElements?.().find((candidate) => (
+      candidate.type === "text" && candidate.text?.includes(expectedText)
+    ));
+    if (!element || !app?.setState || !app.state) {
+      throw new Error(`The text element containing ${expectedText} is unavailable.`);
+    }
+    app.setState({
+      selectedElementIds: { [element.id]: true },
+      selectedGroupIds: {},
+      editingGroupId: null,
+    });
+    const state = app.state;
+    return {
+      x: (element.x + element.width / 2 + state.scrollX) * state.zoom.value + state.offsetLeft,
+      y: (element.y + element.height / 2 + state.scrollY) * state.zoom.value + state.offsetTop,
+    };
+  }, text);
+}
+
 async function focusEditorForClipboard(page: Page): Promise<void> {
   await expect(page.getByTestId("scene-hydration-input-guard")).toHaveCount(0, {
     timeout: EDITOR_MOUNT_TIMEOUT,
@@ -418,13 +499,7 @@ async function focusEditorForClipboard(page: Page): Promise<void> {
   ))).toBe(true);
 }
 
-async function copySelectedElements(page: Page): Promise<string> {
-  const editor = await page.locator(".editor-host").boundingBox();
-  if (!editor) throw new Error("The editor has no visible bounds for clipboard selection.");
-  await page.mouse.click(editor.x + editor.width / 2, editor.y + editor.height / 2);
-  await expect(page.getByTestId("classroom-time-overlay")).toBeVisible();
-  await focusEditorForClipboard(page);
-  await page.keyboard.press("ControlOrMeta+c");
+async function waitForExcalidrawClipboard(page: Page): Promise<string> {
   let clipboardText = "";
   await expect.poll(async () => {
     clipboardText = await page.evaluate(async () => {
@@ -441,6 +516,44 @@ async function copySelectedElements(page: Page): Promise<string> {
     }
   }, { timeout: 10_000 }).toBe(true);
   return clipboardText;
+}
+
+async function clearExcalidrawClipboard(page: Page): Promise<void> {
+  await page.evaluate(async () => navigator.clipboard.writeText(""));
+  await expect.poll(async () => page.evaluate(async () => navigator.clipboard.readText())).toBe("");
+}
+
+async function clipboardPngBytes(page: Page): Promise<Buffer> {
+  let bytes: number[] = [];
+  await expect.poll(async () => {
+    bytes = await page.evaluate(async () => {
+      const items = await navigator.clipboard.read();
+      const image = items.find((item) => item.types.includes("image/png"));
+      if (!image) return [];
+      const blob = await image.getType("image/png");
+      return Array.from(new Uint8Array(await blob.arrayBuffer()));
+    }).catch(() => []);
+    return bytes.length;
+  }, { timeout: 15_000 }).toBeGreaterThan(100);
+  return Buffer.from(bytes);
+}
+
+async function decodedPngPixels(bytes: Buffer): Promise<Buffer> {
+  const image = await loadImage(bytes);
+  const canvas = createCanvas(image.width, image.height);
+  const context = canvas.getContext("2d");
+  context.drawImage(image, 0, 0);
+  return Buffer.from(context.getImageData(0, 0, image.width, image.height).data);
+}
+
+async function copySelectedElements(page: Page): Promise<string> {
+  const editor = await page.locator(".editor-host").boundingBox();
+  if (!editor) throw new Error("The editor has no visible bounds for clipboard selection.");
+  await page.mouse.click(editor.x + editor.width / 2, editor.y + editor.height / 2);
+  await expect(page.getByTestId("classroom-time-overlay")).toBeVisible();
+  await focusEditorForClipboard(page);
+  await page.keyboard.press("ControlOrMeta+c");
+  return waitForExcalidrawClipboard(page);
 }
 
 async function pasteCopiedElements(page: Page): Promise<void> {
@@ -1212,6 +1325,138 @@ test("runs the default Timer without an error and keeps ordinary ticks out of fi
   await expect(completion).toHaveCount(0);
 });
 
+async function startRepeatingTimer(page: Page) {
+  const dialog = await openWidgetDialog(page, "timer");
+  await dialog.getByRole("button", { name: "Timer", exact: true }).click();
+  await dialog.getByLabel("Timer hours", { exact: true }).fill("0");
+  await dialog.getByLabel("Timer minutes", { exact: true }).fill("0");
+  await dialog.getByLabel("Timer seconds", { exact: true }).fill("2");
+  await dialog.getByRole("button", { name: "Alarm", exact: true }).click();
+  await dialog.getByRole("switch", {
+    name: "Repeat every 10 seconds for one minute",
+    exact: true,
+  }).check();
+  await addOpenWidget(page, "timer");
+  const overlay = page.getByTestId("classroom-time-overlay");
+  await overlay.getByRole("button", { name: "Start", exact: true }).click();
+  const completion = page.getByRole("alert").filter({ hasText: "Time is up" });
+  return { overlay, completion };
+}
+
+test("native Delete after another tab delivers a completed Timer repeat preserves later board edits", async ({ page, context }) => {
+  test.setTimeout(90_000);
+  const { completion } = await startRepeatingTimer(page);
+  await expect(completion).toBeVisible({ timeout: 12_000 });
+  await expect.poll(async () => (await waitForOnlyWidget(page, "timer")).runtime?.status)
+    .toBe("completed");
+  await expect.poll(async () => (await dashboardAlarms(page)).jobs[0])
+    .toMatchObject({ repeat: true, deliveryState: "pending", soundCount: 1 });
+  await completion.getByRole("button", { name: "Dismiss", exact: true }).click();
+
+  const other = await context.newPage();
+  try {
+    await other.goto(page.url(), { waitUntil: "domcontentloaded" });
+    await expect(other.locator(".editor-host .excalidraw")).toBeVisible({ timeout: EDITOR_MOUNT_TIMEOUT });
+    await expect(other.getByTestId("scene-hydration-input-guard")).toHaveCount(0);
+    await other.evaluate(() => {
+      const now = Date.now;
+      Date.now = () => now() + 11_000;
+      window.dispatchEvent(new Event("focus"));
+    });
+    await expect(other.getByRole("alert").filter({ hasText: "Time is up" })).toBeVisible({ timeout: 12_000 });
+    await expect.poll(async () => (await dashboardAlarms(page)).jobs[0], { timeout: 10_000 })
+      .toMatchObject({ repeat: true, deliveryState: "pending", soundCount: 2 });
+  } finally {
+    await other.close();
+  }
+  await page.bringToFront();
+  await selectOnlyLiveWidget(page, "timer");
+  await focusEditorForClipboard(page);
+  await page.keyboard.press("Delete");
+  await expect.poll(() => dashboardAlarms(page), { timeout: 10_000 }).toEqual({ jobs: [], staged: 0 });
+  await drawDuringAlarmWrite(page);
+  const title = page.getByRole("textbox", { name: "Project title", exact: true });
+  await title.fill("Board after repeat");
+  await expect.poll(async () => (await autosavedProject(page))?.title, { timeout: 10_000 }).toBe("Board after repeat");
+  await waitForWidgetCount(page, 0);
+  await expect(page.locator(".error-toast")).toHaveCount(0);
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await expect(page.locator(".editor-host .excalidraw")).toBeVisible({ timeout: EDITOR_MOUNT_TIMEOUT });
+  await expect(title).toHaveValue("Board after repeat");
+  await expect.poll(() => page.evaluate(() => {
+    const app = (window as unknown as { h: { app: { scene: { getNonDeletedElements(): StoredElement[] } } } }).h.app;
+    const elements = app.scene.getNonDeletedElements();
+    return {
+      widgets: elements.filter((element) => element.customData?.classroomTimeWidget).length,
+      rectangles: elements.filter((element) => element.type === "rectangle").length,
+    };
+  })).toEqual({ widgets: 0, rectangles: 1 });
+  expect(await dashboardAlarms(page)).toEqual({ jobs: [], staged: 0 });
+});
+
+for (const beforeTick of [false, true]) {
+  test(`adding a minute to a ${beforeTick ? "deadline-expired running" : "completed"} repeating Timer cancels its exact repeat and leaves autosave usable`, async ({ page }) => {
+    test.setTimeout(90_000);
+    const { overlay, completion } = await startRepeatingTimer(page);
+    const addMinute = overlay.getByRole("button", { name: "Add one minute", exact: true });
+    if (beforeTick) {
+      await expect.poll(async () => (await dashboardAlarms(page)).jobs[0])
+        .toMatchObject({ repeat: true, deliveryState: "pending" });
+      const original = (await dashboardAlarms(page)).jobs[0];
+      const deadline = Number(original.deadlineMs);
+      // Cross the deadline and click in a single task, before a scheduler
+      // callback can materialize completion. Hold cancellation at the lock.
+      await installAlarmWriteLockGate(page);
+      try {
+        await addMinute.evaluate((button, at) => {
+          const now = Date.now;
+          if (!(now() < at)) throw new Error("Timer expired before the race fixture was ready.");
+          Date.now = () => at + 1;
+          try { (button as HTMLButtonElement).click(); } finally { Date.now = now; }
+        }, deadline);
+        await expect.poll(() => alarmWriteLockRequestCount(page), { timeout: 1500 }).toBeGreaterThan(0);
+        expect((await dashboardAlarms(page)).jobs).toEqual([original]);
+        expect(await page.evaluate(() => {
+          const app = (window as unknown as { h: { app: { scene: { getNonDeletedElements(): StoredElement[] } } } }).h.app;
+          return app.scene.getNonDeletedElements().find((element) =>
+            element.customData?.classroomTimeWidget?.kind === "timer")?.customData?.classroomTimeWidget?.runtime;
+        })).toMatchObject({ status: "running", deadlineMs: deadline });
+      } finally {
+        await releaseAlarmWriteLockGate(page);
+      }
+    } else {
+      await expect(completion).toBeVisible({ timeout: 12_000 });
+      await expect.poll(async () => (await waitForOnlyWidget(page, "timer")).runtime?.status)
+        .toBe("completed");
+      await expect.poll(async () => (await dashboardAlarms(page)).jobs[0] ?? null)
+        .toMatchObject({ repeat: true });
+      await completion.getByRole("button", { name: "Dismiss", exact: true }).click();
+      await addMinute.click();
+    }
+    await expect.poll(async () => (await waitForOnlyWidget(page, "timer")).runtime)
+      .toMatchObject({ status: "paused", remainingMs: 60_000, deadlineMs: null });
+    await expect.poll(() => dashboardAlarms(page)).toEqual({ jobs: [], staged: 0 });
+    if (beforeTick) {
+      await page.evaluate(() => {
+        const now = Date.now;
+        Date.now = () => now() + 15_000;
+        window.dispatchEvent(new Event("focus"));
+      });
+    }
+    await drawDuringAlarmWrite(page);
+    await expect(completion).toHaveCount(0);
+    expect(await dashboardAlarms(page)).toEqual({ jobs: [], staged: 0 });
+    await expect(page.getByRole("alert", { name: "Autosave is paused" })).toHaveCount(0);
+
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await expect(page.locator(".editor-host .excalidraw"))
+      .toBeVisible({ timeout: EDITOR_MOUNT_TIMEOUT });
+    expect((await waitForOnlyWidget(page, "timer")).runtime)
+      .toMatchObject({ status: "paused", remainingMs: 60_000, deadlineMs: null });
+    expect(await savedBoardRectangles(page)).toBe(1);
+  });
+}
+
 test("keeps a dismissed alarm storage warning quiet while retrying and reports a later failure", async ({ page }) => {
   const dialog = await openWidgetDialog(page, "timer");
   await dialog.getByRole("button", { name: "Timer", exact: true }).click();
@@ -1616,7 +1861,7 @@ async function waitForDashboardClockTick(page: Page) {
   }, { timeout: 10_000 }).toBe(true);
 }
 
-async function drawDuringAlarmWrite(page: Page) {
+async function drawDuringAlarmWrite(page: Page, waitForSave = true) {
   const bounds = await page.locator(".editor-host").boundingBox();
   if (!bounds) throw new Error("The dashboard board is unavailable.");
   await page.locator(".editor-host .excalidraw").focus();
@@ -1626,7 +1871,9 @@ async function drawDuringAlarmWrite(page: Page) {
   await page.mouse.down();
   await page.mouse.move(bounds.x + 410, bounds.y + 320, { steps: 8 });
   await page.mouse.up();
-  await expect.poll(() => savedBoardRectangles(page), { timeout: 15_000 }).toBe(1);
+  if (waitForSave) {
+    await expect.poll(() => savedBoardRectangles(page), { timeout: 15_000 }).toBe(1);
+  }
 }
 
 async function startDashboardAcrossClockRedraw(page: Page, editBoard: boolean) {
@@ -1679,29 +1926,131 @@ async function startTestDashboard(page: Page) {
   return { overlay, original, deadlineMs };
 }
 
-test("two rapid minute adjustments extend one running timer twice across a delayed write", async ({ page }) => {
-  const { overlay, deadlineMs } = await startTestDashboard(page);
-  const add = overlay.getByRole("button", { name: "Add one minute" });
-  await installAlarmWriteLockGate(page);
-  try {
-    await add.click();
-    await expect.poll(() => alarmWriteLockRequestCount(page)).toBe(1);
-    await add.click();
-    await waitForDashboardClockTick(page);
-    expect(await alarmWriteLockRequestCount(page)).toBe(1);
-  } finally {
-    await releaseAlarmWriteLockGate(page);
-  }
-  const extended = deadlineMs + 120_000;
-  const expected = { jobs: [expect.objectContaining({ deliveryState: "pending", deadlineMs: extended })], staged: 0 };
-  await expect.poll(() => dashboardAlarms(page), { timeout: 10_000 }).toEqual(expected);
-  await expect.poll(async () => (await waitForOnlyWidget(page, "dashboard")).timerRuntime)
-    .toMatchObject({ status: "running", deadlineMs: extended });
-  await page.reload({ waitUntil: "domcontentloaded" });
-  await expect(page.locator(".editor-host .excalidraw")).toBeVisible();
-  expect((await waitForOnlyWidget(page, "dashboard")).timerRuntime).toMatchObject({ status: "running", deadlineMs: extended });
-  expect(await dashboardAlarms(page)).toEqual(expected);
-});
+for (const retryOverlap of ["ordinary", "hidden", "PDF", "class switch"] as const) {
+  test(`two rapid minute adjustments survive ${retryOverlap === "hidden"
+    ? "a queued hidden-tab flush"
+    : retryOverlap === "PDF" ? "an overlapping PDF commit"
+      : retryOverlap === "class switch" ? "an overlapping class switch" : "an obsolete delayed write"}`, async ({ page }) => {
+    const queueExitFlush = retryOverlap === "hidden";
+    if (retryOverlap === "class switch") {
+      await selectClassBlock(page, "B1");
+      await expect(page.getByRole("textbox", { name: "Project title", exact: true })).toHaveValue("B1");
+    }
+    const { overlay, deadlineMs } = await startTestDashboard(page);
+    const sourceProjectId = (await autosavedProject(page))?.id;
+    const add = overlay.getByRole("button", { name: "Add one minute" });
+    const liveTimerRuntime = () => page.evaluate(() => {
+      const elements = (window as unknown as {
+        h?: { app?: { scene?: { getNonDeletedElements?: () => StoredElement[] } } };
+      }).h?.app?.scene?.getNonDeletedElements?.() ?? [];
+      const anchor = elements.find((element) => (
+        element.customData?.classroomTimeWidget?.kind === "dashboard"
+      ));
+      return (anchor?.customData?.classroomTimeWidget as WidgetMetadata | undefined)?.timerRuntime;
+    });
+    await holdAutosaveMutation(page);
+    await installAlarmWriteLockGate(page);
+    let alarmGateReleased = false;
+    let autosaveGateReleased = false;
+    const restoreVisibility = async () => {
+      if (!queueExitFlush) return;
+      await page.evaluate(() => {
+        Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+    };
+    const extended = deadlineMs + 120_000;
+    const expected = { jobs: [expect.objectContaining({ deliveryState: "pending", deadlineMs: extended })], staged: 0 };
+    let classSwitch: Promise<void> | null = null;
+    try {
+      await add.click();
+      await expect.poll(() => alarmWriteLockRequestCount(page)).toBe(1);
+      await add.click();
+      await waitForDashboardClockTick(page);
+      expect(await alarmWriteLockRequestCount(page)).toBe(1);
+      await releaseAlarmWriteLockGate(page);
+      alarmGateReleased = true;
+
+      await expect.poll(() => dashboardAlarms(page), { timeout: 10_000 }).toEqual(expected);
+      await expect.poll(liveTimerRuntime)
+        .toMatchObject({ status: "running", deadlineMs: extended });
+      await waitForAutosaveGate(page, "waiting");
+
+      if (queueExitFlush) {
+        await page.evaluate(() => {
+          Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+          document.dispatchEvent(new Event("visibilitychange"));
+        });
+      } else if (retryOverlap === "PDF") {
+        await page.getByLabel("Open project file").setInputFiles({
+          name: "overlap.pdf",
+          mimeType: "application/pdf",
+          buffer: await simplePdfBytes(),
+        });
+        await expect(page.getByText("Saving overlap.pdf locally…", { exact: true }))
+          .toBeVisible({ timeout: 15_000 });
+      } else if (retryOverlap === "class switch") {
+        classSwitch = selectClassBlock(page, "B2");
+        await expect(page.getByText("Opening B2…", { exact: true })).toBeVisible({ timeout: 5_000 });
+      }
+      await releaseAutosaveMutation(page);
+      autosaveGateReleased = true;
+      await waitForAutosaveGate(page, "settled");
+      await restoreVisibility();
+
+      if (classSwitch) await classSwitch;
+      if (retryOverlap === "class switch") {
+        await expect(page.getByRole("textbox", { name: "Project title", exact: true })).toHaveValue("B2");
+        const parked = await keyvalValue<{ project?: StoredProject }>(
+          page,
+          `patterdraw:recent:project:v1:${sourceProjectId}`,
+        );
+        expect(projectWidgetAnchors(parked?.project)[0]?.metadata.timerRuntime?.deadlineMs).toBe(extended);
+      } else {
+        await expect.poll(async () => (
+          projectWidgetAnchors(await autosavedProject(page))[0]?.metadata.timerRuntime?.deadlineMs
+        ), { timeout: 10_000 }).toBe(extended);
+      }
+      await expect(page.getByText("Saved locally", { exact: true })).toBeVisible({ timeout: 10_000 });
+      await expect(page.locator(".error-toast").filter({ hasText: "A newer classroom timer change" })).toHaveCount(0);
+      if (retryOverlap === "PDF") {
+        await expect(page.locator(".busy-overlay")).toHaveCount(0, { timeout: 10_000 });
+        await expect(page.locator("#pdf-page-rail .pdf-page-item")).toHaveCount(1);
+        const title = page.getByRole("textbox", { name: "Project title", exact: true });
+        await title.fill("Saved after overlapping PDF");
+        await title.blur();
+        await expect.poll(async () => (await autosavedProject(page))?.title, { timeout: 10_000 })
+          .toBe("Saved after overlapping PDF");
+      } else if (retryOverlap === "class switch") {
+        const title = page.getByRole("textbox", { name: "Project title", exact: true });
+        await title.fill("B2 after overlapping switch");
+        await title.blur();
+        await expect.poll(async () => (await autosavedProject(page))?.title, { timeout: 10_000 })
+          .toBe("B2 after overlapping switch");
+      }
+    } finally {
+      if (!alarmGateReleased) await releaseAlarmWriteLockGate(page);
+      if (!autosaveGateReleased) await releaseAutosaveMutation(page);
+      await restoreVisibility();
+    }
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await expect(page.locator(".editor-host .excalidraw")).toBeVisible();
+    if (retryOverlap === "PDF") {
+      await expect(page.getByRole("textbox", { name: "Project title", exact: true }))
+        .toHaveValue("Saved after overlapping PDF");
+      await page.getByRole("button", { name: "PDF", exact: true }).click();
+      await expect(page.locator("#pdf-page-rail .pdf-page-item")).toHaveCount(1);
+      expect(await dashboardAlarms(page)).toEqual(expected);
+    } else if (retryOverlap === "class switch") {
+      await expect(page.getByRole("textbox", { name: "Project title", exact: true }))
+        .toHaveValue("B2 after overlapping switch");
+    } else {
+      expect((await waitForOnlyWidget(page, "dashboard")).timerRuntime)
+        .toMatchObject({ status: "running", deadlineMs: extended });
+      expect(await dashboardAlarms(page)).toEqual(expected);
+    }
+  });
+}
 
 for (const failure of ["quota", "lost confirmation", "committed without confirmation", "read error"]) {
   test("a minute adjustment handles " + failure + " without detaching the alarm", async ({ page }) => {
@@ -1795,6 +2144,13 @@ for (const scenario of ["reload", "another tab", "external removal"] as const) {
     expect(await dashboardAlarms(other)).toEqual(original);
     const warning = page.locator(".error-toast").filter({ hasText: "Cannot verify classroom alarms" });
     await expect(warning).toBeVisible({ timeout: 5_000 });
+    if (scenario === "reload") {
+      const title = page.getByRole("textbox", { name: "Project title", exact: true });
+      await title.fill("Recovered title");
+      await title.blur();
+      await waitForDashboardClockTick(page);
+      expect((await autosavedProject(page))?.title).not.toBe("Recovered title");
+    }
     if (scenario === "external removal") {
       await other.evaluate((key) => localStorage.removeItem(key), ALARM_REGISTRY_KEY);
       await waitForDashboardClockTick(page);
@@ -1807,6 +2163,10 @@ for (const scenario of ["reload", "another tab", "external removal"] as const) {
     } else {
       expect(await widget()).toMatchObject(expected);
       expect(await dashboardAlarms(page)).toEqual(original);
+    }
+    if (scenario === "reload") {
+      await expect.poll(async () => (await autosavedProject(page))?.title, { timeout: 5000 }).toBe("Recovered title");
+      await expect(page.getByText("Saved locally", { exact: true })).toBeVisible({ timeout: 5000 });
     }
     await other.close();
   });
@@ -1915,14 +2275,23 @@ test("a storage read interruption during a redraw keeps two running timers and t
   const deadlines = original.jobs.map((job) => job.deadlineMs).sort();
   expect(await running()).toEqual(deadlines);
   expect(original.staged).toBe(0);
+  const durableRevision = await keyvalValue(page, AUTOSAVE_REVISION_KEY);
   await page.evaluate(interruptAlarmReads, ALARM_REGISTRY_KEY);
   try {
     await overlay.getByRole("button", { name: "Add one minute" }).click();
     await waitForDashboardClockTick(page);
     // Force a native canvas change even when the clock tick only repainted text.
     await page.keyboard.press("Escape");
-    await drawDuringAlarmWrite(page);
+    await drawDuringAlarmWrite(page, false);
     await waitForDashboardClockTick(page);
+    expect(await page.evaluate(() => {
+      const current = (window as unknown as {
+        h?: { app?: { scene?: { getNonDeletedElements?: () => StoredElement[] } } };
+      }).h?.app?.scene?.getNonDeletedElements?.() ?? [];
+      return current.filter((element) => element.type === "rectangle").length;
+    })).toBe(1);
+    expect(await savedBoardRectangles(page)).toBe(0);
+    expect(await keyvalValue(page, AUTOSAVE_REVISION_KEY)).toEqual(durableRevision);
     expect(await running()).toEqual(deadlines);
     expect(await page.evaluate(() => {
       const current = (window as unknown as {
@@ -1937,6 +2306,8 @@ test("a storage read interruption during a redraw keeps two running timers and t
   } finally {
     await restoreAlarmReads(page);
   }
+  await expect(page.getByText("Saved locally", { exact: true })).toBeVisible({ timeout: 15_000 });
+  await expect.poll(() => savedBoardRectangles(page), { timeout: 15_000 }).toBe(1);
   expect(await dashboardAlarms(page)).toEqual(original);
   await page.reload({ waitUntil: "domcontentloaded" });
   await expect(page.locator(".editor-host .excalidraw")).toBeVisible();
@@ -2654,7 +3025,11 @@ test("keeps overlapping PDF Undo and alarm controls actionable, restores the exa
   expect(runningBeforeClear.runtime?.status).toBe("running");
   const runningDeadlineMs = runningBeforeClear.runtime?.deadlineMs;
   expect(runningDeadlineMs).toEqual(expect.any(Number));
-  let originalJob: (Record<string, unknown> & { deadlineMs?: number; id?: string }) | undefined;
+  let originalJob: (Record<string, unknown> & {
+    createdAtMs?: number;
+    deadlineMs?: number;
+    id?: string;
+  }) | undefined;
   await expect.poll(async () => {
     const registry = await localStorageJson<{
       jobs?: Array<{ deadlineMs?: number; id?: string }>;
@@ -2665,6 +3040,9 @@ test("keeps overlapping PDF Undo and alarm controls actionable, restores the exa
   if (!originalJob) throw new Error("The running Timer alarm job was not persisted.");
   const exactOriginalJob = originalJob;
   expect(originalJob).toMatchObject({ deadlineMs: runningDeadlineMs });
+  if (typeof runningDeadlineMs !== "number" || typeof exactOriginalJob.createdAtMs !== "number") {
+    throw new Error("The running Timer alarm generation was incomplete.");
+  }
 
   const clearRunning = await openPdfClearDialog(page, 1);
   await clearRunning.getByRole("button", { name: "Clear 1 annotation", exact: true }).click();
@@ -2705,6 +3083,40 @@ test("keeps overlapping PDF Undo and alarm controls actionable, restores the exa
     }>(page, ALARM_REGISTRY_KEY);
     return registry?.jobs ?? [];
   }).toEqual([exactOriginalJob]);
+
+  // Extending an exact Undo-restored generation must rotate its restore
+  // authority instead of leaving the preserved creation time behind the
+  // cancellation fence. Reload forces startup reconciliation to apply that
+  // authority before trusting the extended job.
+  const extendedDeadlineMs = runningDeadlineMs + 60_000;
+  await overlay.getByRole("button", { name: "Add one minute", exact: true }).click();
+  await expect.poll(async () => (
+    await localStorageJson<{
+      jobs?: Array<{ createdAtMs?: number; deadlineMs?: number; deliveryState?: string }>;
+    }>(page, ALARM_REGISTRY_KEY)
+  )?.jobs ?? []).toEqual([
+    expect.objectContaining({
+      createdAtMs: exactOriginalJob.createdAtMs,
+      deadlineMs: extendedDeadlineMs,
+      deliveryState: "pending",
+    }),
+  ]);
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await expect(page.locator(".editor-host .excalidraw"))
+    .toBeVisible({ timeout: EDITOR_MOUNT_TIMEOUT });
+  await expect.poll(async () => (await waitForOnlyWidget(page, "timer")).runtime)
+    .toMatchObject({ status: "running", deadlineMs: extendedDeadlineMs });
+  await expect.poll(async () => (
+    await localStorageJson<{
+      jobs?: Array<{ createdAtMs?: number; deadlineMs?: number; deliveryState?: string }>;
+    }>(page, ALARM_REGISTRY_KEY)
+  )?.jobs ?? []).toEqual([
+    expect.objectContaining({
+      createdAtMs: exactOriginalJob.createdAtMs,
+      deadlineMs: extendedDeadlineMs,
+      deliveryState: "pending",
+    }),
+  ]);
 
   await page.getByRole("button", { name: "More export options", exact: true }).click();
   const downloadEvent = page.waitForEvent("download");
@@ -2767,6 +3179,833 @@ test("keeps widgets live while Presentation and OBS hide editing controls", asyn
   await expect.poll(async () => (await waitForOnlyWidget(page, "timer")).runtime?.deadlineMs).toBe(deadline);
 });
 
+test("Calendar copy and an over-limit native duplicate never expose a device reminder", async ({ page, context }) => {
+  test.setTimeout(150_000);
+  await context.grantPermissions(["clipboard-read", "clipboard-write"], {
+    origin: new URL(page.url()).origin,
+  });
+  const privateTitle = "PRIVATE_DEVICE_CLIPBOARD_EVENT";
+  const privateNote = "PRIVATE_DEVICE_CLIPBOARD_NOTE";
+  const publicTitle = "PUBLIC_PROJECT_CLIPBOARD_EVENT";
+  const dialog = await openWidgetDialog(page, "calendar");
+  await dialog.getByRole("button", { name: "Calendar", exact: true }).click();
+  await dialog.getByRole("combobox", { name: "View", exact: true }).selectOption({ label: "Agenda" });
+  const today = await page.evaluate(() => {
+    const date = new Date();
+    return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+  });
+  for (const [layer, title, note] of [
+    ["This project", publicTitle, "Public project note"],
+    ["This device", privateTitle, privateNote],
+  ]) {
+    await dialog.getByRole("combobox", { name: "Save to", exact: true }).selectOption({ label: layer });
+    await dialog.getByLabel("Date", { exact: true }).fill(today);
+    await dialog.getByLabel("Title", { exact: true }).fill(title);
+    await dialog.getByLabel("Optional note", { exact: true }).fill(note);
+    await dialog.getByRole("button", { name: "Add event", exact: true }).click();
+  }
+  await addOpenWidget(page, "calendar");
+  await waitForOnlyWidget(page, "calendar");
+  await expect.poll(() => liveSceneContainsText(page, privateTitle)).toBe(true);
+
+  const clipboard = await copySelectedElements(page);
+  expect(clipboard).toContain(publicTitle);
+  expect(clipboard).not.toMatch(new RegExp(`${privateTitle}|${privateNote}`));
+
+  const editor = page.locator(".editor-host .excalidraw");
+  for (let pass = 1; pass <= 6; pass += 1) {
+    await editor.focus();
+    await page.keyboard.press("ControlOrMeta+a");
+    await page.keyboard.press("ControlOrMeta+d");
+    await waitForWidgetCount(page, 2 ** pass);
+  }
+  const atLimit = await autosavedProject(page);
+  expect(liveWidgetAnchors(atLimit)).toHaveLength(64);
+  expect(JSON.stringify(atLimit)).not.toMatch(new RegExp(`${privateTitle}|${privateNote}`));
+
+  await editor.focus();
+  await page.keyboard.press("Escape");
+  const bounds = await page.locator(".editor-host").boundingBox();
+  if (!bounds) throw new Error("The Calendar board is unavailable.");
+  await page.mouse.click(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+  await expect(page.getByTestId("classroom-time-overlay")).toBeVisible();
+  await page.keyboard.press("ControlOrMeta+d");
+  await page.waitForTimeout(750);
+  const rejected = await autosavedProject(page);
+  expect(liveWidgetAnchors(rejected)).toHaveLength(64);
+  expect(JSON.stringify(rejected)).not.toMatch(new RegExp(`${privateTitle}|${privateNote}`));
+  expect(await page.evaluate((secret) => {
+    const elements = (window as unknown as {
+      h?: { app?: { scene?: { getNonDeletedElements?: () => StoredElement[] } } };
+    }).h?.app?.scene?.getNonDeletedElements?.() ?? [];
+    return elements.filter((element) => (
+      element.text?.includes(secret)
+      && !element.customData?.classroomTimeWidget
+    )).length;
+  }, privateTitle)).toBe(0);
+});
+
+test("all frame clipboard routes keep device reminders private", async ({ page, context }) => {
+  test.setTimeout(90_000);
+  await context.grantPermissions(["clipboard-read", "clipboard-write"], {
+    origin: new URL(page.url()).origin,
+  });
+  const privateTitle = "PRIVATE_DEVICE_ALL_COPY_PATHS";
+  const privateNote = "PRIVATE_DEVICE_ALL_COPY_PATHS_NOTE";
+  const dialog = await openWidgetDialog(page, "calendar");
+  await dialog.getByRole("button", { name: "Calendar", exact: true }).click();
+  await dialog.getByRole("combobox", { name: "View", exact: true }).selectOption({ label: "Agenda" });
+  await dialog.getByRole("combobox", { name: "Save to", exact: true }).selectOption({ label: "This device" });
+  const today = await page.evaluate(() => {
+    const date = new Date();
+    return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+  });
+  await dialog.getByLabel("Date", { exact: true }).fill(today);
+  await dialog.getByLabel("Title", { exact: true }).fill(privateTitle);
+  await dialog.getByLabel("Optional note", { exact: true }).fill(privateNote);
+  await dialog.getByRole("button", { name: "Add event", exact: true }).click();
+  await addOpenWidget(page, "calendar");
+  await waitForOnlyWidget(page, "calendar");
+  await expect.poll(() => liveSceneContainsText(page, privateTitle)).toBe(true);
+
+  const editorBounds = await page.locator(".editor-host").boundingBox();
+  if (!editorBounds) throw new Error("The Calendar board is unavailable.");
+  await focusEditorForClipboard(page);
+  await page.keyboard.press("ControlOrMeta+a");
+  await page.mouse.click(
+    editorBounds.x + editorBounds.width / 2,
+    editorBounds.y + editorBounds.height / 2,
+    { button: "right" },
+  );
+  await page.getByTestId("wrapSelectionInFrame").click();
+  const frameId = await page.evaluate(() => {
+    const app = (window as unknown as {
+      h?: {
+        app?: {
+          scene?: { getNonDeletedElements?: () => StoredElement[] };
+          setState?: (state: Record<string, unknown>) => void;
+        };
+      };
+    }).h?.app;
+    const frame = app?.scene?.getNonDeletedElements?.().find((element) => element.type === "frame");
+    if (!frame || !app?.setState) throw new Error("The selected frame was not created.");
+    app.setState({
+      selectedElementIds: { [frame.id]: true },
+      selectedGroupIds: {},
+      editingGroupId: null,
+    });
+    return frame.id;
+  });
+  expect(frameId).toBeTruthy();
+  const selectFrame = async () => {
+    await page.evaluate((id) => {
+      const app = (window as unknown as {
+        h?: { app?: { setState?: (state: Record<string, unknown>) => void } };
+      }).h?.app;
+      if (!app?.setState) throw new Error("The selected frame is unavailable.");
+      app.setState({
+        selectedElementIds: { [id]: true },
+        selectedGroupIds: {},
+        editingGroupId: null,
+      });
+    }, frameId);
+  };
+
+  await clearExcalidrawClipboard(page);
+  await focusEditorForClipboard(page);
+  await page.keyboard.press("ControlOrMeta+c");
+  const frameCopy = await waitForExcalidrawClipboard(page);
+  expect(frameCopy).not.toMatch(new RegExp(`${privateTitle}|${privateNote}`));
+
+  await clearExcalidrawClipboard(page);
+  await selectFrame();
+  await page.mouse.click(
+    editorBounds.x + editorBounds.width / 2,
+    editorBounds.y + editorBounds.height / 2,
+    { button: "right" },
+  );
+  await page.getByTestId("copy").click();
+  const contextCopy = await waitForExcalidrawClipboard(page);
+  expect(contextCopy).not.toMatch(new RegExp(`${privateTitle}|${privateNote}`));
+
+  await clearExcalidrawClipboard(page);
+  const privateTextPoint = await selectLiveTextAndGetViewportPoint(page, privateTitle);
+  await page.mouse.click(privateTextPoint.x, privateTextPoint.y, { button: "right" });
+  await page.evaluate(async () => navigator.clipboard.writeText("COPY_TEXT_SENTINEL"));
+  await page.getByTestId("copyText").click();
+  let copiedText = "COPY_TEXT_SENTINEL";
+  await expect.poll(async () => {
+    copiedText = await page.evaluate(async () => navigator.clipboard.readText());
+    return copiedText;
+  }).not.toBe("COPY_TEXT_SENTINEL");
+  expect(copiedText).not.toMatch(new RegExp(`${privateTitle}|${privateNote}`));
+
+  await clearExcalidrawClipboard(page);
+  await selectFrame();
+  await focusEditorForClipboard(page);
+  await page.keyboard.press("ControlOrMeta+x");
+  const cutCopy = await waitForExcalidrawClipboard(page);
+  expect(cutCopy).not.toMatch(new RegExp(`${privateTitle}|${privateNote}`));
+
+  await page.keyboard.press("ControlOrMeta+z");
+  await expect.poll(() => liveSceneContainsText(page, privateTitle)).toBe(true);
+  await clearExcalidrawClipboard(page);
+  await selectFrame();
+  await page.mouse.click(
+    editorBounds.x + editorBounds.width / 2,
+    editorBounds.y + editorBounds.height / 2,
+    { button: "right" },
+  );
+  await page.getByTestId("cut").click();
+  const contextCut = await waitForExcalidrawClipboard(page);
+  expect(contextCut).not.toMatch(new RegExp(`${privateTitle}|${privateNote}`));
+
+  await expect.poll(async () => JSON.stringify(await autosavedProject(page)))
+    .not.toMatch(new RegExp(`${privateTitle}|${privateNote}`));
+});
+
+async function addImageExportCalendar(page: Page, context: BrowserContext) {
+  test.setTimeout(120_000);
+  await context.grantPermissions(["clipboard-read", "clipboard-write"], {
+    origin: new URL(page.url()).origin,
+  });
+  const privateTitle = "PRIVATE_DEVICE_IMAGE_EXPORT";
+  const privateNote = "PRIVATE_DEVICE_IMAGE_EXPORT_NOTE";
+  const publicTitle = "PUBLIC_PROJECT_IMAGE_EXPORT";
+  const dialog = await openWidgetDialog(page, "calendar");
+  await dialog.getByRole("button", { name: "Calendar", exact: true }).click();
+  await dialog.getByRole("combobox", { name: "View", exact: true }).selectOption({ label: "Agenda" });
+  const today = await page.evaluate(() => {
+    const date = new Date();
+    return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+  });
+  for (const [layer, title, note] of [
+    ["This project", publicTitle, "Public project image note"],
+    ["This device", privateTitle, privateNote],
+  ]) {
+    await dialog.getByRole("combobox", { name: "Save to", exact: true }).selectOption({ label: layer });
+    await dialog.getByLabel("Date", { exact: true }).fill(today);
+    await dialog.getByLabel("Title", { exact: true }).fill(title);
+    await dialog.getByLabel("Optional note", { exact: true }).fill(note);
+    await dialog.getByRole("button", { name: "Add event", exact: true }).click();
+  }
+  await addOpenWidget(page, "calendar");
+  await waitForOnlyWidget(page, "calendar");
+  await expect.poll(() => liveSceneContainsText(page, privateTitle)).toBe(true);
+
+  return { privateTitle, privateNote, publicTitle };
+}
+
+async function reloadWithoutDeviceEvents(page: Page, privateTitle: string) {
+  await page.evaluate((key) => {
+    const stored = JSON.parse(localStorage.getItem(key) || "null") as {
+      events?: unknown[];
+    } | null;
+    if (!stored) throw new Error("The device calendar fixture is unavailable.");
+    localStorage.setItem(key, JSON.stringify({ ...stored, events: [] }));
+  }, DEVICE_CALENDAR_KEY);
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await expect(page.locator(".editor-host .excalidraw"))
+    .toBeVisible({ timeout: EDITOR_MOUNT_TIMEOUT });
+  await expect.poll(() => liveSceneContainsText(page, privateTitle)).toBe(false);
+}
+
+test("selected frame PNG and SVG omit geometrically overlapping unframed device rows", async ({ page, context }) => {
+  const { privateTitle, publicTitle } = await addImageExportCalendar(page, context);
+  const bounds = await page.locator(".editor-host").boundingBox();
+  if (!bounds) throw new Error("The editor is unavailable.");
+  const openMenu = () => page.mouse.click(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2, { button: "right" });
+  await focusEditorForClipboard(page);
+  await page.keyboard.press("ControlOrMeta+a");
+  await openMenu();
+  await page.getByTestId("wrapSelectionInFrame").click();
+  const selectOverlappingFrame = async () => {
+    await page.evaluate(async () => {
+      const app = (window as unknown as { h: { app: {
+        scene: { getNonDeletedElements(): StoredElement[]; replaceAllElements(elements: StoredElement[]): void };
+        setState(state: Record<string, unknown>, done: () => void): void;
+      } } }).h.app;
+      const elements = app.scene.getNonDeletedElements();
+      const frame = elements.find((element) => element.type === "frame");
+      if (!frame) throw new Error("The overlapping frame is missing.");
+      // Preserve geometry but remove all membership, including text labels.
+      app.scene.replaceAllElements(elements.map((element) => (
+        element.frameId ? { ...element, frameId: null, version: Number(element.version) + 1 } : element
+      )));
+      await new Promise<void>((done) => app.setState({
+        selectedElementIds: { [frame.id]: true }, selectedGroupIds: {}, editingGroupId: null,
+      }, done));
+      if (app.scene.getNonDeletedElements().some((element) => element.frameId)) {
+        throw new Error("The Calendar is still a frame member.");
+      }
+    });
+  };
+  const framePng = async () => {
+    await clearExcalidrawClipboard(page);
+    await focusEditorForClipboard(page);
+    await selectOverlappingFrame();
+    await page.keyboard.press("Shift+Alt+c");
+    return decodedPngPixels(await clipboardPngBytes(page));
+  };
+  const projected = await framePng();
+  await expect.poll(() => liveSceneContainsText(page, privateTitle)).toBe(true);
+  await clearExcalidrawClipboard(page);
+  await openMenu();
+  await selectOverlappingFrame();
+  await page.getByTestId("copyAsSvg").click({ timeout: 8_000 });
+  const svg = () => page.evaluate(() => navigator.clipboard.readText());
+  await expect.poll(svg, { timeout: 10_000 }).toContain(publicTitle);
+  expect(await svg()).not.toContain(privateTitle);
+  await expect.poll(() => liveSceneContainsText(page, privateTitle)).toBe(true);
+  await expect.poll(async () => {
+    const project = await autosavedProject(page);
+    return project?.scenes[project.activeSceneId].elements.some((element) => element.type === "frame");
+  }).toBe(true);
+  await reloadWithoutDeviceEvents(page, privateTitle);
+  expect(await framePng()).toEqual(projected);
+});
+
+test("full-scene image clipboard and native image export omit device calendar rows", async ({ page, context }) => {
+  const { privateTitle } = await addImageExportCalendar(page, context);
+  const clearSelection = () => page.evaluate(() => {
+    const app = (window as unknown as {
+      h?: { app?: { setState?: (state: Record<string, unknown>) => void } };
+    }).h?.app;
+    if (!app?.setState) throw new Error("The editor selection is unavailable.");
+    app.setState({ selectedElementIds: {}, selectedGroupIds: {}, editingGroupId: null });
+  });
+  await clearSelection();
+  await focusEditorForClipboard(page);
+  await clearExcalidrawClipboard(page);
+  await page.locator(".editor-host .excalidraw").dispatchEvent("keydown", {
+    key: "Ç", code: "KeyC", shiftKey: true, altKey: true, bubbles: true, cancelable: true,
+  });
+  const projectedClipboardPixels = await decodedPngPixels(await clipboardPngBytes(page));
+  await expect.poll(() => liveSceneContainsText(page, privateTitle)).toBe(true);
+
+  await clearExcalidrawClipboard(page);
+  await focusEditorForClipboard(page);
+  await page.evaluate((secret) => {
+    const state = window as Window & { projectedTick?: boolean };
+    const app = (window as unknown as { h: { app: {
+      scene: { getNonDeletedElements(): StoredElement[] };
+      state: { openDialog?: { name: string } };
+    } } }).h.app;
+    const probe = () => {
+      if (app.state.openDialog?.name === "imageExport") return;
+      if (app.scene.getNonDeletedElements().some((element) => element.text?.includes(secret))) {
+        requestAnimationFrame(probe);
+        return;
+      }
+      state.projectedTick = true;
+      window.dispatchEvent(new Event("focus"));
+    };
+    requestAnimationFrame(probe);
+  }, privateTitle);
+  await page.keyboard.press("ControlOrMeta+Shift+e");
+  const nativeDialog = page.locator(".Modal").filter({ has: page.locator(".ImageExportModal") });
+  await expect(nativeDialog).toBeVisible();
+  expect(await page.evaluate(() => (window as Window & { projectedTick?: boolean }).projectedTick)).toBe(true);
+  expect(await liveSceneContainsText(page, privateTitle)).toBe(false);
+  await nativeDialog.getByRole("button", { name: "Copy PNG to clipboard", exact: true }).click();
+  const projectedNativePixels = await decodedPngPixels(await clipboardPngBytes(page));
+  await nativeDialog.locator(".Modal__content").focus();
+  await page.keyboard.press("Escape");
+  await expect(nativeDialog).toHaveCount(0);
+  await expect.poll(() => liveSceneContainsText(page, privateTitle)).toBe(true);
+
+  await reloadWithoutDeviceEvents(page, privateTitle);
+  await clearSelection();
+  await focusEditorForClipboard(page);
+  await page.keyboard.press("Shift+Alt+c");
+  const projectOnlyClipboardPixels = await decodedPngPixels(await clipboardPngBytes(page));
+  expect(projectOnlyClipboardPixels).toEqual(projectedClipboardPixels);
+
+  await page.getByRole("button", { name: "More export options", exact: true }).click();
+  await page.getByRole("dialog", { name: "More exports", exact: true })
+    .getByRole("button", { name: /Export image…/ })
+    .click();
+  const projectOnlyDialog = page.locator(".Modal").filter({ has: page.locator(".ImageExportModal") });
+  await expect(projectOnlyDialog).toBeVisible();
+  await clearExcalidrawClipboard(page);
+  await projectOnlyDialog.getByRole("button", { name: "Copy PNG to clipboard", exact: true }).click();
+  const projectOnlyNativePixels = await decodedPngPixels(await clipboardPngBytes(page));
+  expect(projectOnlyNativePixels).toEqual(projectedNativePixels);
+});
+
+test("oversized Calendar transfer data fails closed for Copy and native Copy text", async ({ page, context }) => {
+  test.setTimeout(90_000);
+  await context.grantPermissions(["clipboard-read", "clipboard-write"], {
+    origin: new URL(page.url()).origin,
+  });
+  const privateTitle = "PRIVATE_DEVICE_OVERSIZED_COPY";
+  const privateNote = "PRIVATE_DEVICE_OVERSIZED_COPY_NOTE";
+  const dialog = await openWidgetDialog(page, "calendar");
+  await dialog.getByRole("button", { name: "Calendar", exact: true }).click();
+  await dialog.getByRole("combobox", { name: "View", exact: true }).selectOption({ label: "Agenda" });
+  const today = await page.evaluate(() => {
+    const date = new Date();
+    return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+  });
+  for (const [layer, title, note] of [
+    ["This project", "Oversized public seed", "Public seed note"],
+    ["This device", privateTitle, privateNote],
+  ]) {
+    await dialog.getByRole("combobox", { name: "Save to", exact: true }).selectOption({ label: layer });
+    await dialog.getByLabel("Date", { exact: true }).fill(today);
+    await dialog.getByLabel("Title", { exact: true }).fill(title);
+    await dialog.getByLabel("Optional note", { exact: true }).fill(note);
+    await dialog.getByRole("button", { name: "Add event", exact: true }).click();
+  }
+  await addOpenWidget(page, "calendar");
+  await waitForOnlyWidget(page, "calendar");
+
+  const saved = await autosavedProject(page);
+  const scene = activeScene(saved);
+  const seed = saved?.projectCalendar?.events[0];
+  if (!saved || !scene || !seed) throw new Error("The Calendar transfer fixture was not saved.");
+  const events = Array.from({ length: 500 }, (_, index) => ({
+    ...seed,
+    id: `oversized-project-event-${index}`,
+    title: `Oversized project event ${index}`,
+    note: "p".repeat(1_000),
+  }));
+  const eventIds = events.map(({ id }) => id);
+  const elements = scene.elements.map((element) => {
+    const metadata = widgetMetadata(element);
+    if (!metadata || metadata.kind !== "calendar" || !metadata.calendar) return element;
+    return {
+      ...element,
+      customData: {
+        ...element.customData,
+        classroomTimeWidget: {
+          ...metadata,
+          calendar: { ...metadata.calendar, projectEventIds: eventIds },
+        },
+      },
+    };
+  });
+  await setKeyvalValue(page, AUTOSAVE_KEY, {
+    ...saved,
+    updatedAt: new Date().toISOString(),
+    projectCalendar: { ...saved.projectCalendar, events },
+    scenes: { ...saved.scenes, [saved.activeSceneId]: { ...scene, elements } },
+  });
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await expect(page.locator(".editor-host .excalidraw")).toBeVisible({ timeout: EDITOR_MOUNT_TIMEOUT });
+  await expect.poll(() => liveSceneContainsText(page, privateTitle)).toBe(true);
+
+  const sentinel = "UNCHANGED_SAFE_CLIPBOARD";
+  const assertClipboardUnchanged = async () => {
+    await expect.poll(async () => page.evaluate(async () => navigator.clipboard.readText()))
+      .toBe(sentinel);
+  };
+  await page.evaluate(async (value) => navigator.clipboard.writeText(value), sentinel);
+  await selectOnlyLiveWidget(page, "calendar");
+  await focusEditorForClipboard(page);
+  await page.keyboard.press("ControlOrMeta+c");
+  await assertClipboardUnchanged();
+  await expect(page.locator(".Toast").filter({ hasText: "could not be copied safely" })).toBeVisible();
+
+  const editorBounds = await page.locator(".editor-host").boundingBox();
+  if (!editorBounds) throw new Error("The Calendar board is unavailable.");
+  for (const action of ["copy", "copyText"] as const) {
+    await page.evaluate(async (value) => navigator.clipboard.writeText(value), sentinel);
+    const point = action === "copyText"
+      ? await selectLiveTextAndGetViewportPoint(page, privateTitle)
+      : (await selectOnlyLiveWidget(page, "calendar"), {
+          x: editorBounds.x + editorBounds.width / 2,
+          y: editorBounds.y + editorBounds.height / 2,
+        });
+    await page.mouse.click(point.x, point.y, { button: "right" });
+    await page.getByTestId(action).click();
+    await assertClipboardUnchanged();
+    await page.keyboard.press("Escape");
+  }
+  expect(await page.evaluate((secret) => document.body.innerText.includes(secret), privateNote)).toBe(false);
+});
+
+test("stale PDF replacement, clear, and delete cannot cancel another tab's timer", async ({ page, context }) => {
+  test.setTimeout(120_000);
+  await page.getByLabel("Open project file").setInputFiles({
+    name: "original.pdf", mimeType: "application/pdf", buffer: await simplePdfBytes(2),
+  });
+  await expect(page.locator("#pdf-page-rail .pdf-page-item")).toHaveCount(2);
+  const timer = await openWidgetDialog(page, "timer");
+  await timer.getByRole("button", { name: "Timer", exact: true }).click();
+  await timer.getByLabel("Timer hours", { exact: true }).fill("0");
+  await timer.getByLabel("Timer minutes", { exact: true }).fill("1");
+  await timer.getByLabel("Timer seconds", { exact: true }).fill("0");
+  await addOpenWidget(page, "timer");
+  await waitForOnlyWidget(page, "timer");
+  const stale = await context.newPage();
+  try {
+    await stale.goto(page.url(), { waitUntil: "domcontentloaded" });
+    await expect(stale.locator(".editor-host .excalidraw"))
+      .toBeVisible({ timeout: EDITOR_MOUNT_TIMEOUT });
+    await expect(stale.getByTestId("scene-hydration-input-guard")).toHaveCount(0);
+    await page.bringToFront();
+    await page.getByTestId("classroom-time-overlay").getByRole("button", { name: "Start", exact: true }).click();
+    await expect.poll(() => dashboardAlarms(page)).toEqual({
+      jobs: [expect.objectContaining({ deliveryState: "pending", target: "timer" })], staged: 0,
+    });
+    await expect.poll(async () => (await waitForOnlyWidget(page, "timer")).runtime?.status).toBe("running");
+    const before = await dashboardAlarms(page);
+
+    await stale.bringToFront();
+    await expect(stale.locator(".error-toast")).toContainText(
+      "A newer classroom timer change was saved in another tab",
+      { timeout: 10_000 },
+    );
+    await stale.getByRole("button", { name: "PDF", exact: true }).click();
+    await expect(stale.locator("#pdf-page-rail .pdf-page-item")).toHaveCount(2);
+    await stale.getByLabel("Open project file").setInputFiles({
+      name: "replacement.pdf", mimeType: "application/pdf", buffer: await simplePdfBytes(),
+    });
+    await expect(stale.locator(".error-toast")).toContainText(
+      "classroom alarms could not be cancelled durably",
+      { timeout: 20_000 },
+    );
+    await expect.poll(() => dashboardAlarms(page), { timeout: 20_000 }).toEqual(before);
+    expect((await waitForOnlyWidget(page, "timer")).runtime?.status).toBe("running");
+    await expect(page.locator("#pdf-page-rail .pdf-page-item")).toHaveCount(2);
+
+    await stale.getByRole("button", { name: "PDF", exact: true }).click();
+    await expect(stale.locator("#pdf-page-rail .pdf-page-item")).toHaveCount(2);
+    const clear = await openPdfClearDialog(stale, 1);
+    await clear.getByRole("button", { name: "Clear 1 annotation", exact: true }).click();
+    await expect(clear).toHaveCount(0);
+    await expect(stale.locator(".error-toast")).toContainText(
+      "Annotations could not be cleared because their alarms could not be cancelled durably",
+    );
+    await expect.poll(() => dashboardAlarms(page)).toEqual(before);
+    await expect(stale.locator("#pdf-page-rail .pdf-page-item").first().locator(".pdf-annotation-count"))
+      .toHaveText("1");
+
+    stale.once("dialog", (dialog) => void dialog.accept());
+    await stale.getByRole("button", {
+      name: "More actions for output page 1",
+      exact: true,
+    }).click();
+    await stale.getByRole("menu", {
+      name: "Actions for output page 1",
+      exact: true,
+    }).getByRole("menuitem", { name: "Delete page", exact: true }).click();
+    await expect(stale.locator(".error-toast")).toContainText(
+      "The page could not be deleted because its alarms could not be cancelled durably",
+    );
+    await expect.poll(() => dashboardAlarms(page)).toEqual(before);
+    await expect(stale.locator("#pdf-page-rail .pdf-page-item")).toHaveCount(2);
+  } finally {
+    await stale.close();
+  }
+});
+
+test("competing tabs may activate one staged Start without cancelling the winner", async ({ page, context }) => {
+  test.setTimeout(75_000);
+  const timer = await openWidgetDialog(page, "timer");
+  await timer.getByRole("button", { name: "Timer", exact: true }).click();
+  await timer.getByLabel("Timer hours", { exact: true }).fill("0");
+  await timer.getByLabel("Timer minutes", { exact: true }).fill("1");
+  await timer.getByLabel("Timer seconds", { exact: true }).fill("0");
+  await addOpenWidget(page, "timer");
+  await waitForOnlyWidget(page, "timer");
+  await installAlarmActivationLockGate(page);
+  await page.getByTestId("classroom-time-overlay").getByRole("button", { name: "Start", exact: true }).click();
+  await expect.poll(() => alarmActivationLockRequestCount(page)).toBe(1);
+  await expect.poll(() => dashboardAlarms(page)).toEqual({
+    jobs: [expect.objectContaining({ deliveryState: "staged" })], staged: 1,
+  });
+  await expect.poll(async () => (await waitForOnlyWidget(page, "timer")).runtime?.status).toBe("running");
+  const contender = await context.newPage();
+  try {
+    await contender.goto(page.url(), { waitUntil: "domcontentloaded" });
+    await expect(contender.locator(".editor-host .excalidraw")).toBeVisible({ timeout: EDITOR_MOUNT_TIMEOUT });
+    await releaseAlarmActivationLockGate(page);
+    await expect.poll(() => dashboardAlarms(page), { timeout: 15_000 }).toEqual({
+      jobs: [expect.objectContaining({ deliveryState: "pending" })], staged: 0,
+    });
+    const registry = await localStorageJson<{ cancellationTombstones?: unknown[] }>(page, ALARM_REGISTRY_KEY);
+    expect(registry?.cancellationTombstones ?? []).toEqual([]);
+    expect((await waitForOnlyWidget(page, "timer")).runtime?.status).toBe("running");
+  } finally {
+    await releaseAlarmActivationLockGate(page);
+    await contender.close();
+  }
+});
+
+for (const failedRead of [1, 2, 3] as const) {
+  test(`a Start keeps running when activation registry read ${failedRead} is briefly unavailable`, async ({ page }) => {
+    await openWidgetDialog(page, "timer");
+    await addOpenWidget(page, "timer");
+    await installAlarmActivationLockGate(page);
+    await page.getByTestId("classroom-time-overlay")
+      .getByRole("button", { name: "Start", exact: true }).click();
+    await expect.poll(() => alarmActivationLockRequestCount(page)).toBe(1);
+    await expect.poll(() => dashboardAlarms(page)).toEqual({
+      jobs: [expect.objectContaining({ deliveryState: "staged" })],
+      staged: 1,
+    });
+    const staged = (await dashboardAlarms(page)).jobs[0];
+    if (!staged) throw new Error("The staged Start is unavailable.");
+
+    await page.evaluate(({ key, readToFail }) => {
+      const read = Storage.prototype.getItem;
+      let reads = 0;
+      Storage.prototype.getItem = function (name) {
+        if (this === localStorage && name === key && ++reads === readToFail) {
+          Storage.prototype.getItem = read;
+          throw new DOMException("Synthetic activation read interruption", "InvalidStateError");
+        }
+        return read.call(this, name);
+      };
+      (window as AlarmWriteLockGateWindow).__alarmActivationLockGate?.release();
+    }, { key: ALARM_REGISTRY_KEY, readToFail: failedRead });
+
+    await page.waitForTimeout(100);
+    expect((await waitForOnlyWidget(page, "timer")).runtime?.status).toBe("running");
+    await expect.poll(() => dashboardAlarms(page), { timeout: 10_000 }).toEqual({
+      jobs: [expect.objectContaining({
+        id: staged.id,
+        deadlineMs: staged.deadlineMs,
+        deliveryState: "pending",
+      })],
+      staged: 0,
+    });
+    await expect.poll(async () => (await waitForOnlyWidget(page, "timer")).runtime)
+      .toMatchObject({ status: "running", deadlineMs: staged.deadlineMs });
+  });
+}
+
+test("a one-time late startup registry read failure keeps the saved timer running", async ({ page }) => {
+  const { deadlineMs } = await startTestDashboard(page);
+  await page.addInitScript((key) => {
+    const read = Storage.prototype.getItem;
+    let calls = 0;
+    Storage.prototype.getItem = function (name) {
+      if (this === localStorage && name === key && ++calls === 4) {
+        throw new DOMException("Synthetic one-time later read failure", "InvalidStateError");
+      }
+      return read.call(this, name);
+    };
+  }, ALARM_REGISTRY_KEY);
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await expect(page.locator(".editor-host .excalidraw")).toBeVisible({ timeout: EDITOR_MOUNT_TIMEOUT });
+  await expect.poll(async () => (await waitForOnlyWidget(page, "dashboard")).timerRuntime)
+    .toMatchObject({ status: "running", deadlineMs });
+  await expect.poll(() => dashboardAlarms(page)).toEqual({
+    jobs: [expect.objectContaining({ deliveryState: "pending", deadlineMs })], staged: 0,
+  });
+});
+
+test("an unavailable localStorage property does not block unrelated board autosaves", async ({ page, context }) => {
+  test.setTimeout(60_000);
+  await openWidgetDialog(page, "timer");
+  await addOpenWidget(page, "timer");
+  await waitForOnlyWidget(page, "timer");
+  const before = await keyvalValue<{ revision?: string }>(page, AUTOSAVE_REVISION_KEY);
+  expect(before?.revision).toBeTruthy();
+
+  const unavailable = await context.newPage();
+  try {
+    await unavailable.addInitScript(() => {
+      const descriptor = Object.getOwnPropertyDescriptor(window, "localStorage");
+      if (!descriptor?.configurable) throw new Error("localStorage cannot be replaced for this regression.");
+      Object.defineProperty(window, "localStorage", {
+        configurable: true,
+        get(): Storage {
+          throw new DOMException("Synthetic disabled storage", "SecurityError");
+        },
+      });
+      (window as typeof window & { restoreLocalStorageForTest?: () => void }).restoreLocalStorageForTest = () => {
+        Object.defineProperty(window, "localStorage", descriptor);
+      };
+    });
+    await unavailable.goto(page.url(), { waitUntil: "domcontentloaded" });
+    await expect(unavailable.locator(".editor-host .excalidraw")).toBeVisible({ timeout: EDITOR_MOUNT_TIMEOUT });
+    await expect.poll(async () => unavailable.evaluate(() => {
+      try {
+        void window.localStorage;
+        return false;
+      } catch {
+        return true;
+      }
+    })).toBe(true);
+
+    await drawDuringAlarmWrite(unavailable, false);
+    await expect.poll(() => savedBoardRectangles(unavailable), { timeout: 15_000 }).toBe(1);
+    const after = await keyvalValue<{ revision?: string }>(unavailable, AUTOSAVE_REVISION_KEY);
+    expect(after?.revision).toBeTruthy();
+    expect(after?.revision).not.toBe(before?.revision);
+    expect(await unavailable.evaluate(() => {
+      try {
+        void window.localStorage;
+        return false;
+      } catch {
+        return true;
+      }
+    })).toBe(true);
+  } finally {
+    await unavailable.evaluate(() => {
+      (window as typeof window & { restoreLocalStorageForTest?: () => void })
+        .restoreLocalStorageForTest?.();
+    }).catch(() => undefined);
+    await unavailable.close();
+  }
+});
+
+test("a passive tab does not publish a competing pause after another tab extends the timer", async ({ page, context }) => {
+  const { overlay, deadlineMs } = await startTestDashboard(page);
+  const passive = await context.newPage();
+  try {
+    await passive.goto(page.url(), { waitUntil: "domcontentloaded" });
+    await expect(passive.locator(".editor-host .excalidraw")).toBeVisible({ timeout: EDITOR_MOUNT_TIMEOUT });
+    await expect(passive.getByTestId("scene-hydration-input-guard")).toHaveCount(0);
+    await page.bringToFront();
+    await overlay.getByRole("button", { name: "Add one minute", exact: true }).click();
+    const extendedDeadline = deadlineMs + 60_000;
+    await expect.poll(() => dashboardAlarms(page)).toEqual({
+      jobs: [expect.objectContaining({ deliveryState: "pending", deadlineMs: extendedDeadline })], staged: 0,
+    });
+    await expect.poll(async () => (await waitForOnlyWidget(page, "dashboard")).timerRuntime)
+      .toMatchObject({ status: "running", deadlineMs: extendedDeadline });
+    await expect(passive.locator(".error-toast")).toContainText(
+      "A newer classroom timer change was saved in another tab",
+      { timeout: 10_000 },
+    );
+    const savedRevision = await keyvalValue(passive, AUTOSAVE_REVISION_KEY);
+    const editor = await passive.locator(".editor-host").boundingBox();
+    if (!editor) throw new Error("The passive board is unavailable.");
+    await passive.bringToFront();
+    await passive.locator(".editor-host .excalidraw").focus();
+    await passive.keyboard.press("r");
+    await passive.mouse.move(editor.x + 80, editor.y + 80);
+    await passive.mouse.down();
+    await passive.mouse.move(editor.x + 150, editor.y + 130);
+    await passive.mouse.up();
+    await passive.waitForTimeout(1_000);
+    expect(await keyvalValue(passive, AUTOSAVE_REVISION_KEY)).toEqual(savedRevision);
+    await expect.poll(async () => (await waitForOnlyWidget(page, "dashboard")).timerRuntime)
+      .toMatchObject({ status: "running", deadlineMs: extendedDeadline });
+    await expect(page.getByRole("alert", { name: "Autosave is paused" })).toHaveCount(0);
+    await expect(passive.getByRole("alert", { name: "Autosave is paused" })).toHaveCount(0);
+  } finally {
+    await passive.close();
+  }
+});
+
+test("an idle stale tab cannot clear autosave protection by adding a minute", async ({ page, context }) => {
+  test.setTimeout(90_000);
+  await openWidgetDialog(page, "dashboard");
+  await addOpenWidget(page, "dashboard");
+  await expect.poll(async () => (await waitForOnlyWidget(page, "dashboard")).timerRuntime?.status)
+    .toBe("idle");
+  const stale = await context.newPage();
+  try {
+    await stale.goto(page.url(), { waitUntil: "domcontentloaded" });
+    await expect(stale.locator(".editor-host .excalidraw")).toBeVisible({ timeout: EDITOR_MOUNT_TIMEOUT });
+    await expect(stale.getByTestId("scene-hydration-input-guard")).toHaveCount(0);
+    await expect.poll(async () => (await waitForOnlyWidget(stale, "dashboard")).timerRuntime?.status)
+      .toBe("idle");
+
+    await page.bringToFront();
+    await page.getByTestId("classroom-time-overlay")
+      .getByRole("button", { name: "Start", exact: true }).click();
+    await expect.poll(async () => (await dashboardAlarms(page)).jobs[0] ?? null)
+      .toMatchObject({ deliveryState: "pending" });
+    const winning = (await dashboardAlarms(page)).jobs[0];
+    if (!winning) throw new Error("The winning alarm was not published.");
+    await expect(stale.locator(".error-toast")).toContainText(
+      "A newer classroom timer change was saved in another tab",
+      { timeout: 10_000 },
+    );
+    await expect(page.getByText("Saved locally", { exact: true })).toBeVisible({ timeout: 15_000 });
+    const savedRevision = await keyvalValue(stale, AUTOSAVE_REVISION_KEY);
+
+    await stale.bringToFront();
+    await selectOnlyLiveWidget(stale, "dashboard");
+    await stale.getByTestId("classroom-time-overlay")
+      .getByRole("button", { name: "Add one minute", exact: true }).click({ force: true });
+    await stale.waitForTimeout(1_500);
+
+    expect(await keyvalValue(stale, AUTOSAVE_REVISION_KEY)).toEqual(savedRevision);
+    await expect.poll(async () => (await dashboardAlarms(page)).jobs[0] ?? null)
+      .toMatchObject(winning);
+    await expect.poll(async () => (await waitForOnlyWidget(page, "dashboard")).timerRuntime?.status)
+      .toBe("running");
+  } finally {
+    await stale.close();
+  }
+});
+
+test("stale controls, Clear board, and native Delete preserve an extended timer", async ({ page, context }) => {
+  test.setTimeout(120_000);
+  const { overlay, deadlineMs } = await startTestDashboard(page);
+  const stale = await context.newPage();
+  try {
+    await stale.goto(page.url(), { waitUntil: "domcontentloaded" });
+    await expect(stale.locator(".editor-host .excalidraw")).toBeVisible({ timeout: EDITOR_MOUNT_TIMEOUT });
+    await expect(stale.getByTestId("scene-hydration-input-guard")).toHaveCount(0);
+    await page.bringToFront();
+    await overlay.getByRole("button", { name: "Add one minute", exact: true }).click();
+    const extendedDeadline = deadlineMs + 60_000;
+    await expect.poll(() => dashboardAlarms(page)).toEqual({
+      jobs: [expect.objectContaining({ deliveryState: "pending", deadlineMs: extendedDeadline })], staged: 0,
+    });
+    await stale.bringToFront();
+    await expect(stale.locator(".error-toast")).toContainText(
+      "A newer classroom timer change was saved in another tab",
+      { timeout: 10_000 },
+    );
+    await selectOnlyLiveWidget(stale, "dashboard");
+    const staleOverlay = stale.getByTestId("classroom-time-overlay");
+    for (const command of ["Pause", "Reset"] as const) {
+      const button = staleOverlay.getByRole("button", { name: command, exact: true });
+      await expect(button).toBeVisible();
+      await button.click({ force: true, timeout: 10_000 });
+      await expect.poll(() => dashboardAlarms(page)).toEqual({
+        jobs: [expect.objectContaining({ deliveryState: "pending", deadlineMs: extendedDeadline })], staged: 0,
+      });
+      await expect(staleOverlay.getByRole("button", { name: "Pause", exact: true })).toBeVisible();
+    }
+    await stale.getByRole("button", { name: "More classroom time actions", exact: true }).click();
+    await stale.getByRole("menuitem", { name: "Delete widget", exact: true }).click({ force: true });
+    await expect.poll(() => dashboardAlarms(page)).toEqual({
+      jobs: [expect.objectContaining({ deliveryState: "pending", deadlineMs: extendedDeadline })], staged: 0,
+    });
+    await expect(staleOverlay).toBeVisible();
+
+    await stale.getByRole("button", { name: "Clear board", exact: true }).click();
+    const clear = stale.getByRole("dialog", { name: "Clear main board?", exact: true });
+    await clear.getByRole("button", { name: "Clear board", exact: true }).click();
+    await expect(stale.getByRole("alert").filter({
+      hasText: "The board could not be cleared because its classroom alarms could not be cancelled safely",
+    })).toBeVisible();
+    await expect.poll(() => dashboardAlarms(page)).toEqual({
+      jobs: [expect.objectContaining({ deliveryState: "pending", deadlineMs: extendedDeadline })], staged: 0,
+    });
+    await clear.getByRole("button", { name: "Cancel", exact: true }).click();
+    await stale.locator(".error-toast").getByRole("button", { name: "Dismiss", exact: true }).click();
+    await expect(stale.locator(".error-toast")).toHaveCount(0);
+
+    await selectOnlyLiveWidget(stale, "dashboard");
+    await focusEditorForClipboard(stale);
+    await stale.keyboard.press("Backspace");
+    await expect(stale.locator(".error-toast")).toContainText(
+      "The canvas change could not be saved because its alarms could not be cancelled durably",
+    );
+    await expect.poll(() => dashboardAlarms(page)).toEqual({
+      jobs: [expect.objectContaining({ deliveryState: "pending", deadlineMs: extendedDeadline })], staged: 0,
+    });
+    await expect.poll(async () => (await waitForOnlyWidget(page, "dashboard")).timerRuntime)
+      .toMatchObject({ status: "running", deadlineMs: extendedDeadline });
+    const registry = await localStorageJson<{ cancellationTombstones?: unknown[] }>(page, ALARM_REGISTRY_KEY);
+    expect(registry?.cancellationTombstones ?? []).toEqual([]);
+  } finally {
+    await stale.close();
+  }
+});
+
 test("fits the Classroom cards and inspector at desktop, tablet, and phone widths", async ({ page }) => {
   for (const viewport of [
     { width: 1440, height: 900 },
@@ -2796,5 +4035,509 @@ test("fits the Classroom cards and inspector at desktop, tablet, and phone width
     expect((inspectorBounds?.y ?? 0) + (inspectorBounds?.height ?? 0)).toBeLessThanOrEqual(viewport.height);
     expect(await inspector.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
     await inspector.getByRole("button", { name: "Close classroom time settings", exact: true }).click();
+  }
+});
+
+for (const type of ["radio", "checkbox", "range"]) {
+  test(`Calendar keyboard copy and SVG protect device events with ${type} focus`, async ({ page, context }) => {
+    await page.addInitScript(() => {
+      delete (window as Window & { showOpenFilePicker?: unknown }).showOpenFilePicker;
+      delete (window as Window & { showSaveFilePicker?: unknown }).showSaveFilePicker;
+    });
+    await page.reload();
+    await expect(page.locator(".editor-host .excalidraw")).toBeVisible({ timeout: EDITOR_MOUNT_TIMEOUT });
+    const { privateTitle, privateNote, publicTitle } = await addImageExportCalendar(page, context);
+    await focusEditorForClipboard(page);
+    await page.keyboard.press("ControlOrMeta+a");
+    const editor = page.locator(".editor-host .excalidraw").first();
+    const edges = editor.locator('input[name="edges"]').first();
+    await expect(edges).toBeAttached({ timeout: 5000 });
+    // Use the selected-shape radio and mount other native control types in
+    // the same panel when this selection doesn't expose them.
+    const control = type === "radio" ? edges : editor.locator(`input[type="${type}"]:visible`).first();
+    if (!await control.count()) {
+      await edges.evaluate((radio, inputType) => {
+        const input = document.createElement("input");
+        input.type = inputType;
+        radio.after(input);
+      }, type);
+    }
+    await clearExcalidrawClipboard(page);
+    await control.focus();
+    await expect(control).toBeFocused({ timeout: 3000 });
+    await page.keyboard.press("ControlOrMeta+c");
+    const copied = await waitForExcalidrawClipboard(page);
+    expect(copied).toContain(publicTitle);
+    expect(copied).not.toContain(privateTitle);
+    expect(copied).not.toContain(privateNote);
+    await expect.poll(() => liveSceneContainsText(page, privateTitle)).toBe(true);
+    await control.focus();
+    await expect(control).toBeFocused();
+    await page.keyboard.press("ControlOrMeta+Shift+e");
+    const download = page.waitForEvent("download", { timeout: 15_000 });
+    await page.getByRole("button", { name: "Export to SVG", exact: true }).click();
+    const svg = (await downloadBytes(await download)).toString("utf8");
+    expect(svg).toContain(publicTitle);
+    expect(svg).not.toContain(privateTitle);
+    expect(svg).not.toContain(privateNote);
+  });
+}
+
+async function holdAutosaveMutation(page: Page) {
+  await page.evaluate(() => {
+    const locks = navigator.locks;
+    const request = locks.request.bind(locks);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const state = { release, waiting: false, settled: false };
+    Object.assign(window, { autosaveGate: state });
+    window.setTimeout(release, 45_000);
+    Object.defineProperty(locks, "request", {
+      configurable: true,
+      value: async (name: string, ...args: unknown[]) => {
+        if (name === "patterdraw:autosave:mutation:v1") {
+          state.waiting = true;
+          await gate;
+        }
+        try {
+          return await Reflect.apply(request, locks, [name, ...args]);
+        } finally {
+          if (name === "patterdraw:autosave:mutation:v1") state.settled = true;
+        }
+      },
+    });
+  });
+}
+
+type AutosaveGateWindow = Window & { autosaveGate: { release(): void; waiting: boolean; settled: boolean } };
+async function waitForAutosaveGate(page: Page, state: "waiting" | "settled") {
+  await expect.poll(() => page.evaluate((key) =>
+    (window as unknown as AutosaveGateWindow).autosaveGate[key], state), { timeout: 10_000 }).toBe(true);
+}
+
+async function releaseAutosaveMutation(page: Page) {
+  await page.evaluate(() => (window as unknown as AutosaveGateWindow).autosaveGate.release());
+}
+
+async function selectClassBlock(page: Page, block: "B1" | "B2") {
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const settings = page.getByRole("dialog", { name: "Settings", exact: true });
+  await settings.getByRole("button", { name: block, exact: true }).click();
+  await expect(settings).toHaveCount(0);
+  await expect(page.locator(".busy-overlay")).toHaveCount(0);
+}
+
+for (const action of ["queued title", "PDF import", "class switch", "unverified startup"] as const) {
+  test("alarm write fence protects " + action, async ({ page, context }) => {
+    test.setTimeout(75_000);
+    if (action === "class switch") {
+      await selectClassBlock(page, "B1");
+      await expect(page.getByRole("textbox", { name: "Project title" })).toHaveValue("B1");
+    }
+    const { overlay, deadlineMs } = await startTestDashboard(page);
+    const before = (await autosavedProject(page))!;
+    const revision = await keyvalValue(page, AUTOSAVE_REVISION_KEY);
+    const stale = await context.newPage();
+    const title = stale.getByRole("textbox", { name: "Project title", exact: true });
+    const warning = stale.locator(".error-toast").filter({ hasText: "A newer classroom timer change" });
+    const openStale = async () => {
+      await stale.goto(page.url(), { waitUntil: "domcontentloaded" });
+      await stale.bringToFront();
+      await expect(stale.locator(".editor-host .excalidraw")).toBeVisible({ timeout: 20_000 });
+      await expect(stale.getByTestId("scene-hydration-input-guard")).toHaveCount(0);
+      await expect(title).toHaveValue(before.title);
+    };
+    await holdAutosaveMutation(page);
+    try {
+      if (action === "queued title") {
+        await openStale();
+        await holdAutosaveMutation(stale);
+        await title.fill("Unsaved stale title");
+        await title.blur();
+        await waitForAutosaveGate(stale, "waiting");
+      }
+      await page.bringToFront();
+      await overlay.getByRole("button", { name: "Add one minute" }).click();
+      await waitForAutosaveGate(page, "waiting");
+      expect((await dashboardAlarms(page)).jobs[0].deadlineMs).toBe(deadlineMs + 60_000);
+      if (action === "unverified startup") await stale.addInitScript(interruptAlarmReads, ALARM_REGISTRY_KEY);
+      if (action !== "queued title") await openStale();
+      await stale.bringToFront();
+      if (action === "unverified startup") {
+        await expect(stale.getByText(/Cannot verify classroom alarms/)).toBeVisible();
+        await title.fill("Unsaved stale title");
+        await title.blur();
+        await stale.waitForTimeout(1500);
+        expect.soft(await keyvalValue(stale, AUTOSAVE_REVISION_KEY)).toEqual(revision);
+        await restoreAlarmReads(stale);
+      }
+      await expect(warning).toBeVisible({ timeout: 8000 });
+      if (action === "queued title") {
+        await releaseAutosaveMutation(stale);
+        await waitForAutosaveGate(stale, "settled");
+      } else if (action === "PDF import") {
+        await stale.getByLabel("Open project file").setInputFiles({
+          name: "stale.pdf", mimeType: "application/pdf", buffer: await simplePdfBytes(),
+        });
+        await expect(stale.locator(".busy-overlay")).toHaveCount(0);
+        await expect.soft(stale.locator("#pdf-page-rail .pdf-page-item")).toHaveCount(0, { timeout: 1500 });
+        await expect(stale.getByRole("button", { name: "Board", exact: true })).toHaveAttribute("aria-pressed", "true");
+        await expect(stale.getByRole("button", { name: "PDF", exact: true })).toBeDisabled();
+      } else if (action === "class switch") {
+        await selectClassBlock(stale, "B2");
+        expect.soft(await keyvalValue(stale, "patterdraw:recent:project:v1:" + before.id)).toBeUndefined();
+        expect.soft(await keyvalValue(stale, "patterdraw:class-blocks:v1")).toEqual({ B1: before.id });
+      }
+      const edited = action === "queued title" || action === "unverified startup";
+      await expect.soft(title).toHaveValue(edited ? "Unsaved stale title" : before.title, { timeout: 1500 });
+      if (edited) {
+        await expect(stale.getByText(action === "queued title" ? "Save error" : "Saving locally", { exact: true }))
+          .toBeVisible({ timeout: 2500 });
+        expect(await stale.evaluate(() => !window.dispatchEvent(new Event("beforeunload", { cancelable: true })))).toBe(true);
+      }
+      expect(await stale.evaluate(() => {
+        const app = (window as unknown as { h: { app: { scene: { getNonDeletedElements(): StoredElement[] } } } }).h.app;
+        return app.scene.getNonDeletedElements().find((element) =>
+          element.customData?.classroomTimeWidget?.kind === "dashboard")?.customData?.classroomTimeWidget?.timerRuntime;
+      })).toMatchObject({ status: "running", deadlineMs });
+      await expect.soft(warning).toBeVisible({ timeout: 2000 });
+      expect.soft(await keyvalValue(stale, AUTOSAVE_REVISION_KEY)).toEqual(revision);
+      const stored = await autosavedProject(stale);
+      expect.soft(stored?.id).toBe(before.id);
+      expect.soft(stored?.title).toBe(before.title);
+      expect.soft(stored?.pdfPageOrder).toEqual(before.pdfPageOrder);
+      expect.soft(liveWidgetAnchors(stored)[0]?.metadata.timerRuntime?.deadlineMs).toBe(deadlineMs);
+    } finally {
+      await releaseAutosaveMutation(page);
+      await stale.close();
+    }
+    await page.bringToFront();
+    await expect.poll(async () => liveWidgetAnchors(await autosavedProject(page))[0]?.metadata.timerRuntime?.deadlineMs,
+      { timeout: 6000 }).toBe(deadlineMs + 60_000);
+    await expect(page.getByText("Saved locally", { exact: true })).toBeVisible({ timeout: 5000 });
+    expect((await autosavedProject(page))?.title).toBe(before.title);
+  });
+}
+
+test("a late-opening tab cannot autosave an older timer while the extension is awaiting storage", async ({ page, context }) => {
+  test.setTimeout(90_000);
+  const { overlay, deadlineMs } = await startTestDashboard(page);
+  const revision = await keyvalValue(page, AUTOSAVE_REVISION_KEY);
+  const originalTitle = (await autosavedProject(page))?.title;
+  // Delay A before it acquires the real lock. B must still be able to read
+  // and write IndexedDB, and A must resume through normal revision checks.
+  await holdAutosaveMutation(page);
+  const late = await context.newPage();
+  try {
+    await page.bringToFront();
+    await overlay.getByRole("button", { name: "Add one minute" }).click();
+    await waitForAutosaveGate(page, "waiting");
+    await expect.poll(async () => (await dashboardAlarms(page)).jobs[0]?.deadlineMs).toBe(deadlineMs + 60_000);
+    await late.goto(page.url(), { waitUntil: "domcontentloaded" });
+    await late.bringToFront();
+    await expect(late.locator(".editor-host .excalidraw")).toBeVisible({ timeout: 20_000 });
+    await expect(late.getByTestId("scene-hydration-input-guard")).toHaveCount(0);
+    expect((await waitForOnlyWidget(late, "dashboard")).timerRuntime?.deadlineMs).toBe(deadlineMs);
+    const title = late.getByRole("textbox", { name: "Project title", exact: true });
+    await title.fill("Late tab edit");
+    await title.blur();
+    await late.waitForTimeout(1_500);
+    expect.soft(await keyvalValue(late, AUTOSAVE_REVISION_KEY)).toEqual(revision);
+    expect.soft((await autosavedProject(late))?.title).toBe(originalTitle);
+    await expect.soft(late.locator(".error-toast")).toContainText("A newer classroom timer change", { timeout: 2000 });
+  } finally {
+    await releaseAutosaveMutation(page);
+    await late.close();
+  }
+  await page.bringToFront();
+  await expect.poll(async () => (await waitForOnlyWidget(page, "dashboard")).timerRuntime?.deadlineMs,
+    { timeout: 10_000 }).toBe(deadlineMs + 60_000);
+  await expect(page.getByText("Saved locally", { exact: true })).toBeVisible({ timeout: 5000 });
+  expect((await autosavedProject(page))?.title).toBe(originalTitle);
+});
+
+test("Customize disables the exact completed repeating Timer alarm", async ({ page }) => {
+  const { overlay, completion } = await startRepeatingTimer(page);
+  await expect(completion).toBeVisible({ timeout: 12_000 });
+  await expect.poll(async () => (await waitForOnlyWidget(page, "timer")).runtime?.status).toBe("completed");
+  await expect.poll(async () => (await dashboardAlarms(page)).jobs[0]).toMatchObject({
+    repeat: true, deliveryState: "pending", soundCount: 1,
+  });
+  await completion.getByRole("button", { name: "Dismiss", exact: true }).click();
+  await overlay.getByRole("button", { name: "Customize", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Customize Timer", exact: true });
+  await dialog.getByRole("button", { name: "Alarm", exact: true }).click();
+  await dialog.getByRole("switch", { name: "Play an alarm when time is up", exact: true }).uncheck();
+  await dialog.getByRole("button", { name: "Save changes", exact: true }).click();
+  await expect(dialog).toHaveCount(0, { timeout: 5000 });
+  await expect.poll(() => dashboardAlarms(page), { timeout: 3000 }).toEqual({ jobs: [], staged: 0 });
+  await expect.poll(async () => await waitForOnlyWidget(page, "timer")).toMatchObject({
+    alarm: { enabled: false },
+  });
+  await page.evaluate(() => {
+    const now = Date.now;
+    Date.now = () => now() + 11_000;
+    window.dispatchEvent(new Event("focus"));
+  });
+  await page.waitForTimeout(1200);
+  await expect(completion).toHaveCount(0);
+  expect(await dashboardAlarms(page)).toEqual({ jobs: [], staged: 0 });
+});
+
+const UNSAVED_GENERATION_KEY = "patterdraw:classroom-alarm-unsaved-generations:v1";
+const SUPERSEDED_TIMER_WARNING = "A newer classroom timer change was saved in another tab";
+
+type UnsavedGenerationMarker = {
+  tabToken: string;
+  base: { revision: string; manifestHash: string };
+  job: { id: string; ownerId: string; target: string; deadlineMs: number; createdAtMs: number };
+};
+
+async function unsavedGenerationMarkers(page: Page): Promise<UnsavedGenerationMarker[]> {
+  return page.evaluate((key) => {
+    const raw = sessionStorage.getItem(key);
+    if (raw === null) return [];
+    return (JSON.parse(raw) as { markers?: UnsavedGenerationMarker[] }).markers ?? [];
+  }, UNSAVED_GENERATION_KEY);
+}
+
+/**
+ * Makes every IndexedDB write in this document fail before it commits, which
+ * reproduces a crash after the alarm registry write but before the project
+ * reaches autosave. A reload or new page starts with ordinary storage.
+ */
+async function blockProjectWrites(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    const scoped = window as typeof window & { __patterdrawQaBlockWrites?: boolean };
+    scoped.__patterdrawQaBlockWrites = true;
+    const original = IDBDatabase.prototype.transaction;
+    IDBDatabase.prototype.transaction = function (
+      this: IDBDatabase,
+      ...args: Parameters<IDBDatabase["transaction"]>
+    ) {
+      const transaction = original.apply(this, args);
+      if (scoped.__patterdrawQaBlockWrites && args[1] === "readwrite" && this.name === "keyval-store") {
+        queueMicrotask(() => {
+          try {
+            transaction.abort();
+          } catch {
+            // Already finished.
+          }
+        });
+      }
+      return transaction;
+    } as IDBDatabase["transaction"];
+  });
+}
+
+async function unblockProjectWrites(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    (window as typeof window & { __patterdrawQaBlockWrites?: boolean }).__patterdrawQaBlockWrites = false;
+  });
+}
+
+async function waitForEditorAfterReload(page: Page): Promise<void> {
+  await expect(page.locator(".editor-host .excalidraw")).toBeVisible({ timeout: EDITOR_MOUNT_TIMEOUT });
+  await expect(page.getByTestId("scene-hydration-input-guard")).toHaveCount(0, {
+    timeout: EDITOR_MOUNT_TIMEOUT,
+  });
+}
+
+async function storedRevision(page: Page): Promise<string | null> {
+  return (await keyvalValue<{ revision?: string }>(page, AUTOSAVE_REVISION_KEY))?.revision ?? null;
+}
+
+async function startTimerWithUnsavedProject(page: Page) {
+  await openWidgetDialog(page, "timer");
+  await addOpenWidget(page, "timer");
+  await expect.poll(async () => (await waitForOnlyWidget(page, "timer")).runtime?.status).toBe("idle");
+  await expect.poll(() => unsavedGenerationMarkers(page)).toEqual([]);
+  const revision = await storedRevision(page);
+  await blockProjectWrites(page);
+  await page.getByTestId("classroom-time-overlay").getByRole("button", { name: "Start", exact: true }).click();
+  await expect.poll(() => dashboardAlarms(page)).toEqual({
+    jobs: [expect.objectContaining({ target: "timer", deliveryState: "pending" })], staged: 0,
+  });
+  const job = (await dashboardAlarms(page)).jobs[0] as { createdAtMs: number; deadlineMs: number; ownerId: string };
+  await expect.poll(async () => (await unsavedGenerationMarkers(page)).map((marker) => marker.job)).toEqual([
+    expect.objectContaining({ ownerId: job.ownerId, createdAtMs: job.createdAtMs, deadlineMs: job.deadlineMs }),
+  ]);
+  // The registry is ahead of IndexedDB: this is the crash window.
+  expect((await waitForOnlyWidget(page, "timer")).runtime?.status).toBe("idle");
+  expect(await storedRevision(page)).toBe(revision);
+  return job;
+}
+
+test("a reload after Start whose project write never landed adopts the exact timer and keeps saving", async ({ page }) => {
+  const job = await startTimerWithUnsavedProject(page);
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await waitForEditorAfterReload(page);
+
+  await expect.poll(async () => (await waitForOnlyWidget(page, "timer")).runtime, { timeout: 20_000 })
+    .toMatchObject({ status: "running", deadlineMs: job.deadlineMs });
+  expect(await dashboardAlarms(page)).toEqual({
+    jobs: [expect.objectContaining({
+      createdAtMs: job.createdAtMs,
+      deadlineMs: job.deadlineMs,
+      deliveryState: "pending",
+    })],
+    staged: 0,
+  });
+  await expect(page.locator(".error-toast").filter({ hasText: SUPERSEDED_TIMER_WARNING })).toHaveCount(0);
+  // The adopted generation reached IndexedDB, so the marker is resolved.
+  await expect.poll(() => unsavedGenerationMarkers(page)).toEqual([]);
+
+  // Autosave is not fenced: a later drawing persists.
+  await addOrdinaryRectangle(page, -260, 160);
+  await expect.poll(() => savedBoardRectangles(page), { timeout: 20_000 }).toBe(1);
+  expect((await waitForOnlyWidget(page, "timer")).runtime).toMatchObject({
+    status: "running",
+    deadlineMs: job.deadlineMs,
+  });
+});
+
+for (const copied of [false, true]) {
+  test(copied
+    ? "a marker copied into another live tab never adopts the author's unsaved timer"
+    : "a passive tab stays fenced while the author tab's timer save is blocked", async ({ page, context }) => {
+    const job = await startTimerWithUnsavedProject(page);
+    const revisionBeforeOtherTab = await storedRevision(page);
+    const authorMarkers = await page.evaluate((key) => sessionStorage.getItem(key), UNSAVED_GENERATION_KEY);
+    expect(authorMarkers).not.toBeNull();
+
+    const other = await context.newPage();
+    if (copied) {
+      // A duplicated browser tab starts with a copy of sessionStorage.
+      await other.addInitScript(({ key, value }) => {
+        if (value !== null && sessionStorage.getItem(key) === null) sessionStorage.setItem(key, value);
+      }, { key: UNSAVED_GENERATION_KEY, value: authorMarkers });
+    }
+    await other.goto("/", { waitUntil: "domcontentloaded" });
+    await waitForEditorAfterReload(other);
+    await expect(other.locator(".error-toast").filter({ hasText: SUPERSEDED_TIMER_WARNING }))
+      .toBeVisible({ timeout: 20_000 });
+    // The other tab neither adopted nor saved the generation, and it drops
+    // the inherited copy instead of keeping it for a later reload.
+    expect((await waitForOnlyWidget(other, "timer")).runtime?.status).toBe("idle");
+    await expect.poll(() => unsavedGenerationMarkers(other)).toEqual([]);
+    await other.waitForTimeout(1_500);
+    expect(await storedRevision(other)).toBe(revisionBeforeOtherTab);
+    expect((await waitForOnlyWidget(other, "timer")).runtime?.status).toBe("idle");
+    await other.close();
+
+    // The author tab still holds its own marker and recovers normally once
+    // its writes succeed again.
+    expect((await unsavedGenerationMarkers(page)).map((marker) => marker.job.createdAtMs)).toEqual([job.createdAtMs]);
+    await unblockProjectWrites(page);
+    await page.bringToFront();
+    await page.locator(".editor-host").click({ position: { x: 120, y: 700 } });
+    await page.keyboard.press("Escape");
+    await addOrdinaryRectangle(page, -260, 200);
+    await expect.poll(async () => (await waitForOnlyWidget(page, "timer")).runtime, { timeout: 20_000 })
+      .toMatchObject({ status: "running", deadlineMs: job.deadlineMs });
+    await expect.poll(() => unsavedGenerationMarkers(page)).toEqual([]);
+  });
+}
+
+test("a reload after an unsaved minute adjustment adopts the extended deadline", async ({ page }) => {
+  await openWidgetDialog(page, "timer");
+  await addOpenWidget(page, "timer");
+  const overlay = page.getByTestId("classroom-time-overlay");
+  await overlay.getByRole("button", { name: "Start", exact: true }).click();
+  await expect.poll(() => dashboardAlarms(page)).toEqual({
+    jobs: [expect.objectContaining({ target: "timer", deliveryState: "pending" })], staged: 0,
+  });
+  const started = (await dashboardAlarms(page)).jobs[0] as { createdAtMs: number; deadlineMs: number };
+  await expect.poll(async () => (await waitForOnlyWidget(page, "timer")).runtime)
+    .toMatchObject({ status: "running", deadlineMs: started.deadlineMs });
+  await expect.poll(() => unsavedGenerationMarkers(page)).toEqual([]);
+  const savedDuration = ((await waitForOnlyWidget(page, "timer")).timer as { durationMs: number }).durationMs;
+
+  await blockProjectWrites(page);
+  await overlay.getByRole("button", { name: "Add one minute", exact: true }).click();
+  const extendedDeadline = started.deadlineMs + 60_000;
+  await expect.poll(async () => (await dashboardAlarms(page)).jobs).toEqual([
+    expect.objectContaining({ createdAtMs: started.createdAtMs, deadlineMs: extendedDeadline, deliveryState: "pending" }),
+  ]);
+  await expect.poll(async () => (await unsavedGenerationMarkers(page)).map((marker) => marker.job.deadlineMs))
+    .toEqual([extendedDeadline]);
+  expect((await waitForOnlyWidget(page, "timer")).runtime?.deadlineMs).toBe(started.deadlineMs);
+
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await waitForEditorAfterReload(page);
+  await expect.poll(async () => (await waitForOnlyWidget(page, "timer")).runtime, { timeout: 20_000 })
+    .toMatchObject({ status: "running", deadlineMs: extendedDeadline });
+  expect(((await waitForOnlyWidget(page, "timer")).timer as { durationMs: number }).durationMs)
+    .toBe(savedDuration + 60_000);
+  await expect(page.locator(".error-toast").filter({ hasText: SUPERSEDED_TIMER_WARNING })).toHaveCount(0);
+  await expect.poll(() => unsavedGenerationMarkers(page)).toEqual([]);
+  await addOrdinaryRectangle(page, -260, 160);
+  await expect.poll(() => savedBoardRectangles(page), { timeout: 20_000 }).toBe(1);
+});
+
+test("a reload after an unsaved Pomodoro auto-advance adopts the running break", async ({ page }) => {
+  const dialog = await openWidgetDialog(page, "pomodoro");
+  await dialog.getByRole("button", { name: "Pomodoro", exact: true }).click();
+  await dialog.getByLabel("Focus minutes", { exact: true }).fill("1");
+  await dialog.getByRole("switch", { name: "Auto-start breaks", exact: true }).check();
+  await addOpenWidget(page, "pomodoro");
+  await page.getByTestId("classroom-time-overlay").getByRole("button", { name: "Start", exact: true }).click();
+  await expect.poll(async () => (await dashboardAlarms(page)).jobs).toEqual([
+    expect.objectContaining({ target: "pomodoro", deliveryState: "pending" }),
+  ]);
+  const focus = (await dashboardAlarms(page)).jobs[0] as { createdAtMs: number; deadlineMs: number };
+  await expect.poll(async () => (await waitForOnlyWidget(page, "pomodoro")).runtime)
+    .toMatchObject({ status: "running", phase: "focus", deadlineMs: focus.deadlineMs });
+
+  const offsetMs = 61_000;
+  const shiftClock = (offset: number) => {
+    const scoped = window as typeof window & { __patterdrawQaNativeDateNow?: () => number };
+    const nativeDateNow = scoped.__patterdrawQaNativeDateNow ?? Date.now.bind(Date);
+    scoped.__patterdrawQaNativeDateNow = nativeDateNow;
+    Date.now = () => nativeDateNow() + offset;
+  };
+  // Keep the same clock across the reload so the break stays in the future.
+  await page.addInitScript(shiftClock, offsetMs);
+  await blockProjectWrites(page);
+  await page.evaluate(shiftClock, offsetMs);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+
+  let observedBreakJob: { createdAtMs: number; deadlineMs: number } | undefined;
+  await expect.poll(async () => {
+    const jobs = (await dashboardAlarms(page)).jobs as Array<{
+      createdAtMs?: number;
+      deadlineMs?: number;
+      deliveryState?: string;
+      target?: string;
+    }>;
+    const candidate = jobs.length === 1 ? jobs[0] : undefined;
+    if (candidate?.target === "pomodoro"
+      && candidate.deliveryState === "pending"
+      && typeof candidate.createdAtMs === "number"
+      && typeof candidate.deadlineMs === "number"
+      && candidate.createdAtMs > focus.createdAtMs) {
+      observedBreakJob = {
+        createdAtMs: candidate.createdAtMs,
+        deadlineMs: candidate.deadlineMs,
+      };
+      return true;
+    }
+    return false;
+  }, { timeout: 20_000 }).toBe(true);
+  const breakJob = observedBreakJob;
+  if (!breakJob) throw new Error("The auto-started Pomodoro break was not observed.");
+  await expect.poll(async () => (await unsavedGenerationMarkers(page)).map((marker) => marker.job))
+    .toEqual([expect.objectContaining({ createdAtMs: breakJob.createdAtMs, deadlineMs: breakJob.deadlineMs })]);
+  expect((await waitForOnlyWidget(page, "pomodoro")).runtime).toMatchObject({ phase: "focus" });
+
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await waitForEditorAfterReload(page);
+  await expect.poll(async () => (await waitForOnlyWidget(page, "pomodoro")).runtime, { timeout: 20_000 })
+    .toMatchObject({ status: "running", phase: "short-break", deadlineMs: breakJob.deadlineMs });
+  await expect(page.locator(".error-toast").filter({ hasText: SUPERSEDED_TIMER_WARNING })).toHaveCount(0);
+  await expect.poll(() => unsavedGenerationMarkers(page)).toEqual([]);
+  const completion = page.getByRole("alert").filter({ hasText: "Time is up" });
+  if (await completion.count()) {
+    await completion.getByRole("button", { name: "Dismiss", exact: true }).click();
   }
 });

@@ -118,6 +118,16 @@ export interface ClassroomTimerRuntimeV1 {
   remainingMs: number;
   deadlineMs: number | null;
   completedAtMs: number | null;
+  /**
+   * In-memory start time of a completed alarm generation. Running runtimes
+   * never carry it: their exact start is encoded as `deadlineMs - remainingMs`
+   * so the persisted record keeps the strict V1 key set older releases parse.
+   * A completed generation is persisted beside the runtime in the anchor's
+   * `classroomTimeWidgetGeneration` sidecar and merged back here on read.
+   * Idle, paused, and legacy completed runtimes omit it; see
+   * `classroomRuntimeGenerationCreatedAtMs` for the fail-safe reading.
+   */
+  generationCreatedAtMs?: number;
 }
 
 export interface ClassroomPomodoroSettingsV1 {
@@ -137,6 +147,8 @@ export interface ClassroomPomodoroRuntimeV1 {
   remainingMs: number;
   deadlineMs: number | null;
   completedAtMs: number | null;
+  /** See `ClassroomTimerRuntimeV1.generationCreatedAtMs`. */
+  generationCreatedAtMs?: number;
 }
 
 export type ClassroomCalendarTransferCacheV1 = ProjectCalendarTransferCacheV1;
@@ -408,9 +420,92 @@ export function parseClassroomTimerSettings(value: unknown): ClassroomTimerSetti
   return { durationMs: value.durationMs, progressStyle: "none" };
 }
 
+/** Accepts the V1 runtime keys with or without the optional generation field. */
+function hasRuntimeKeys(record: Record<string, unknown>, keys: readonly string[]): boolean {
+  return hasOnlyKeys(record, keys) || hasOnlyKeys(record, [...keys, "generationCreatedAtMs"]);
+}
+
+type ParsedGeneration = { valid: true; createdAtMs: number | null } | { valid: false };
+
+/**
+ * Validates a stored generation start against the already validated runtime.
+ * Absent and null both mean "no recorded generation" (legacy or idle/paused).
+ * A present value must be a timestamp that is only carried by running or
+ * completed runtimes, must not postdate the generation's deadline (or, for a
+ * running runtime, the start implied by its remainder), and must not span more
+ * than the longest supported timer, matching the alarm registry's bound.
+ */
+function parseRuntimeGeneration(
+  record: Record<string, unknown>,
+  status: ClassroomTimerStatus,
+  remainingMs: number,
+  deadlineMs: number | null,
+  completedAtMs: number | null,
+): ParsedGeneration {
+  const value = record.generationCreatedAtMs;
+  if (value === undefined || value === null) return { valid: true, createdAtMs: null };
+  if (!isFiniteTimestamp(value)) return { valid: false };
+  const endMs = status === "running" ? deadlineMs : status === "completed" ? completedAtMs : null;
+  if (endMs === null) return { valid: false };
+  const latestStartMs = status === "running" ? endMs - remainingMs : endMs;
+  if (value > latestStartMs || endMs - value > MAX_TIMER_DURATION_MS) return { valid: false };
+  return { valid: true, createdAtMs: value };
+}
+
+/**
+ * Folds a validated generation into the parsed runtime. Running runtimes encode
+ * the start as `deadlineMs - remainingMs` instead of carrying the field, so a
+ * running record written by an intermediate build is normalized to that
+ * baseline-compatible shape when the encoded remainder still fits the phase
+ * duration; otherwise the unrepresentable field is ignored and the remainder's
+ * implied start stays authoritative. Only completed runtimes keep the field.
+ */
+function withGeneration<T extends { status: ClassroomTimerStatus; remainingMs: number; deadlineMs: number | null }>(
+  runtime: T,
+  createdAtMs: number | null,
+  durationMs: number,
+): T & { generationCreatedAtMs?: number } {
+  if (createdAtMs === null) return runtime;
+  if (runtime.status === "running") {
+    if (runtime.deadlineMs === null) return runtime;
+    const encodedMs = runtime.deadlineMs - createdAtMs;
+    return encodedMs <= durationMs ? { ...runtime, remainingMs: encodedMs } : runtime;
+  }
+  return { ...runtime, generationCreatedAtMs: createdAtMs };
+}
+
+/**
+ * Fail-safe reading of the alarm generation start a runtime carries.
+ *
+ * - running: the persisted value, or for legacy runtimes without one the
+ *   start implied by `deadlineMs - remainingMs` (the value earlier releases
+ *   used for the alarm job).
+ * - completed: only the persisted value; legacy completed runtimes return
+ *   null because the start cannot be proven from a completed record.
+ * - idle / paused: null.
+ */
+export function classroomRuntimeGenerationCreatedAtMs(
+  runtime: Pick<ClassroomTimerRuntimeV1, "status" | "remainingMs" | "deadlineMs" | "generationCreatedAtMs">,
+): number | null {
+  if (runtime.status === "running" && runtime.deadlineMs !== null) {
+    return runtime.generationCreatedAtMs ?? Math.max(0, runtime.deadlineMs - runtime.remainingMs);
+  }
+  if (runtime.status === "completed") return runtime.generationCreatedAtMs ?? null;
+  return null;
+}
+
+/** Returns the runtime without a generation field, for states that have none. */
+export function withoutClassroomRuntimeGeneration<T extends { generationCreatedAtMs?: number }>(
+  runtime: T,
+): Omit<T, "generationCreatedAtMs"> {
+  if (!("generationCreatedAtMs" in runtime)) return runtime;
+  const { generationCreatedAtMs: _removed, ...rest } = runtime;
+  return rest;
+}
+
 export function parseClassroomTimerRuntime(value: unknown, durationMs: number): ClassroomTimerRuntimeV1 | null {
   if (!isRecord(value)
-    || !hasOnlyKeys(value, ["status", "remainingMs", "deadlineMs", "completedAtMs"])) return null;
+    || !hasRuntimeKeys(value, ["status", "remainingMs", "deadlineMs", "completedAtMs"])) return null;
   if (!isEnum(value.status, TIMER_STATUSES)
     || !isRemaining(value.remainingMs)
     || value.remainingMs > durationMs
@@ -419,12 +514,20 @@ export function parseClassroomTimerRuntime(value: unknown, durationMs: number): 
   if ((value.status === "running") !== (value.deadlineMs !== null)) return null;
   if ((value.status === "completed") !== (value.completedAtMs !== null)) return null;
   if (value.status === "completed" && value.remainingMs !== 0) return null;
-  return {
+  const generation = parseRuntimeGeneration(
+    value,
+    value.status,
+    value.remainingMs,
+    value.deadlineMs,
+    value.completedAtMs,
+  );
+  if (!generation.valid) return null;
+  return withGeneration({
     status: value.status,
     remainingMs: value.remainingMs,
     deadlineMs: value.deadlineMs,
     completedAtMs: value.completedAtMs,
-  };
+  }, generation.createdAtMs, durationMs);
 }
 
 export function parseClassroomPomodoroSettings(value: unknown): ClassroomPomodoroSettingsV1 | null {
@@ -463,7 +566,7 @@ export function pomodoroPhaseDurationMs(
 
 export function parseClassroomPomodoroRuntime(value: unknown, settings: ClassroomPomodoroSettingsV1): ClassroomPomodoroRuntimeV1 | null {
   const keys = ["status", "phase", "completedFocusSessions", "remainingMs", "deadlineMs", "completedAtMs"];
-  if (!isRecord(value) || !hasOnlyKeys(value, keys)) return null;
+  if (!isRecord(value) || !hasRuntimeKeys(value, keys)) return null;
   if (!isEnum(value.status, TIMER_STATUSES)
     || !isEnum(value.phase, POMODORO_PHASES)
     || typeof value.completedFocusSessions !== "number"
@@ -476,14 +579,22 @@ export function parseClassroomPomodoroRuntime(value: unknown, settings: Classroo
   if ((value.status === "running") !== (value.deadlineMs !== null)) return null;
   if ((value.status === "completed") !== (value.completedAtMs !== null)) return null;
   if (value.status === "completed" && value.remainingMs !== 0) return null;
-  return {
+  const generation = parseRuntimeGeneration(
+    value,
+    value.status,
+    value.remainingMs,
+    value.deadlineMs,
+    value.completedAtMs,
+  );
+  if (!generation.valid) return null;
+  return withGeneration({
     status: value.status,
     phase: value.phase,
     completedFocusSessions: value.completedFocusSessions,
     remainingMs: value.remainingMs,
     deadlineMs: value.deadlineMs,
     completedAtMs: value.completedAtMs,
-  };
+  }, generation.createdAtMs, pomodoroPhaseDurationMs(settings, value.phase));
 }
 
 export function parseClassroomCalendarSettings(value: unknown): ClassroomCalendarSettingsV1 | null {
@@ -654,4 +765,148 @@ export function createDefaultClassroomTimeWidgetMetadata(
     calendar: defaultCalendarSettings(),
     alarm: { ...DEFAULT_CLASSROOM_ALARM_SETTINGS },
   };
+}
+
+/**
+ * Anchor `customData` key for the completed-generation sidecar. Deployed
+ * releases parse `classroomTimeWidget` with a strict V1 key set, so the exact
+ * start of a completed alarm generation cannot live inside the runtime there.
+ * Older readers preserve unknown `customData` keys (their scene repair may drop
+ * this one, after which current readers simply have no completed authority).
+ */
+export const CLASSROOM_TIME_GENERATION_CUSTOM_DATA_KEY = "classroomTimeWidgetGeneration";
+
+export type ClassroomTimeGenerationTarget = "timer" | "pomodoro";
+
+export interface ClassroomTimeCompletedGenerationV1 {
+  createdAtMs: number;
+  /** The completed runtime's `completedAtMs`, which binds the entry to it. */
+  deadlineMs: number;
+}
+
+export interface ClassroomTimeWidgetGenerationSidecarV1 {
+  version: 1;
+  /** Owner and anchor element the generation belongs to; never transferable. */
+  ownerId: string;
+  anchorId: string;
+  timer?: ClassroomTimeCompletedGenerationV1;
+  pomodoro?: ClassroomTimeCompletedGenerationV1;
+}
+
+function parseCompletedGeneration(value: unknown): ClassroomTimeCompletedGenerationV1 | null {
+  if (!isRecord(value) || !hasOnlyKeys(value, ["createdAtMs", "deadlineMs"])) return null;
+  if (!isFiniteTimestamp(value.createdAtMs)
+    || !isFiniteTimestamp(value.deadlineMs)
+    || value.createdAtMs > value.deadlineMs
+    || value.deadlineMs - value.createdAtMs > MAX_TIMER_DURATION_MS) return null;
+  return { createdAtMs: value.createdAtMs, deadlineMs: value.deadlineMs };
+}
+
+/** Strictly validates a sidecar; any malformed part rejects the whole record. */
+export function parseClassroomTimeWidgetGenerationSidecar(value: unknown): ClassroomTimeWidgetGenerationSidecarV1 | null {
+  if (!isRecord(value)) return null;
+  const keys = Object.keys(value);
+  const optional = keys.filter((key) => key === "timer" || key === "pomodoro");
+  if (!optional.length
+    || !hasOnlyKeys(value, ["version", "ownerId", "anchorId", ...optional])
+    || value.version !== CLASSROOM_TIME_SCHEMA_VERSION
+    || !isClassroomTimeId(value.ownerId)
+    || typeof value.anchorId !== "string"
+    || value.anchorId.length < 1
+    || value.anchorId.length > 128) return null;
+  const sidecar: ClassroomTimeWidgetGenerationSidecarV1 = { version: 1, ownerId: value.ownerId, anchorId: value.anchorId };
+  for (const target of optional as ClassroomTimeGenerationTarget[]) {
+    const generation = parseCompletedGeneration(value[target]);
+    if (!generation) return null;
+    sidecar[target] = generation;
+  }
+  return sidecar;
+}
+
+type GenerationRuntime = ClassroomTimerRuntimeV1 | ClassroomPomodoroRuntimeV1;
+
+function generationRuntimes(
+  metadata: ClassroomTimeWidgetMetadataV1,
+): Partial<Record<ClassroomTimeGenerationTarget, GenerationRuntime>> {
+  if (metadata.kind === "timer") return { timer: metadata.runtime };
+  if (metadata.kind === "pomodoro") return { pomodoro: metadata.runtime };
+  if (metadata.kind === "dashboard") return { timer: metadata.timerRuntime, pomodoro: metadata.pomodoroRuntime };
+  return {};
+}
+
+function mapGenerationRuntimes(
+  metadata: ClassroomTimeWidgetMetadataV1,
+  map: (runtime: GenerationRuntime, target: ClassroomTimeGenerationTarget) => GenerationRuntime,
+): ClassroomTimeWidgetMetadataV1 {
+  if (metadata.kind === "timer") {
+    const runtime = map(metadata.runtime, "timer") as ClassroomTimerRuntimeV1;
+    return runtime === metadata.runtime ? metadata : { ...metadata, runtime };
+  }
+  if (metadata.kind === "pomodoro") {
+    const runtime = map(metadata.runtime, "pomodoro") as ClassroomPomodoroRuntimeV1;
+    return runtime === metadata.runtime ? metadata : { ...metadata, runtime };
+  }
+  if (metadata.kind === "dashboard") {
+    const timerRuntime = map(metadata.timerRuntime, "timer") as ClassroomTimerRuntimeV1;
+    const pomodoroRuntime = map(metadata.pomodoroRuntime, "pomodoro") as ClassroomPomodoroRuntimeV1;
+    return timerRuntime === metadata.timerRuntime && pomodoroRuntime === metadata.pomodoroRuntime
+      ? metadata
+      : { ...metadata, timerRuntime, pomodoroRuntime };
+  }
+  return metadata;
+}
+
+/**
+ * Returns the metadata in the strict V1 shape deployed releases parse: no
+ * runtime carries `generationCreatedAtMs`. Running runtimes already encode
+ * their start in `deadlineMs - remainingMs`; completed generations move to
+ * the sidecar built by `classroomTimeWidgetGenerationSidecar`.
+ */
+export function classroomTimeWidgetMetadataForPersistence(
+  metadata: ClassroomTimeWidgetMetadataV1,
+): ClassroomTimeWidgetMetadataV1 {
+  return mapGenerationRuntimes(metadata, (runtime) => (
+    "generationCreatedAtMs" in runtime ? withoutClassroomRuntimeGeneration(runtime) as GenerationRuntime : runtime
+  ));
+}
+
+/** Builds the sidecar for every completed generation the metadata proves, or null. */
+export function classroomTimeWidgetGenerationSidecar(
+  metadata: ClassroomTimeWidgetMetadataV1,
+  anchorId: string,
+): ClassroomTimeWidgetGenerationSidecarV1 | null {
+  const sidecar: ClassroomTimeWidgetGenerationSidecarV1 = { version: 1, ownerId: metadata.ownerId, anchorId };
+  let found = false;
+  for (const [target, runtime] of Object.entries(generationRuntimes(metadata)) as Array<[ClassroomTimeGenerationTarget, GenerationRuntime]>) {
+    if (runtime.status !== "completed" || runtime.completedAtMs === null || runtime.generationCreatedAtMs === undefined) continue;
+    const generation = parseCompletedGeneration({ createdAtMs: runtime.generationCreatedAtMs, deadlineMs: runtime.completedAtMs });
+    if (!generation) continue;
+    sidecar[target] = generation;
+    found = true;
+  }
+  return found ? parseClassroomTimeWidgetGenerationSidecar(sidecar) : null;
+}
+
+/**
+ * Restores exact completed generations from a sidecar into parsed metadata.
+ * An entry applies only when the sidecar names this owner and anchor element,
+ * and the target runtime is completed at exactly the entry's deadline without
+ * already carrying its own generation. Anything else is ignored (fail safe).
+ */
+export function mergeClassroomTimeWidgetGenerationSidecar(
+  metadata: ClassroomTimeWidgetMetadataV1,
+  sidecarValue: unknown,
+  anchorId: string,
+): ClassroomTimeWidgetMetadataV1 {
+  if (sidecarValue === undefined) return metadata;
+  const sidecar = parseClassroomTimeWidgetGenerationSidecar(sidecarValue);
+  if (!sidecar || sidecar.ownerId !== metadata.ownerId || sidecar.anchorId !== anchorId) return metadata;
+  return mapGenerationRuntimes(metadata, (runtime, target) => {
+    const generation = sidecar[target];
+    if (!generation
+      || runtime.status !== "completed"
+      || runtime.completedAtMs !== generation.deadlineMs
+      || runtime.generationCreatedAtMs !== undefined) return runtime;
+    return { ...runtime, generationCreatedAtMs: generation.createdAtMs };
+  });
 }

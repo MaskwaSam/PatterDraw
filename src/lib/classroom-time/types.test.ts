@@ -8,6 +8,7 @@ import {
 import {
   CLASSROOM_TIME_WIDGET_KINDS,
   CLASSROOM_TIME_WIDGET_ROLES,
+  classroomRuntimeGenerationCreatedAtMs,
   createDefaultClassroomTimeWidgetMetadata,
   createIdlePomodoroRuntime,
   createIdleTimerRuntime,
@@ -22,6 +23,10 @@ import {
   parseClassroomTimerRuntime,
   parseClassroomTimerSettings,
   parseClassroomTimeWidgetMetadata,
+  classroomTimeWidgetGenerationSidecar,
+  classroomTimeWidgetMetadataForPersistence,
+  mergeClassroomTimeWidgetGenerationSidecar,
+  parseClassroomTimeWidgetGenerationSidecar,
   sanitizeClassroomTimeWidgetMetadata,
   type ClassroomTimeWidgetMetadataV1,
 } from "./types";
@@ -265,6 +270,153 @@ describe("timer and pomodoro validation bounds", () => {
       remainingMs: 1,
       completedAtMs: 10_000,
     }, metadata.pomodoro)).toBeNull();
+  });
+});
+
+describe("alarm generation start persistence", () => {
+  const durationMs = 5_000;
+  const running = { status: "running", remainingMs: 4_000, deadlineMs: 20_000, completedAtMs: null } as const;
+  const completed = { status: "completed", remainingMs: 0, deadlineMs: null, completedAtMs: 20_000 } as const;
+
+  it("keeps accepting legacy V1 runtimes without the field", () => {
+    const legacyRunning = parseClassroomTimerRuntime(running, durationMs);
+    expect(legacyRunning).toEqual(running);
+    expect(legacyRunning).not.toHaveProperty("generationCreatedAtMs");
+    // Running runtimes fall back to the start their earlier descriptor used.
+    expect(classroomRuntimeGenerationCreatedAtMs(legacyRunning!)).toBe(16_000);
+
+    const legacyCompleted = parseClassroomTimerRuntime(completed, durationMs);
+    expect(legacyCompleted).toEqual(completed);
+    // A completed record cannot prove its start, so it yields no authority.
+    expect(classroomRuntimeGenerationCreatedAtMs(legacyCompleted!)).toBeNull();
+    expect(classroomRuntimeGenerationCreatedAtMs(createIdleTimerRuntime(durationMs))).toBeNull();
+  });
+
+  it("round-trips completed values, encodes running values, and normalizes null to absent", () => {
+    // A running field from an intermediate build is folded into the remainder
+    // so the record returns to the strict V1 shape with the same exact start.
+    const normalized = parseClassroomTimerRuntime({ ...running, generationCreatedAtMs: 15_500 }, durationMs);
+    expect(normalized).toEqual({ ...running, remainingMs: 4_500 });
+    expect(classroomRuntimeGenerationCreatedAtMs(normalized!)).toBe(15_500);
+    // A start the duration cannot encode is ignored; the remainder stays authoritative.
+    const unencodable = parseClassroomTimerRuntime({ ...running, generationCreatedAtMs: 12_000 }, durationMs);
+    expect(unencodable).toEqual(running);
+    expect(classroomRuntimeGenerationCreatedAtMs(unencodable!)).toBe(16_000);
+    expect(parseClassroomTimerRuntime({ ...completed, generationCreatedAtMs: 15_000 }, durationMs))
+      .toEqual({ ...completed, generationCreatedAtMs: 15_000 });
+    const idle = createIdleTimerRuntime(durationMs);
+    const parsedIdle = parseClassroomTimerRuntime({ ...idle, generationCreatedAtMs: null }, durationMs);
+    expect(parsedIdle).toEqual(idle);
+    expect(parsedIdle).not.toHaveProperty("generationCreatedAtMs");
+    expect(classroomRuntimeGenerationCreatedAtMs({ ...running, generationCreatedAtMs: 12_000 })).toBe(12_000);
+  });
+
+  it("rejects generation values that break timestamp or duration relationships", () => {
+    const idle = createIdleTimerRuntime(durationMs);
+    const paused = { ...idle, status: "paused", remainingMs: 1_000 } as const;
+    for (const invalid of [-1, 1.5, "12000", Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(parseClassroomTimerRuntime({ ...running, generationCreatedAtMs: invalid }, durationMs)).toBeNull();
+    }
+    // Idle and paused runtimes have no generation.
+    expect(parseClassroomTimerRuntime({ ...idle, generationCreatedAtMs: 1_000 }, durationMs)).toBeNull();
+    expect(parseClassroomTimerRuntime({ ...paused, generationCreatedAtMs: 1_000 }, durationMs)).toBeNull();
+    // A running generation cannot start after deadline - remaining.
+    expect(parseClassroomTimerRuntime({ ...running, generationCreatedAtMs: 16_000 }, durationMs)).not.toBeNull();
+    expect(parseClassroomTimerRuntime({ ...running, generationCreatedAtMs: 16_001 }, durationMs)).toBeNull();
+    // A completed generation cannot start after it completed.
+    expect(parseClassroomTimerRuntime({ ...completed, generationCreatedAtMs: 20_000 }, durationMs)).not.toBeNull();
+    expect(parseClassroomTimerRuntime({ ...completed, generationCreatedAtMs: 20_001 }, durationMs)).toBeNull();
+    // No generation may span more than the longest supported timer.
+    const farDeadline = MAX_TIMER_DURATION_MS + 50_000;
+    const farRunning = { ...running, deadlineMs: farDeadline };
+    expect(parseClassroomTimerRuntime({ ...farRunning, generationCreatedAtMs: 50_000 }, durationMs)).not.toBeNull();
+    expect(parseClassroomTimerRuntime({ ...farRunning, generationCreatedAtMs: 49_999 }, durationMs)).toBeNull();
+    expect(parseClassroomTimerRuntime({
+      ...completed,
+      completedAtMs: farDeadline,
+      generationCreatedAtMs: 49_999,
+    }, durationMs)).toBeNull();
+  });
+
+  it("applies the same rules to Pomodoro runtimes and widget metadata", () => {
+    const metadata = createDefaultClassroomTimeWidgetMetadata("pomodoro", "pomodoro-generation");
+    if (metadata.kind !== "pomodoro") throw new Error("Expected Pomodoro metadata.");
+    const pomodoroRunning = {
+      ...metadata.runtime,
+      status: "running",
+      remainingMs: 60_000,
+      deadlineMs: 500_000,
+    } as const;
+    expect(parseClassroomPomodoroRuntime(pomodoroRunning, metadata.pomodoro)).toEqual(pomodoroRunning);
+    expect(parseClassroomPomodoroRuntime({ ...pomodoroRunning, generationCreatedAtMs: 430_000 }, metadata.pomodoro))
+      .toEqual({ ...pomodoroRunning, remainingMs: 70_000 });
+    expect(parseClassroomPomodoroRuntime({ ...pomodoroRunning, generationCreatedAtMs: 440_001 }, metadata.pomodoro))
+      .toBeNull();
+    expect(parseClassroomPomodoroRuntime({ ...metadata.runtime, generationCreatedAtMs: 1 }, metadata.pomodoro))
+      .toBeNull();
+
+    const withGeneration = { ...metadata, runtime: { ...pomodoroRunning, generationCreatedAtMs: 430_000 } };
+    expect(parseClassroomTimeWidgetMetadata(withGeneration))
+      .toEqual({ ...metadata, runtime: { ...pomodoroRunning, remainingMs: 70_000 } });
+    expect(parseClassroomTimeWidgetMetadata({
+      ...withGeneration,
+      runtime: { ...withGeneration.runtime, generationCreatedAtMs: 600_000 },
+    })).toBeNull();
+    expect(parseClassroomTimeWidgetMetadata({
+      ...withGeneration,
+      runtime: { ...withGeneration.runtime, unexpected: true },
+    })).toBeNull();
+  });
+});
+
+describe("completed generation sidecar", () => {
+  const timer = createDefaultClassroomTimeWidgetMetadata("timer", "sidecar-owner");
+  if (timer.kind !== "timer") throw new Error("Expected timer metadata.");
+  const completed = {
+    ...timer,
+    runtime: { status: "completed", remainingMs: 0, deadlineMs: null, completedAtMs: 400_000, generationCreatedAtMs: 100_000 },
+  } as const satisfies ClassroomTimeWidgetMetadataV1;
+  const sidecar = {
+    version: 1,
+    ownerId: "sidecar-owner",
+    anchorId: "anchor-1",
+    timer: { createdAtMs: 100_000, deadlineMs: 400_000 },
+  };
+
+  it("splits completed metadata into a strict V1 record and a bound sidecar", () => {
+    const stored = classroomTimeWidgetMetadataForPersistence(completed);
+    expect(stored).toEqual({ ...completed, runtime: { ...completed.runtime, generationCreatedAtMs: undefined } });
+    expect(stored.kind === "timer" && stored.runtime).not.toHaveProperty("generationCreatedAtMs");
+    expect(classroomTimeWidgetGenerationSidecar(completed, "anchor-1")).toEqual(sidecar);
+    expect(classroomTimeWidgetGenerationSidecar(stored, "anchor-1")).toBeNull();
+    expect(classroomTimeWidgetGenerationSidecar(timer, "anchor-1")).toBeNull();
+    expect(mergeClassroomTimeWidgetGenerationSidecar(stored, sidecar, "anchor-1")).toEqual(completed);
+  });
+
+  it("validates sidecars strictly and binds them to owner, anchor, and deadline", () => {
+    expect(parseClassroomTimeWidgetGenerationSidecar(sidecar)).toEqual(sidecar);
+    for (const invalid of [
+      { ...sidecar, version: 2 },
+      { ...sidecar, ownerId: "bad owner" },
+      { ...sidecar, anchorId: "" },
+      { version: 1, ownerId: "sidecar-owner", anchorId: "anchor-1" },
+      { ...sidecar, timer: { createdAtMs: 400_001, deadlineMs: 400_000 } },
+      { ...sidecar, timer: { createdAtMs: 0, deadlineMs: MAX_TIMER_DURATION_MS + 1 } },
+      { ...sidecar, timer: { createdAtMs: 1.5, deadlineMs: 400_000 } },
+      { ...sidecar, extra: true },
+    ]) {
+      expect(parseClassroomTimeWidgetGenerationSidecar(invalid)).toBeNull();
+    }
+    const stored = classroomTimeWidgetMetadataForPersistence(completed);
+    expect(mergeClassroomTimeWidgetGenerationSidecar(stored, sidecar, "anchor-2")).toBe(stored);
+    expect(mergeClassroomTimeWidgetGenerationSidecar(stored, { ...sidecar, ownerId: "other" }, "anchor-1")).toBe(stored);
+    expect(mergeClassroomTimeWidgetGenerationSidecar(
+      stored,
+      { ...sidecar, timer: { createdAtMs: 100_000, deadlineMs: 399_999 } },
+      "anchor-1",
+    )).toBe(stored);
+    // Only completed runtimes accept a sidecar generation.
+    expect(mergeClassroomTimeWidgetGenerationSidecar(timer, sidecar, "anchor-1")).toBe(timer);
   });
 });
 

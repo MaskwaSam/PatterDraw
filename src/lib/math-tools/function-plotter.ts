@@ -2,7 +2,7 @@ import { escapeMathSvgText, mathSvgToDataUrl } from "./svg";
 import type { FunctionPlotMathToolMetadata, MathToolAsset } from "./types";
 
 type Fraction = { numerator: bigint; denominator: bigint };
-type Polynomial = { a: Fraction; b: Fraction; c: Fraction };
+type Polynomial = { d?: Fraction; a: Fraction; b: Fraction; c: Fraction };
 type Evaluator = ((x: number) => number) & {
   exact?: Fraction;
   // An x-independent value may be irrational. It must never be used to
@@ -11,9 +11,9 @@ type Evaluator = ((x: number) => number) & {
   preimages?: (levels: readonly number[]) => readonly number[];
   // scale * (x - origin)^degree, for repeated factors such as (x+1)^2*(x+1).
   powerTerm?: { scale: number; origin: number; degree: number };
-  // A polynomial a*x² + b*x + c has known real zeros. Other points,
-  // such as the endpoint of a shifted root, can be finite and nonzero.
+  // Exact coefficients let us prove zeros for quadratics and cubics with a factor of x.
   polynomial?: Polynomial;
+  reciprocal?: { numerator: Evaluator; denominator: Evaluator };
   zeros?: readonly number[];
   endpoints?: readonly number[];
   continuousOnDomain?: boolean;
@@ -152,32 +152,47 @@ function asPolynomial(value: Evaluator): Polynomial | undefined {
   return value.polynomial ?? (value.exact && { a: ZERO, b: ZERO, c: value.exact });
 }
 
-// Keep coefficients exact only while the expression is a polynomial of
-// degree at most two. A variable denominator can introduce a hole or a pole.
+// Bound coefficient arithmetic to degree three. Keep variable denominators
+// outside this representation so polynomial simplification cannot fill a hole.
 function polynomialArithmetic(left: Evaluator, operator: string, right: Evaluator): Polynomial | undefined {
   const p = asPolynomial(left);
   const q = asPolynomial(right);
   if (!p || !q) return;
-  let a: Fraction | undefined;
-  let b: Fraction | undefined;
-  let c: Fraction | undefined;
   if (operator === "+" || operator === "-") {
-    a = combineFractions(p.a, operator, q.a);
-    b = combineFractions(p.b, operator, q.b);
-    c = combineFractions(p.c, operator, q.c);
-  } else if (operator === "*" && !p.a.numerator && !q.a.numerator) {
-    a = combineFractions(p.b, "*", q.b);
-    b = combineFractions(combineFractions(p.b, "*", q.c), "+", combineFractions(p.c, "*", q.b));
-    c = combineFractions(p.c, "*", q.c);
-  } else {
-    const factor = right.exact ?? (operator === "*" ? left.exact : undefined);
-    if (!factor) return;
-    const variable = right.exact ? p : q;
-    a = combineFractions(variable.a, operator, factor);
-    b = combineFractions(variable.b, operator, factor);
-    c = combineFractions(variable.c, operator, factor);
+    const d = combineFractions(p.d ?? ZERO, operator, q.d ?? ZERO);
+    const a = combineFractions(p.a, operator, q.a);
+    const b = combineFractions(p.b, operator, q.b);
+    const c = combineFractions(p.c, operator, q.c);
+    return d && a && b && c && { d: d.numerator ? d : undefined, a, b, c };
   }
-  return a && b && c && { a, b, c };
+  if (operator === "/" && right.exact) {
+    const d = combineFractions(p.d ?? ZERO, "/", right.exact);
+    const a = combineFractions(p.a, "/", right.exact);
+    const b = combineFractions(p.b, "/", right.exact);
+    const c = combineFractions(p.c, "/", right.exact);
+    return d && a && b && c && { d: d.numerator ? d : undefined, a, b, c };
+  }
+  if (operator !== "*") return;
+  return polynomialProduct(p, q);
+}
+
+function polynomialProduct(p: Polynomial, q: Polynomial): Polynomial | undefined {
+  const coefficients = (value: Polynomial) => [value.c, value.b, value.a, value.d ?? ZERO];
+  const first = coefficients(p);
+  const second = coefficients(q);
+  const product = [ZERO, ZERO, ZERO, ZERO];
+  for (const [i, x] of first.entries()) {
+    if (!x.numerator) continue;
+    for (const [j, y] of second.entries()) {
+      if (!y.numerator) continue;
+      if (i + j >= product.length) return;
+      const sum = combineFractions(product[i + j], "+", combineFractions(x, "*", y));
+      if (!sum) return;
+      product[i + j] = sum;
+    }
+  }
+  const [c, b, a, d] = product;
+  return { d: d.numerator ? d : undefined, a, b, c };
 }
 
 function decimal(value: Fraction): number {
@@ -210,8 +225,25 @@ function polynomialZeros({ a, b, c }: Polynomial): number[] | undefined {
   // Use the exact sign of (b/2)^2 - ac. Rounding a small positive
   // minimum onto the axis would create a pair of fictitious intercepts.
   const halfB = reduce(b.numerator, 2n * b.denominator);
-  const delta = combineFractions(combineFractions(halfB, "*", halfB), "-", combineFractions(a, "*", c));
-  if (!halfB || !delta) return;
+  // Reduce once after subtraction. Either product can exceed the fraction
+  // limit even when their difference is small and representable.
+  const deltaDenominatorB = 4n * b.denominator * b.denominator;
+  const acDenominator = a.denominator * c.denominator;
+  const delta = reduce(
+    b.numerator * b.numerator * acDenominator - deltaDenominatorB * a.numerator * c.numerator,
+    deltaDenominatorB * acDenominator,
+  );
+  // Proportional quadratics must round irrational roots to the same double.
+  // Cancel the scale exactly before taking a floating-point square root,
+  // even when the original discriminant fits the fraction budget.
+  const monicZeros = () => {
+    const linear = combineFractions(b, "/", a);
+    const constant = combineFractions(c, "/", a);
+    if (!linear || !constant) return;
+    return polynomialZeros({ a: ONE, b: linear, c: constant });
+  };
+  const monic = a.numerator === a.denominator;
+  if (!halfB || !delta) return monic ? undefined : monicZeros();
   if (delta.numerator < 0n) return [];
   const squareRoot = combineFractions(delta, "^", { numerator: 1n, denominator: 2n });
   let roots: number[];
@@ -222,12 +254,13 @@ function polynomialZeros({ a, b, c }: Polynomial): number[] | undefined {
     if (!first || !second) return;
     roots = delta.numerator ? [decimal(first), decimal(second)] : [decimal(first)];
   } else {
+    if (!monic) return monicZeros();
     // For irrational roots choose the sign that avoids subtracting nearly
-    // equal values. The second root follows from the product c/a.
+    // equal values. Convert the exact difference only after cancellation.
+    // The second root follows from the product c/a.
     const h = decimal(halfB);
     const q = -h - (h < 0 ? -1 : 1) * Math.sqrt(decimal(delta));
-    const first = q / decimal(a);
-    roots = [first, h === 0 ? -first : decimal(c) / q];
+    roots = [q, h === 0 ? -q : decimal(c) / q];
   }
   if (roots.every(Number.isFinite) && (roots.length === 1 || roots[0] !== roots[1])) return roots;
 }
@@ -326,6 +359,83 @@ function finiteEndpoints(result: Evaluator, ...inputs: Evaluator[]) {
   return [...candidates].filter((x) => !result.breaks?.includes(x) && Number.isFinite(result(x)));
 }
 
+function withCubic(raw: Evaluator, polynomial: Polynomial): Evaluator {
+  raw.polynomial = polynomial;
+  const { d, a, b, c } = polynomial;
+  if (!d || c.numerator) return raw;
+
+  // For a cubic with zero constant term, x and the exact quadratic factor
+  // prove every real zero. Evaluate through the factor to avoid cancellation.
+  const leading = decimal(d);
+  const slope = decimal(a);
+  const intercept = decimal(b);
+  const factor = withPolynomial((x) => (leading * x + slope) * x + intercept, { a: d, b: a, c: b });
+  if (!factor.zeros) return raw;
+  const result: Evaluator = Object.assign((x: number) => {
+    const original = raw(x);
+    const factored = x * factor(x);
+    return Number.isFinite(original) && Number.isFinite(factored) ? factored : original;
+  }, raw);
+  result.zeros = [...new Set([0, ...factor.zeros])].filter((x) => result(x) === 0);
+  result.endpoints = [...new Set([...finiteEndpoints(result, raw), ...result.zeros])];
+  return result;
+}
+
+function shiftedReciprocal(raw: Evaluator, left: Evaluator, operator: string, right: Evaluator): Evaluator | undefined {
+  if (operator !== "+" && operator !== "-") return;
+  const scalarOnLeft = !!left.exact;
+  const scalar = scalarOnLeft ? left : right;
+  const reciprocal = (scalarOnLeft ? right : left).reciprocal;
+  if (!reciprocal) return;
+
+  const { numerator, denominator } = reciprocal;
+  // A zero numerator leaves the shift constant on the original domain.
+  // Keep its breaks without recomputing the denominator's rounded roots.
+  if (!scalar.exact || !numerator.exact?.numerator) return;
+
+  // An unknown root set cannot rule out a nearby pole. Retain the original
+  // arithmetic and its domain instead of snapping a transformed numerator.
+  const denominatorZeros = denominator.zeros;
+  if (!denominatorZeros) return;
+
+  // A scalar shift changes the numerator by a multiple of the denominator.
+  // Use the exact quadratic numerator for root proof and keep the original domain.
+  const scaled = polynomialArithmetic(denominator, "*", scalar);
+  if (!scaled) return;
+  const scale = decimal(scalar.exact);
+  const offset = decimal(numerator.exact);
+  const product: Evaluator = (x) => denominator(x) * scale;
+  product.polynomial = scaled;
+  const polynomial = scalarOnLeft
+    ? polynomialArithmetic(product, operator, numerator)
+    : polynomialArithmetic(numerator, operator, product);
+  if (!polynomial) return;
+  const combined = withPolynomial((x) => {
+    if (operator === "+") return product(x) + offset;
+    return scalarOnLeft ? product(x) - offset : offset - product(x);
+  }, polynomial);
+  if (!combined.zeros) return;
+  const result: Evaluator = (x) => {
+    const value = raw(x);
+    if (!Number.isFinite(value)) return value;
+    const combinedValue = combined(x);
+    // An exact numerator root can round to the representable coordinate on
+    // the opposite side of a nearby denominator pole. Snapping that adjacent
+    // double to zero invents an intercept (and a vertical SVG drop) even
+    // though direct evaluation remains finite there.
+    if (denominatorZeros.some((pole) => (
+      Math.abs(x - pole) <= Number.EPSILON * Math.max(1, Math.abs(x), Math.abs(pole)) * 4
+    ))) return value;
+    const normal = combinedValue / denominator(x);
+    return Number.isFinite(normal) ? normal : value;
+  };
+  result.breaks = combinedBreaks(left, right);
+  result.continuousOnDomain = true;
+  result.zeros = combined.zeros.filter((x) => !result.breaks?.includes(x) && result(x) === 0);
+  result.endpoints = finiteEndpoints(result, left, right, combined);
+  return result;
+}
+
 function shiftedRoots(raw: Evaluator, variable: Evaluator, preimages: NonNullable<Evaluator["preimages"]>) {
   return [...new Set(preimages([0]))].flatMap((x) => {
     if (!Number.isFinite(x)) return [];
@@ -364,7 +474,7 @@ function arithmetic(raw: Evaluator, left: Evaluator, operator: string, right: Ev
   raw.exact = combineFractions(left.exact, operator, right.exact);
   if (raw.exact) return raw;
   const polynomial = polynomialArithmetic(left, operator, right);
-  if (polynomial) return withPolynomial(raw, polynomial);
+  if (polynomial && !polynomial.d) return withPolynomial(raw, polynomial);
   const a = constantValue(left);
   const b = constantValue(right);
   if (a !== undefined && b !== undefined) {
@@ -372,6 +482,8 @@ function arithmetic(raw: Evaluator, left: Evaluator, operator: string, right: Ev
     if (Number.isFinite(value)) raw.constant = value;
     return raw;
   }
+  const shifted = shiftedReciprocal(raw, left, operator, right);
+  if (shifted) return shifted;
   const scalar = b ?? a;
   const variable = b !== undefined ? left : right;
   let preimages: Evaluator["preimages"];
@@ -399,12 +511,15 @@ function arithmetic(raw: Evaluator, left: Evaluator, operator: string, right: Ev
     }
   }
   result.breaks = combinedBreaks(left, right, operator === "/" ? zerosOf(right) : []);
+  if (operator === "/" && left.exact && right.polynomial && !right.polynomial.d) {
+    result.reciprocal = { numerator: left, denominator: right };
+  }
   result.continuousOnDomain = isContinuousFactor(left) && isContinuousFactor(right);
   if (result.continuousOnDomain) result.endpoints = finiteEndpoints(result, left, right);
   else if (asPolynomial(left) && operator !== "/") result.endpoints = finiteEndpoints(result, right);
   else if (asPolynomial(right)) result.endpoints = finiteEndpoints(result, left);
   if (roots.length) result.endpoints = [...new Set([...(result.endpoints ?? []), ...roots])];
-  return result;
+  return polynomial ? withCubic(result, polynomial) : result;
 }
 
 class Parser {
@@ -463,11 +578,14 @@ class Parser {
     };
     result.exact = combineFractions(left.exact, "^", right.exact);
     if (!result.exact && constantValue(left) !== undefined && Number.isFinite(result(0))) result.constant = result(0);
+    let polynomial: Polynomial | undefined;
     if (!result.exact && denominator === 1n) {
       if (numerator === 1n) return left;
-      if (numerator === 2n) {
-        const squared = polynomialArithmetic(left, "*", left);
-        if (squared) return withPolynomial(result, squared);
+      if (numerator === 2n || numerator === 3n) {
+        const base = asPolynomial(left);
+        const squared = base && polynomialProduct(base, base);
+        polynomial = numerator === 2n ? squared : base && squared && polynomialProduct(squared, base);
+        if (polynomial && !polynomial.d) return withPolynomial(result, polynomial);
       }
       if (numerator > 0n && left.powerTerm) {
         const { origin, scale, degree } = left.powerTerm;
@@ -486,7 +604,7 @@ class Parser {
       result.endpoints = finiteEndpoints(result, left);
       result.continuousOnDomain = isContinuousFactor(left);
     }
-    return result;
+    return polynomial ? withCubic(result, polynomial) : result;
   }
 
   private unary(): Evaluator {
@@ -499,10 +617,18 @@ class Parser {
       if (value.powerTerm) negate.powerTerm = { ...value.powerTerm, scale: -value.powerTerm.scale };
       negate.preimages = invert(value, (y) => -y);
       if (value.polynomial) {
-        const { a, b, c } = value.polynomial;
-        negate.polynomial = { a: negateFraction(a), b: negateFraction(b), c: negateFraction(c) };
-        negate.zeros = value.zeros;
+        const { d, a, b, c } = value.polynomial;
+        negate.polynomial = { d: d && negateFraction(d), a: negateFraction(a), b: negateFraction(b), c: negateFraction(c) };
       }
+      if (value.reciprocal) {
+        const { numerator, denominator } = value.reciprocal;
+        if (numerator.exact) {
+          const negatedNumerator: Evaluator = (x) => -numerator(x);
+          negatedNumerator.exact = negateFraction(numerator.exact);
+          negate.reciprocal = { numerator: negatedNumerator, denominator };
+        }
+      }
+      negate.zeros = value.zeros;
       negate.endpoints = value.endpoints;
       negate.continuousOnDomain = value.continuousOnDomain;
       negate.breaks = value.breaks;

@@ -26,7 +26,9 @@ import {
   type ClassroomTimeRenderContext,
 } from "./scene";
 import {
+  classroomRuntimeGenerationCreatedAtMs,
   createDefaultClassroomTimeWidgetMetadata,
+  withoutClassroomRuntimeGeneration,
   type ClassroomAlarmTone,
   type ClassroomTimeWidgetKind,
   type ClassroomTimeWidgetMetadataV1,
@@ -168,6 +170,26 @@ export function selectedClassroomTimeWidget(
   return { anchorId: anchor.id, elementIds: members.map((element) => element.id), metadata, ownerId };
 }
 
+/**
+ * Extends a still-running generation in place. The generation start is
+ * preserved and encoded exactly as `deadlineMs - remainingMs`, so the
+ * persisted runtime keeps the strict V1 key set deployed releases parse.
+ * Because +1 raises the phase duration by the same amount it extends the
+ * deadline, the encoded remainder never exceeds the new duration. The new
+ * deadline never spans more than the longest supported timer from that start,
+ * matching the alarm registry bound.
+ */
+function extendRunningGeneration(
+  runtime: ClassroomTimerRuntimeV1 | ClassroomPomodoroRuntimeV1,
+  remainingMs: number,
+  nowMs: number,
+): { remainingMs: number; deadlineMs: number } {
+  const generationCreatedAtMs = classroomRuntimeGenerationCreatedAtMs(runtime) ?? nowMs;
+  const deadlineMs = Math.min(nowMs + remainingMs, generationCreatedAtMs + MAX_TIMER_DURATION_MS);
+  if (!Number.isSafeInteger(deadlineMs)) throw new RangeError("Timer deadline exceeds the supported timestamp range.");
+  return { remainingMs: deadlineMs - generationCreatedAtMs, deadlineMs };
+}
+
 function addMinuteToTimer(
   runtime: ClassroomTimerRuntimeV1,
   durationMs: number,
@@ -177,9 +199,7 @@ function addMinuteToTimer(
   const snapshot = snapshotTimerRuntime(runtime, durationMs, nowMs);
   const remainingMs = Math.min(MAX_TIMER_DURATION_MS, snapshot.remainingMs + addedMs);
   if (runtime.status === "running" && snapshot.remainingMs > 0) {
-    const deadlineMs = nowMs + remainingMs;
-    if (!Number.isSafeInteger(deadlineMs)) throw new RangeError("Timer deadline exceeds the supported timestamp range.");
-    return { status: "running", remainingMs, deadlineMs, completedAtMs: null };
+    return { status: "running", completedAtMs: null, ...extendRunningGeneration(runtime, remainingMs, nowMs) };
   }
   return { status: snapshot.status === "completed" ? "paused" : runtime.status, remainingMs, deadlineMs: null, completedAtMs: null };
 }
@@ -192,12 +212,11 @@ function addMinuteToPomodoro(
 ): ClassroomPomodoroRuntimeV1 {
   const snapshot = snapshotPomodoroRuntime(runtime, settings, nowMs);
   const remainingMs = Math.min(MAX_TIMER_DURATION_MS, snapshot.remainingMs + addedMs);
+  const rest = withoutClassroomRuntimeGeneration(runtime);
   if (runtime.status === "running" && snapshot.remainingMs > 0) {
-    const deadlineMs = nowMs + remainingMs;
-    if (!Number.isSafeInteger(deadlineMs)) throw new RangeError("Timer deadline exceeds the supported timestamp range.");
-    return { ...runtime, status: "running", remainingMs, deadlineMs, completedAtMs: null };
+    return { ...rest, status: "running", completedAtMs: null, ...extendRunningGeneration(runtime, remainingMs, nowMs) };
   }
-  return { ...runtime, status: snapshot.status === "completed" ? "paused" : runtime.status, remainingMs, deadlineMs: null, completedAtMs: null };
+  return { ...rest, status: snapshot.status === "completed" ? "paused" : runtime.status, remainingMs, deadlineMs: null, completedAtMs: null };
 }
 
 function skipPomodoro(
@@ -357,7 +376,10 @@ function alarmDescriptor(
     ? metadata.alarm
     : null;
   if (!alarm?.enabled || (metadata.kind !== "timer" && metadata.kind !== "pomodoro" && metadata.kind !== "dashboard")) return null;
-  const createdAtMs = Math.max(0, runtime.deadlineMs - runtime.remainingMs);
+  // The preserved generation start, or the legacy derived start for running
+  // runtimes saved before the field existed.
+  const createdAtMs = classroomRuntimeGenerationCreatedAtMs(runtime);
+  if (createdAtMs === null) return null;
   return {
     id: `${metadata.ownerId}:${target}`,
     sourceProjectId: projectId,

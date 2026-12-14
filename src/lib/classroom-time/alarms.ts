@@ -49,6 +49,15 @@ export interface ClassroomAlarmGenerationIdentity extends ClassroomAlarmDeadline
   createdAtMs: number;
 }
 
+/**
+ * The exact completed generation a caller observed: both its deadline and its
+ * creation timestamp. A deadline alone cannot distinguish a newer Start whose
+ * deadline happens to coincide, so cancellation accepts only the job with this
+ * exact generation or a verified absence, and rejects any other generation
+ * that now occupies the identity.
+ */
+export type ClassroomAlarmCompletedGenerationExpectation = ClassroomAlarmGenerationIdentity;
+
 export interface ClassroomAlarmJobV1 {
   version: 1;
   id: string;
@@ -154,6 +163,8 @@ export interface ClassroomAlarmRegistryWriteResult {
   registry: ClassroomAlarmRegistryV1;
   status: ClassroomAlarmPersistenceStatus;
   error?: unknown;
+  /** The write could not classify authority because a registry read failed. */
+  readUnavailable?: true;
 }
 
 export interface ClassroomAlarmTransactionWriteResult
@@ -174,6 +185,30 @@ export interface ClassroomAlarmTransactionRollbackResult
 
 export interface ClassroomAlarmStartOptions {
   preservePendingDelivery?: boolean;
+}
+
+export type ClassroomAlarmBrowserStorageAvailability =
+  | "available"
+  | "unavailable"
+  | "not-browser";
+
+/**
+ * Distinguishes a browser that cannot expose localStorage at all from a
+ * present storage object whose registry read failed. This lets callers avoid
+ * treating a transient getItem failure as proof that no competing alarm
+ * exists.
+ */
+export function classroomAlarmBrowserStorageAvailability(
+  scope: { readonly localStorage?: ClassroomAlarmStorage | null } | null = (
+    typeof window === "undefined" ? null : window
+  ),
+): ClassroomAlarmBrowserStorageAvailability {
+  if (!scope) return "not-browser";
+  try {
+    return scope.localStorage ? "available" : "unavailable";
+  } catch {
+    return "unavailable";
+  }
 }
 
 function browserStorage(): ClassroomAlarmStorage | null {
@@ -944,6 +979,7 @@ function rollbackAlarmRegistryWrite(
   storage: ClassroomAlarmStorage,
   expected: RawAlarmRegistrySnapshot,
   error: unknown,
+  readUnavailable = false,
 ): ClassroomAlarmRegistryWriteResult {
   try {
     restoreAlarmStorageValue(storage, expected.raw);
@@ -952,8 +988,8 @@ function rollbackAlarmRegistryWrite(
   }
   const restored = readRawAlarmRegistry(storage);
   return restored.error === undefined && restored.raw === expected.raw
-    ? { registry: restored.registry, status: "rolled-back", error }
-    : { registry: restored.registry, status: "indeterminate", error };
+    ? { registry: restored.registry, status: "rolled-back", error, ...(readUnavailable ? { readUnavailable: true as const } : {}) }
+    : { registry: restored.registry, status: "indeterminate", error, ...(readUnavailable ? { readUnavailable: true as const } : {}) };
 }
 
 function writeAlarmRegistryCas(
@@ -962,13 +998,13 @@ function writeAlarmRegistryCas(
   requested: ClassroomAlarmRegistryV1,
 ): ClassroomAlarmRegistryWriteResult {
   if (expected.error !== undefined) {
-    return { registry: expected.registry, status: "rolled-back", error: expected.error };
+    return { registry: expected.registry, status: "rolled-back", error: expected.error, readUnavailable: true };
   }
   let actualRaw: string | null;
   try {
     actualRaw = storage.getItem(CLASSROOM_ALARM_REGISTRY_STORAGE_KEY);
   } catch (error) {
-    return { registry: expected.registry, status: "rolled-back", error };
+    return { registry: expected.registry, status: "rolled-back", error, readUnavailable: true };
   }
   if (actualRaw !== expected.raw) {
     return { registry: readClassroomAlarmRegistry(storage), status: "conflicted" };
@@ -981,7 +1017,7 @@ function writeAlarmRegistryCas(
   }
   const verified = readRawAlarmRegistry(storage);
   if (verified.error !== undefined) {
-    return rollbackAlarmRegistryWrite(storage, expected, verified.error);
+    return rollbackAlarmRegistryWrite(storage, expected, verified.error, true);
   }
   return verified.raw === serialized
     ? { registry: requested, status: "persisted" }
@@ -1012,7 +1048,7 @@ export async function persistClassroomAlarmRegistry(
   const result = await runAlarmWriteTransaction(storage, () => {
     const current = readRawAlarmRegistry(storage);
     if (current.error !== undefined) {
-      return { registry: current.registry, status: "rolled-back" as const, error: current.error };
+      return { registry: current.registry, status: "rolled-back" as const, error: current.error, readUnavailable: true as const };
     }
     if (current.registry.revision !== expectedRevision
       || next.revision !== expectedRevision + 1) {
@@ -1032,12 +1068,12 @@ export interface ClassroomAlarmRegistryStateV1 {
 }
 
 export async function mutateClassroomAlarmRegistryState(
-  mutate: (current: ClassroomAlarmRegistryV1) => ClassroomAlarmRegistryStateV1,
+  mutate: (current: ClassroomAlarmRegistryV1) => ClassroomAlarmRegistryStateV1 | null,
   storage: ClassroomAlarmStorage | null = browserStorage(),
   attempts = 3,
   preparePublication?: () => () => void,
 ): Promise<ClassroomAlarmRegistryWriteResult> {
-  const applyMutation = (current: ClassroomAlarmRegistryV1): ClassroomAlarmRegistryV1 => {
+  const applyMutation = (current: ClassroomAlarmRegistryV1): ClassroomAlarmRegistryV1 | null => {
     const state = mutate({
       ...current,
       jobs: current.jobs.map(cloneJob),
@@ -1049,6 +1085,7 @@ export async function mutateClassroomAlarmRegistryState(
         ? { stagedTransactions: current.stagedTransactions.map(cloneStagedTransaction) }
         : {}),
     });
+    if (state === null) return null;
     const stagedTransactions = state.stagedTransactions
       ?? current.stagedTransactions
       ?? [];
@@ -1066,16 +1103,20 @@ export async function mutateClassroomAlarmRegistryState(
     return next;
   };
   if (!storage || browserAlarmStorageLacksTransactionalLock(storage)) {
-    const next = applyMutation(readClassroomAlarmRegistry(storage));
-    return { registry: next, status: "memory-only" };
+    const current = readClassroomAlarmRegistry(storage);
+    const next = applyMutation(current);
+    return { registry: next ?? current, status: "memory-only" };
   }
   const result = await runAlarmWriteTransaction(storage, () => {
     let latest = readRawAlarmRegistry(storage);
     for (let attempt = 0; attempt < attempts; attempt += 1) {
       if (latest.error !== undefined) {
-        return { registry: latest.registry, status: "rolled-back" as const, error: latest.error };
+        return { registry: latest.registry, status: "rolled-back" as const, error: latest.error, readUnavailable: true as const };
       }
       const next = applyMutation(latest.registry);
+      if (next === null) {
+        return { registry: latest.registry, status: "persisted" as const };
+      }
       // Keep the fence check, durable activation and visible adjustment in
       // one lock turn. A retry must prepare against the latest scene again.
       const publish = preparePublication?.();
@@ -1407,6 +1448,85 @@ function cancellationAuthorizesRestoredJob(
     && cancelledGenerationMatchesJob(tombstone.cancelledGeneration, job);
 }
 
+// Only a verified continuation may carry Undo authority across the cutoff.
+// A new Start beyond it consumes the receipt and needs no exception.
+function successorCancellation(
+  cancellation: ClassroomAlarmCancellationTombstoneV1,
+  requested: readonly ClassroomAlarmJobV1[],
+): ClassroomAlarmCancellationTombstoneV1 {
+  const job = requested.find((candidate) => jobMatchesAlarmIdentity(candidate, cancellation));
+  if (!job) return cancellation;
+  return {
+    ...cancellation,
+    ...(job.createdAtMs <= cancellation.cancelledAtMs
+      ? { cancelledGeneration: {
+        jobId: job.id, createdAtMs: job.createdAtMs, deadlineMs: job.deadlineMs,
+      } }
+      : { restoredAtMs: null }),
+    receiptId: null,
+    receiptJob: null,
+  };
+}
+
+function verifyAlarmSuccessor(
+  cancellation: ClassroomAlarmCancellationTombstoneV1 | null,
+  job: ClassroomAlarmJobV1,
+  current: ClassroomAlarmRegistryV1,
+  nowMs: number,
+  mode: "extension" | "scheduler-start",
+  expected?: ClassroomAlarmJobV1,
+): boolean {
+  // Outside a cancellation fence the scheduler descriptor supplies the
+  // generation. Inside it, Undo must independently authorize that generation.
+  const generation = cancellation ? cancellation.cancelledGeneration : expected;
+  const restored = cancellation ? cancellation.restoredAtMs : 0;
+  if (!generation || restored === null || restored > nowMs || job.soundCount !== 0
+    || ("jobId" in generation && generation.jobId !== job.id)) return false;
+  const predecessor = { ...job, createdAtMs: generation.createdAtMs, deadlineMs: generation.deadlineMs };
+  if (expected && !exactPristinePendingAlarmJobMatch(predecessor, expected)) return false;
+  if (cancellation?.receiptJob
+    && !exactPristinePendingAlarmJobMatch(predecessor, cancellation.receiptJob)) return false;
+  if (mode === "extension") {
+    if (!expected || job.createdAtMs !== generation.createdAtMs
+      || job.deadlineMs <= generation.deadlineMs
+      || job.deadlineMs - generation.deadlineMs > 60_000) return false;
+  } else {
+    // A late wake-up can skip phases. Only the scheduler's exact original
+    // descriptor can tie a non-contiguous transition to this generation.
+    if (job.target !== "pomodoro" || job.createdAtMs < generation.deadlineMs
+      || (!expected && job.createdAtMs !== generation.deadlineMs)
+      || job.deadlineMs <= job.createdAtMs) return false;
+  }
+  const active = current.jobs.filter((candidate) => jobMatchesAlarmIdentity(candidate, job));
+  const deliveries = current.deliveredTombstones.filter((delivery) => (
+    jobMatchesAlarmIdentity(job, delivery)
+    && (delivery.deadlineMs === generation.deadlineMs
+      || compareClassroomAlarmGenerations(delivery, predecessor) >= 0)
+  ));
+  if (!deliveries.length) {
+    return nowMs - generation.deadlineMs <= CLASSROOM_ALARM_CATCHUP_WINDOW_MS
+      && active.length === 1 && exactPristinePendingAlarmJobMatch(active[0], predecessor);
+  }
+  const [delivery] = deliveries;
+  if (mode !== "scheduler-start" || deliveries.length !== 1
+    || delivery.createdAtMs !== generation.createdAtMs
+    || delivery.deadlineMs !== generation.deadlineMs
+    || delivery.deliveredAtMs < restored || delivery.deliveredAtMs > nowMs) return false;
+  if (!active.length) return true;
+
+  // Publication writes the tombstone before audio settles. Only an acknowledged
+  // repeat returns to pending with a sound history matching that publication.
+  const [{ soundCount, soundWindowStartedAtMs: first, lastSoundAtMs: last }] = active;
+  return active.length === 1 && predecessor.repeat && soundCount > 0
+    && first !== null && first >= Math.max(restored, predecessor.deadlineMs)
+    && last === delivery.deliveredAtMs
+    && (soundCount === 1 ? last === first : last - first >= (soundCount - 1) * ALARM_REPEAT_INTERVAL_MS)
+    && last - first < MAX_ALARM_REPEAT_WINDOW_MS
+    && exactClassroomAlarmJobMatch(active[0], {
+      ...predecessor, soundCount, soundWindowStartedAtMs: first, lastSoundAtMs: last,
+    });
+}
+
 /**
  * Cancellation blocks future/pending delivery while retaining an in-flight or
  * audio-blocked job so the already-published notice can still offer sound
@@ -1570,6 +1690,252 @@ export async function cancelClassroomAlarmIdentitiesWithReceipt(
       cancelledJobs: exactCancelledJobs,
     }) : null,
   };
+}
+
+/**
+ * Cancels only the exact pending generations observed by the replacing
+ * project and fences identities that the same snapshot proved idle. Every
+ * expectation is validated under the write lock before any job, transaction,
+ * or cancellation authority changes, so a stale tab cannot consume a newer
+ * alarm that appeared while it waited.
+ */
+export async function cancelExpectedClassroomAlarmGenerationsWithReceipt(
+  requestedJobs: readonly ClassroomAlarmJobV1[],
+  requestedCompletedGenerations: readonly ClassroomAlarmCompletedGenerationExpectation[],
+  requestedAbsentIdentities: readonly ClassroomAlarmIdentity[],
+  nowMs: number,
+  storage: ClassroomAlarmStorage | null = browserStorage(),
+  beforeCancel?: () => void,
+): Promise<ClassroomAlarmCancellationWriteResult> {
+  const parsedJobs = requestedJobs.map(parseClassroomAlarmJob);
+  const parsedCompletedGenerations = requestedCompletedGenerations.map((expectation) => {
+    // createdAtMs is mandatory: a deadline-only expectation cannot prove that
+    // the job now at this identity is the observed generation.
+    if (!isRecord(expectation) || !exactKeys(expectation, [
+      "sourceProjectId", "ownerId", "target", "createdAtMs", "deadlineMs",
+    ])) return null;
+    const identity = parseClassroomAlarmIdentity({
+      sourceProjectId: expectation.sourceProjectId,
+      ownerId: expectation.ownerId,
+      target: expectation.target,
+    });
+    if (!identity) return null;
+    const generation = {
+      ...identity,
+      createdAtMs: expectation.createdAtMs as number,
+      deadlineMs: expectation.deadlineMs as number,
+    };
+    return isClassroomAlarmGenerationIdentity(generation) ? generation : null;
+  });
+  const parsedAbsentIdentities = requestedAbsentIdentities.map(parseClassroomAlarmIdentity);
+  if (!isTimestamp(nowMs)
+    || parsedJobs.length + parsedCompletedGenerations.length + parsedAbsentIdentities.length === 0
+    || parsedJobs.length > MAX_ACTIVE_ALARM_JOBS
+    || parsedJobs.length + parsedCompletedGenerations.length + parsedAbsentIdentities.length
+      > MAX_CLASSROOM_ALARM_CANCELLATION_TOMBSTONES
+    || parsedJobs.some((job) => job === null || job.deliveryState !== "pending")
+    || parsedCompletedGenerations.some((expectation) => expectation === null)
+    || parsedAbsentIdentities.some((identity) => identity === null)) {
+    throw new TypeError("Expected classroom alarm cancellation state is invalid.");
+  }
+  const jobs = parsedJobs as ClassroomAlarmJobV1[];
+  const completedGenerations = parsedCompletedGenerations as ClassroomAlarmCompletedGenerationExpectation[];
+  const absentIdentities = parsedAbsentIdentities as ClassroomAlarmIdentity[];
+  const jobIdentityKeys = jobs.map(alarmIdentityKey);
+  const completedIdentityKeys = completedGenerations.map(alarmIdentityKey);
+  const absentIdentityKeys = absentIdentities.map(alarmIdentityKey);
+  const identityKeys = [...jobIdentityKeys, ...completedIdentityKeys, ...absentIdentityKeys];
+  if (new Set(identityKeys).size !== identityKeys.length
+    || new Set(jobs.map(({ id }) => id)).size !== jobs.length) {
+    throw new TypeError("Expected classroom alarm cancellation state contains duplicates.");
+  }
+  if (jobs.some((job) => job.createdAtMs > nowMs)
+    || completedGenerations.some((generation) => generation.createdAtMs > nowMs)) {
+    throw new RangeError("Cancellation time precedes an active alarm generation.");
+  }
+  const identities = [
+    ...jobs.map((job) => ({
+      sourceProjectId: job.sourceProjectId,
+      ownerId: job.ownerId,
+      target: job.target,
+    })),
+    ...completedGenerations.map(({ sourceProjectId, ownerId, target }) => ({
+      sourceProjectId,
+      ownerId,
+      target,
+    })),
+    ...absentIdentities,
+  ];
+  const receiptId = createClassroomAlarmOpaqueId("cancel", nowMs);
+  let exactCancelledJobs: ClassroomAlarmJobV1[] = [];
+  const result = await mutateClassroomAlarmRegistryState((current) => {
+    beforeCancel?.();
+    // Validate every expected generation before touching staged transactions,
+    // jobs, or cancellation authority. A mismatch is a stale caller, not a
+    // request to cancel whichever generation currently owns the identity.
+    const absentKeySet = new Set(absentIdentityKeys);
+    // An "idle" identity may still hold the in-flight or audio-blocked job of
+    // a generation this identity already cancelled (e.g. Reset, then Delete):
+    // cancellation retains that job only for sound replay. Recognize it solely
+    // through the exact, unrestored generation recorded by the identity's
+    // latest cancellation tombstone, so a newer Start is still rejected.
+    const retainedCancelledJobsByIdentity = new Map<string, ClassroomAlarmJobV1>();
+    let absentIdentityChanged = (current.stagedTransactions ?? []).some((transaction) => (
+      [...transactionAffectedIdentityKeys(transaction)].some((key) => absentKeySet.has(key))
+    ));
+    for (const identity of absentIdentities) {
+      if (absentIdentityChanged) break;
+      const key = alarmIdentityKey(identity);
+      const occupying = current.jobs.filter((candidate) => alarmIdentityKey(candidate) === key);
+      if (occupying.length === 0) continue;
+      const retained = occupying[0];
+      const cancellation = latestClassroomAlarmCancellationTombstone(
+        current.cancellationTombstones,
+        identity,
+        nowMs,
+      );
+      if (occupying.length !== 1
+        || (retained.deliveryState !== "delivering" && retained.deliveryState !== "blocked")
+        || cancellation === null
+        || cancellation.restoredAtMs !== null
+        || retained.createdAtMs > cancellation.cancelledAtMs
+        || !cancelledGenerationMatchesJob(cancellation.cancelledGeneration, retained)) {
+        absentIdentityChanged = true;
+        break;
+      }
+      retainedCancelledJobsByIdentity.set(key, retained);
+    }
+    const completedJobsByIdentity = new Map<string, ClassroomAlarmJobV1 | null>();
+    let completedGenerationChanged = false;
+    for (const expected of completedGenerations) {
+      const key = alarmIdentityKey(expected);
+      const currentJob = current.jobs.find((candidate) => alarmIdentityKey(candidate) === key) ?? null;
+      const overlapsStagedTransaction = (current.stagedTransactions ?? []).some((transaction) => (
+        transactionAffectedIdentityKeys(transaction).has(key)
+      ));
+      if (overlapsStagedTransaction
+        || (currentJob !== null && (
+          currentJob.deliveryState === "staged"
+          || currentJob.deadlineMs !== expected.deadlineMs
+          || currentJob.createdAtMs !== expected.createdAtMs
+        ))) {
+        completedGenerationChanged = true;
+        break;
+      }
+      completedJobsByIdentity.set(key, currentJob);
+    }
+    if (absentIdentityChanged
+      || completedGenerationChanged
+      || !jobs.every((requested) => current.jobs.some((candidate) => (
+        exactPristinePendingAlarmJobMatch(candidate, requested)
+      )))) {
+      throw new RangeError("Classroom alarm generation changed before cancellation.");
+    }
+    const jobsByIdentity = new Map<string, ClassroomAlarmJobV1>(jobs.map((job) => [
+      alarmIdentityKey(job),
+      job,
+    ]));
+    for (const [key, completedJob] of completedJobsByIdentity) {
+      if (completedJob) jobsByIdentity.set(key, completedJob);
+    }
+    // Carry the exact already-cancelled generation into the replacement
+    // tombstone so a repeated request stays idempotent. It is never pending,
+    // so it is neither removed nor bound to the Undo receipt.
+    for (const [key, retainedJob] of retainedCancelledJobsByIdentity) {
+      jobsByIdentity.set(key, retainedJob);
+    }
+    exactCancelledJobs = [...jobsByIdentity.values()].filter((job) => (
+      job.deliveryState === "pending"
+    )).map(cloneJob);
+    const additions = identities.map((identity) => {
+      const job = jobsByIdentity.get(alarmIdentityKey(identity));
+      return {
+        version: 1 as const,
+        sourceProjectId: identity.sourceProjectId,
+        ownerId: identity.ownerId,
+        target: identity.target,
+        cancelledAtMs: nowMs,
+        cancelledGeneration: job ? {
+          jobId: job.id,
+          createdAtMs: job.createdAtMs,
+          deadlineMs: job.deadlineMs,
+        } : null,
+        restoredAtMs: null,
+        receiptId,
+        receiptJob: job?.deliveryState === "pending" ? cloneJob(job) : null,
+      };
+    });
+    const cancellationTombstones = pruneClassroomAlarmCancellationTombstones([
+      ...current.cancellationTombstones,
+      ...additions,
+    ], nowMs);
+    const receipt: ClassroomAlarmCancellationReceiptV1 = {
+      version: 1,
+      receiptId,
+      cancelledAtMs: nowMs,
+      identities,
+      cancelledJobs: exactCancelledJobs,
+    };
+    if (!exactCancellationReceiptAuthority(cancellationTombstones, receipt)) {
+      throw new RangeError("The complete classroom alarm cancellation receipt cannot be retained.");
+    }
+    return {
+      jobs: applyClassroomAlarmCancellationAuthority(
+        current.jobs,
+        cancellationTombstones,
+        nowMs,
+      ),
+      deliveredTombstones: pruneClassroomAlarmDeliveryTombstones(
+        current.deliveredTombstones,
+        nowMs,
+      ),
+      cancellationTombstones,
+      stagedTransactions: current.stagedTransactions ?? [],
+    };
+  }, storage);
+  return {
+    ...result,
+    receipt: result.status === "persisted" ? cloneCancellationReceipt({
+      version: 1,
+      receiptId,
+      cancelledAtMs: nowMs,
+      identities,
+      cancelledJobs: exactCancelledJobs,
+    }) : null,
+  };
+}
+
+export async function cancelExpectedClassroomAlarmJobsWithReceipt(
+  requestedJobs: readonly ClassroomAlarmJobV1[],
+  requestedAbsentIdentities: readonly ClassroomAlarmIdentity[],
+  nowMs: number,
+  storage: ClassroomAlarmStorage | null = browserStorage(),
+  beforeCancel?: () => void,
+): Promise<ClassroomAlarmCancellationWriteResult> {
+  return cancelExpectedClassroomAlarmGenerationsWithReceipt(
+    requestedJobs,
+    [],
+    requestedAbsentIdentities,
+    nowMs,
+    storage,
+    beforeCancel,
+  );
+}
+
+export async function cancelExactClassroomAlarmJobsWithReceipt(
+  requestedJobs: readonly ClassroomAlarmJobV1[],
+  nowMs: number,
+  storage: ClassroomAlarmStorage | null = browserStorage(),
+  beforeCancel?: () => void,
+): Promise<ClassroomAlarmCancellationWriteResult> {
+  return cancelExpectedClassroomAlarmGenerationsWithReceipt(
+    requestedJobs,
+    [],
+    [],
+    nowMs,
+    storage,
+    beforeCancel,
+  );
 }
 
 export async function cancelClassroomAlarmIdentities(
@@ -1799,14 +2165,11 @@ async function writePendingClassroomAlarmJobs(
         job,
         nowMs,
       );
-      const replacesOnlyAuthorizedRestoredJobs = cancellation !== null
-        && sameIdentity.length > 0
-        && sameIdentity.every((candidate) => (
-          cancellationAuthorizesRestoredJob(cancellation, candidate)
-          && compareClassroomAlarmGenerations(candidate, job) < 0
-        ));
-      if (isClassroomAlarmJobCancelled(authorityRegistry, job, nowMs)
-        && !replacesOnlyAuthorizedRestoredJobs) {
+      if (cancellation && job.createdAtMs <= cancellation.cancelledAtMs
+        && ((!extension && !preservePendingDelivery)
+          || !verifyAlarmSuccessor(cancellation, job, {
+            ...authorityRegistry, jobs: current.jobs,
+          }, nowMs, extension ? "extension" : "scheduler-start", extension?.previous))) {
         throw new RangeError("A trusted Start must create a generation after its cancellation fence.");
       }
       if (hasClassroomAlarmDeliveredGeneration(authorityRegistry, job, nowMs)) {
@@ -1826,9 +2189,7 @@ async function writePendingClassroomAlarmJobs(
       throw new RangeError("The device already has 32 active classroom alarms.");
     }
     cancellationTombstones = cancellationTombstones.map((tombstone) => (
-      identityKeySet.has(alarmIdentityKey(tombstone))
-        ? { ...tombstone, restoredAtMs: null, receiptId: null, receiptJob: null }
-        : tombstone
+      successorCancellation(tombstone, requested)
     ));
     for (const job of requested) {
       nextJobs = upsertClassroomAlarmJob(nextJobs, job, nowMs);
@@ -1940,6 +2301,26 @@ function exactStagedAlarmJobMatchesPending(
       deliveryState: "pending",
       deliveryStateAtMs: null,
     }, pending);
+}
+
+export function classroomAlarmTransactionReceiptHasPendingAuthority(
+  registry: ClassroomAlarmRegistryV1,
+  requestedReceipt: ClassroomAlarmTransactionReceiptV1,
+  nowMs: number,
+): boolean {
+  const current = parseClassroomAlarmRegistry(registry);
+  const receipt = parseClassroomAlarmTransactionReceipt(requestedReceipt);
+  if (!current || !receipt || !isTimestamp(nowMs)) return false;
+  return receipt.stagedJobs.length > 0 && receipt.stagedJobs.every((staged) => {
+    const pending = current.jobs.find((job) => exactStagedAlarmJobMatchesPending(staged, job));
+    if (!pending || hasClassroomAlarmDeliveredGeneration(current, pending, nowMs)) return false;
+    const cancellation = latestClassroomAlarmCancellationTombstone(
+      current.cancellationTombstones, pending, nowMs,
+    );
+    return !cancellation || pending.createdAtMs > cancellation.cancelledAtMs
+      || ((receipt.mode === "scheduler-start" || receipt.mode === "cancelled-restore")
+        && cancellationAuthorizesRestoredJob(cancellation, pending));
+  });
 }
 
 function validateUniqueClassroomAlarmJobBatch(
@@ -2076,6 +2457,8 @@ function classroomAlarmTransactionActivationFailure(
       nowMs,
     );
     if (hasClassroomAlarmDeliveredGeneration(authorityRegistry, staged, nowMs)
+      || (cancellation && staged.createdAtMs <= cancellation.cancelledAtMs
+        && !cancellationAuthorizesRestoredJob(cancellation, staged))
       || (transaction.mode === "recovery" && cancellation !== null)
       || (transaction.mode === "cancelled-restore"
         && (!cancellation || !cancellationAuthorizesRestoredJob(cancellation, staged)))
@@ -2195,6 +2578,7 @@ export async function stageClassroomAlarmTransaction(
   nowMs: number,
   storage: ClassroomAlarmStorage | null = browserStorage(),
   cancellationReceipt?: ClassroomAlarmCancellationReceiptV1,
+  schedulerPredecessors?: readonly ClassroomAlarmJobV1[],
 ): Promise<ClassroomAlarmTransactionWriteResult> {
   if (!isClassroomAlarmStageMode(mode)) {
     throw new TypeError("Classroom alarm transaction mode is invalid.");
@@ -2205,6 +2589,10 @@ export async function stageClassroomAlarmTransaction(
     nowMs,
     "Classroom alarm transaction jobs are invalid.",
   );
+  const predecessors = !schedulerPredecessors?.length ? schedulerPredecessors
+    : validateUniqueClassroomAlarmJobBatch(
+      schedulerPredecessors, "pending", nowMs, "Scheduler predecessors are invalid.",
+    );
   const parsedCancellationReceipt = cancellationReceipt === undefined
     ? null
     : parseClassroomAlarmCancellationReceipt(cancellationReceipt);
@@ -2331,14 +2719,19 @@ export async function stageClassroomAlarmTransaction(
         ))) {
           throw new RangeError("A classroom alarm delivery is still pending for this identity.");
         }
-        const replacesOnlyAuthorizedRestoredJobs = cancellation !== null
-          && sameIdentity.length > 0
-          && sameIdentity.every((candidate) => (
-            cancellationAuthorizesRestoredJob(cancellation, candidate)
-            && compareClassroomAlarmGenerations(candidate, requestedJob) < 0
-          ));
-        if (cancellation && requestedJob.createdAtMs <= cancellation.cancelledAtMs
-          && !replacesOnlyAuthorizedRestoredJobs) {
+        if (mode === "scheduler-start") {
+          const expected = predecessors?.find((job) => jobMatchesAlarmIdentity(job, requestedJob));
+          if (predecessors && !expected) {
+            throw new RangeError("The scheduler predecessor is missing.");
+          }
+          const fence = cancellation && (requestedJob.createdAtMs <= cancellation.cancelledAtMs
+            || (expected && expected.createdAtMs <= cancellation.cancelledAtMs)) ? cancellation : null;
+          if ((fence || expected) && (idCollision || !verifyAlarmSuccessor(fence, requestedJob, {
+            ...authorityRegistry, jobs: base.jobs,
+          }, nowMs, "scheduler-start", expected))) {
+            throw new RangeError("The scheduler predecessor is no longer authoritative.");
+          }
+        } else if (cancellation && requestedJob.createdAtMs <= cancellation.cancelledAtMs) {
           throw new RangeError("A trusted Start must follow its cancellation fence.");
         }
         if (sameIdentity.some((candidate) => (
@@ -2384,9 +2777,7 @@ export async function stageClassroomAlarmTransaction(
       ));
     } else if (mode === "trusted-start" || mode === "scheduler-start") {
       cancellationTombstones = cancellationTombstones.map((tombstone) => (
-        requestedIdentityKeys.has(alarmIdentityKey(tombstone))
-          ? { ...tombstone, restoredAtMs: null, receiptId: null, receiptJob: null }
-          : tombstone
+        successorCancellation(tombstone, requested)
       ));
     }
     const previousIds = new Set(uniquePreviousJobs.map(({ id }) => id));
@@ -2455,8 +2846,11 @@ export async function stageSchedulerClassroomAlarmJobs(
   requestedJobs: readonly ClassroomAlarmJobV1[],
   nowMs: number,
   storage: ClassroomAlarmStorage | null = browserStorage(),
+  previousJobs?: readonly ClassroomAlarmJobV1[],
 ): Promise<ClassroomAlarmTransactionWriteResult> {
-  return stageClassroomAlarmTransaction("scheduler-start", requestedJobs, nowMs, storage);
+  return stageClassroomAlarmTransaction(
+    "scheduler-start", requestedJobs, nowMs, storage, undefined, previousJobs,
+  );
 }
 
 export async function stageRecoveredClassroomAlarmJobs(
@@ -2574,7 +2968,16 @@ export async function activateClassroomAlarmTransaction(
     const transaction = (current.stagedTransactions ?? []).find(
       ({ id }) => id === receipt.transactionId,
     );
-    if (!transaction || !transactionMatchesReceipt(transaction, receipt)) {
+    if (!transaction) {
+      if (classroomAlarmTransactionReceiptHasPendingAuthority(current, receipt, nowMs)) {
+        // Another tab may have activated this exact one-use receipt while the
+        // caller waited for the registry lock. Treat that completed activation
+        // as idempotent success; never let stale cleanup cancel the winner.
+        return null;
+      }
+      throw new RangeError("A staged classroom alarm transaction can no longer be activated.");
+    }
+    if (!transactionMatchesReceipt(transaction, receipt)) {
       throw new RangeError("A staged classroom alarm transaction can no longer be activated.");
     }
     const activationFailure = classroomAlarmTransactionActivationFailure(

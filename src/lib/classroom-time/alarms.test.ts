@@ -12,8 +12,12 @@ import {
   MAX_CLASSROOM_ALARM_STAGED_TRANSACTION_BYTES,
   acknowledgeBlockedClassroomAlarmJobs,
   activateClassroomAlarmTransaction,
+  applyClassroomAlarmCancellationAuthority,
   cancelClassroomAlarmIdentities,
   cancelClassroomAlarmIdentitiesWithReceipt,
+  cancelExpectedClassroomAlarmGenerationsWithReceipt,
+  cancelExpectedClassroomAlarmJobsWithReceipt,
+  cancelExactClassroomAlarmJobsWithReceipt,
   cancelClassroomAlarmIdentity,
   claimAndMarkDueClassroomAlarmJobs,
   createClassroomAlarmJob,
@@ -42,6 +46,7 @@ import {
   pruneClassroomAlarmDeliveryTombstones,
   readClassroomAlarmRegistry,
   tryReadClassroomAlarmRegistry,
+  classroomAlarmBrowserStorageAvailability,
   recoverClassroomAlarmJob,
   releaseClassroomAlarmJob,
   releaseClassroomAlarmJobs,
@@ -69,6 +74,7 @@ import {
   type ClassroomAlarmCancellationTombstoneV1,
   type ClassroomAlarmDeliveryTombstoneV1,
   type ClassroomAlarmJobV1,
+  type ClassroomAlarmStorage,
   type ClassroomAlarmStagedTransactionV1,
 } from "./alarms";
 import { MAX_ACTIVE_ALARM_JOBS } from "./constants";
@@ -153,6 +159,17 @@ function switchableAudioContext() {
 }
 
 describe("classroom alarm registry", () => {
+  it("distinguishes missing browser storage from a storage read interruption", () => {
+    expect(classroomAlarmBrowserStorageAvailability(null)).toBe("not-browser");
+    expect(classroomAlarmBrowserStorageAvailability({})).toBe("unavailable");
+    expect(classroomAlarmBrowserStorageAvailability({ localStorage: mapStorage() })).toBe("available");
+    expect(classroomAlarmBrowserStorageAvailability({
+      get localStorage(): ClassroomAlarmStorage {
+        throw new DOMException("Storage is disabled", "SecurityError");
+      },
+    })).toBe("unavailable");
+  });
+
   it("distinguishes unreadable alarm storage from a missing or malformed registry", () => {
     const storage = mapStorage();
     expect(tryReadClassroomAlarmRegistry(storage)).toEqual(createEmptyClassroomAlarmRegistry());
@@ -857,6 +874,426 @@ describe("classroom alarm registry", () => {
       cancelledAt + 1,
     )).toBe(true);
   });
+
+  it("refuses to cancel a newer generation through a stale exact receipt", async () => {
+    const observed = job({ id: "exact-owner:timer", ownerId: "exact-owner" });
+    const newer = {
+      ...observed,
+      createdAtMs: START + 1,
+      deadlineMs: START + 120_000,
+    };
+    const storage = mapStorage(JSON.stringify({ version: 1, revision: 0, jobs: [newer] }));
+    const before = readClassroomAlarmRegistry(storage);
+
+    const stale = await cancelExactClassroomAlarmJobsWithReceipt(
+      [observed],
+      START + 2,
+      storage,
+    );
+
+    expect(stale.status).toBe("rolled-back");
+    expect(stale.receipt).toBeNull();
+    expect(stale.registry).toEqual(before);
+    expect(readClassroomAlarmRegistry(storage)).toEqual(before);
+    expect(stale.registry.cancellationTombstones).toEqual([]);
+  });
+
+  it("cancels and receipts only the requested exact pending generations", async () => {
+    const requested = job({ id: "exact-owner:timer", ownerId: "exact-owner" });
+    const unrelated = job({ id: "other-owner:timer", ownerId: "other-owner" });
+    const storage = mapStorage(JSON.stringify({
+      version: 1,
+      revision: 0,
+      jobs: [requested, unrelated],
+    }));
+
+    const cancelled = await cancelExactClassroomAlarmJobsWithReceipt(
+      [requested],
+      START + 1,
+      storage,
+    );
+
+    expect(cancelled.status).toBe("persisted");
+    expect(cancelled.receipt?.cancelledJobs).toEqual([requested]);
+    expect(cancelled.registry.jobs).toEqual([unrelated]);
+    expect(cancelled.registry.cancellationTombstones).toHaveLength(1);
+  });
+
+  it("atomically rejects an expected-idle identity when another tab started it", async () => {
+    const exact = job({ id: "exact-owner:timer", ownerId: "exact-owner" });
+    const remotelyStarted = job({ id: "idle-owner:timer", ownerId: "idle-owner" });
+    const idleIdentity = {
+      sourceProjectId: remotelyStarted.sourceProjectId,
+      ownerId: remotelyStarted.ownerId,
+      target: remotelyStarted.target,
+    } as const;
+    const storage = mapStorage(JSON.stringify({
+      version: 1,
+      revision: 0,
+      jobs: [exact, remotelyStarted],
+    }));
+    const before = readClassroomAlarmRegistry(storage);
+
+    const cancelled = await cancelExpectedClassroomAlarmJobsWithReceipt(
+      [exact],
+      [idleIdentity],
+      START + 1,
+      storage,
+    );
+
+    expect(cancelled.status).toBe("rolled-back");
+    expect(cancelled.receipt).toBeNull();
+    expect(readClassroomAlarmRegistry(storage)).toEqual(before);
+    expect(cancelled.registry.cancellationTombstones).toEqual([]);
+  });
+
+  it("fences a verified idle identity without inventing a cancelled job", async () => {
+    const identity = {
+      sourceProjectId: "project-one",
+      ownerId: "idle-owner",
+      target: "timer",
+    } as const;
+    const storage = mapStorage();
+
+    const cancelled = await cancelExpectedClassroomAlarmJobsWithReceipt(
+      [],
+      [identity],
+      START + 1,
+      storage,
+    );
+
+    expect(cancelled.status).toBe("persisted");
+    expect(cancelled.receipt).toMatchObject({ identities: [identity], cancelledJobs: [] });
+    expect(cancelled.registry.jobs).toEqual([]);
+    expect(cancelled.registry.cancellationTombstones).toEqual([
+      expect.objectContaining({ ...identity, cancelledGeneration: null, receiptJob: null }),
+    ]);
+  });
+
+  it("cancels the exact pending repeat retained by a completed timer", async () => {
+    const repeating = {
+      ...job({
+        id: "completed-repeat:timer",
+        ownerId: "completed-repeat",
+        repeat: true,
+        deadlineMs: START,
+      }),
+      soundWindowStartedAtMs: START,
+      lastSoundAtMs: START,
+      soundCount: 1,
+    };
+    const storage = mapStorage(JSON.stringify({ version: 1, revision: 0, jobs: [repeating] }));
+
+    const cancelled = await cancelExpectedClassroomAlarmGenerationsWithReceipt(
+      [],
+      [{
+        ...identityFor(repeating),
+        createdAtMs: repeating.createdAtMs,
+        deadlineMs: repeating.deadlineMs,
+      }],
+      [],
+      START + 1,
+      storage,
+    );
+
+    expect(cancelled.status).toBe("persisted");
+    expect(cancelled.receipt?.cancelledJobs).toEqual([repeating]);
+    expect(readClassroomAlarmRegistry(storage).jobs).toEqual([]);
+  });
+
+  it.each(["blocked", "delivering"] as const)(
+    "cancels only the completed %s generation while retaining its in-flight replay state",
+    async (deliveryState) => {
+      const completed = {
+        ...job({
+          id: `completed-${deliveryState}:timer`,
+          ownerId: `completed-${deliveryState}`,
+          repeat: true,
+          deadlineMs: START,
+        }),
+        deliveryState,
+        deliveryStateAtMs: START,
+        ...(deliveryState === "blocked" ? { blockedAttempts: 1 } : {}),
+      };
+      const storage = mapStorage(JSON.stringify({ version: 1, revision: 0, jobs: [completed] }));
+
+      const cancelled = await cancelExpectedClassroomAlarmGenerationsWithReceipt(
+        [],
+        [{
+          ...identityFor(completed),
+          createdAtMs: completed.createdAtMs,
+          deadlineMs: completed.deadlineMs,
+        }],
+        [],
+        START + 1,
+        storage,
+      );
+
+      expect(cancelled.status).toBe("persisted");
+      expect(cancelled.receipt).toMatchObject({
+        identities: [identityFor(completed)],
+        cancelledJobs: [],
+      });
+      expect(readClassroomAlarmRegistry(storage).jobs).toEqual([completed]);
+      expect(readClassroomAlarmRegistry(storage).cancellationTombstones).toEqual([
+        expect.objectContaining({
+          ...identityFor(completed),
+          cancelledGeneration: {
+            jobId: completed.id,
+            createdAtMs: completed.createdAtMs,
+            deadlineMs: completed.deadlineMs,
+          },
+          receiptJob: null,
+        }),
+      ]);
+    },
+  );
+
+  it("rejects a newer remote Start in place of a completed generation", async () => {
+    const completed = job({
+      id: "completed-stale:timer",
+      ownerId: "completed-stale",
+      deadlineMs: START,
+    });
+    const newer = {
+      ...completed,
+      createdAtMs: START + 1,
+      deadlineMs: START + 60_000,
+    };
+    const storage = mapStorage(JSON.stringify({ version: 1, revision: 0, jobs: [newer] }));
+    const before = readClassroomAlarmRegistry(storage);
+
+    const cancelled = await cancelExpectedClassroomAlarmGenerationsWithReceipt(
+      [],
+      [{
+        ...identityFor(completed),
+        createdAtMs: completed.createdAtMs,
+        deadlineMs: completed.deadlineMs,
+      }],
+      [],
+      START + 2,
+      storage,
+    );
+
+    expect(cancelled.status).toBe("rolled-back");
+    expect(cancelled.receipt).toBeNull();
+    expect(readClassroomAlarmRegistry(storage)).toEqual(before);
+  });
+
+  it.each(["pending", "delivering", "blocked"] as const)(
+    "rejects a newer %s Start that shares the completed generation's deadline",
+    async (deliveryState) => {
+      const deadlineMs = START + 60_000;
+      const completed = job({
+        id: "same-deadline:timer",
+        ownerId: "same-deadline",
+        createdAtMs: START,
+        deadlineMs,
+      });
+      // A later Start with a shorter duration lands on the identical deadline.
+      const newer = {
+        ...job({
+          id: completed.id,
+          ownerId: completed.ownerId,
+          createdAtMs: START + 30_000,
+          deadlineMs,
+        }),
+        ...(deliveryState === "pending" ? {} : {
+          deliveryState,
+          deliveryStateAtMs: deadlineMs,
+          ...(deliveryState === "blocked" ? { blockedAttempts: 1 } : {}),
+        }),
+      };
+      const storage = mapStorage(JSON.stringify({ version: 1, revision: 0, jobs: [newer] }));
+      const before = readClassroomAlarmRegistry(storage);
+
+      const cancelled = await cancelExpectedClassroomAlarmGenerationsWithReceipt(
+        [],
+        [{
+          ...identityFor(completed),
+          createdAtMs: completed.createdAtMs,
+          deadlineMs: completed.deadlineMs,
+        }],
+        [],
+        deadlineMs + 1,
+        storage,
+      );
+
+      expect(cancelled.status).toBe("rolled-back");
+      expect(cancelled.receipt).toBeNull();
+      expect(readClassroomAlarmRegistry(storage)).toEqual(before);
+      expect(readClassroomAlarmRegistry(storage).cancellationTombstones).toEqual([]);
+    },
+  );
+
+  it("requires the exact completed generation, not just its deadline", async () => {
+    const completed = job({ id: "deadline-only:timer", ownerId: "deadline-only" });
+    const storage = mapStorage(JSON.stringify({ version: 1, revision: 0, jobs: [completed] }));
+    const before = readClassroomAlarmRegistry(storage);
+
+    await expect(cancelExpectedClassroomAlarmGenerationsWithReceipt(
+      [],
+      [{ ...identityFor(completed), deadlineMs: completed.deadlineMs } as never],
+      [],
+      completed.deadlineMs + 1,
+      storage,
+    )).rejects.toThrow(TypeError);
+    await expect(cancelExpectedClassroomAlarmGenerationsWithReceipt(
+      [],
+      [{
+        ...identityFor(completed),
+        createdAtMs: completed.deadlineMs + 1,
+        deadlineMs: completed.deadlineMs,
+      }],
+      [],
+      completed.deadlineMs + 2,
+      storage,
+    )).rejects.toThrow(TypeError);
+    expect(readClassroomAlarmRegistry(storage)).toEqual(before);
+  });
+
+  it.each(["blocked", "delivering"] as const)(
+    "accepts Reset then Delete for the exact already-cancelled %s generation and keeps replay",
+    async (deliveryState) => {
+      const completed = {
+        ...job({
+          id: `reset-delete-${deliveryState}:timer`,
+          ownerId: `reset-delete-${deliveryState}`,
+          repeat: true,
+          deadlineMs: START,
+        }),
+        deliveryState,
+        deliveryStateAtMs: START,
+        ...(deliveryState === "blocked" ? { blockedAttempts: 1 } : {}),
+      };
+      const identity = identityFor(completed);
+      const storage = mapStorage(JSON.stringify({ version: 1, revision: 0, jobs: [completed] }));
+      const exactGeneration = {
+        jobId: completed.id,
+        createdAtMs: completed.createdAtMs,
+        deadlineMs: completed.deadlineMs,
+      };
+
+      // Reset: the completed runtime cancels its exact generation.
+      const reset = await cancelExpectedClassroomAlarmGenerationsWithReceipt(
+        [],
+        [{ ...identity, createdAtMs: completed.createdAtMs, deadlineMs: completed.deadlineMs }],
+        [],
+        START + 1,
+        storage,
+      );
+      expect(reset.status).toBe("persisted");
+      expect(readClassroomAlarmRegistry(storage).jobs).toEqual([completed]);
+
+      // Delete: the reset runtime is idle, so the identity is sent as absent.
+      const deleted = await cancelExpectedClassroomAlarmGenerationsWithReceipt(
+        [],
+        [],
+        [identity],
+        START + 2,
+        storage,
+      );
+      expect(deleted.status).toBe("persisted");
+      expect(deleted.receipt).toMatchObject({ identities: [identity], cancelledJobs: [] });
+      const afterDelete = readClassroomAlarmRegistry(storage);
+      expect(afterDelete.jobs).toEqual([completed]);
+      expect(afterDelete.cancellationTombstones).toEqual([
+        expect.objectContaining({
+          ...identity,
+          cancelledAtMs: START + 2,
+          cancelledGeneration: exactGeneration,
+          restoredAtMs: null,
+          receiptId: deleted.receipt?.receiptId,
+          receiptJob: null,
+        }),
+      ]);
+
+      // A repeated Delete (e.g. retried after Undo) stays idempotent.
+      const repeated = await cancelExpectedClassroomAlarmGenerationsWithReceipt(
+        [],
+        [],
+        [identity],
+        START + 3,
+        storage,
+      );
+      expect(repeated.status).toBe("persisted");
+      expect(readClassroomAlarmRegistry(storage).jobs).toEqual([completed]);
+      expect(readClassroomAlarmRegistry(storage).cancellationTombstones).toEqual([
+        expect.objectContaining({ cancelledGeneration: exactGeneration, receiptJob: null }),
+      ]);
+
+      if (deliveryState === "blocked") {
+        // Blocked replay survives both cancellations and still settles once.
+        const replayed: ClassroomAlarmJobV1[] = [];
+        const replay = await replayBlockedClassroomAlarmJobs("tab-one", START + 4, (jobs) => {
+          replayed.push(...jobs);
+          return "acknowledged";
+        }, { storage, locks: availableLocks() as never });
+        expect(replay.deliveryResult).toBe("acknowledged");
+        expect(replayed).toEqual([expect.objectContaining({ id: completed.id })]);
+        expect(readClassroomAlarmRegistry(storage).jobs).toEqual([]);
+      }
+    },
+  );
+
+  it.each([
+    ["pending", {}],
+    ["blocked", { deliveryState: "blocked", blockedAttempts: 1 }],
+  ] as const)(
+    "rejects Delete after Reset when a newer %s Start occupies the identity",
+    async (_label, state) => {
+      const completed = {
+        ...job({ id: "reset-newer:timer", ownerId: "reset-newer", deadlineMs: START }),
+        deliveryState: "blocked" as const,
+        deliveryStateAtMs: START,
+        blockedAttempts: 1,
+      };
+      const identity = identityFor(completed);
+      const storage = mapStorage(JSON.stringify({ version: 1, revision: 0, jobs: [completed] }));
+      const reset = await cancelExpectedClassroomAlarmGenerationsWithReceipt(
+        [],
+        [{ ...identity, createdAtMs: completed.createdAtMs, deadlineMs: completed.deadlineMs }],
+        [],
+        START + 1,
+        storage,
+      );
+      expect(reset.status).toBe("persisted");
+      const afterReset = readClassroomAlarmRegistry(storage);
+      const newerStart = nextClassroomAlarmGenerationStartMs(afterReset, identity, START + 1);
+      expect(newerStart).toBe(START + 2);
+      const newerDeadline = newerStart + 1_000;
+      const newer = {
+        ...job({
+          id: completed.id,
+          ownerId: completed.ownerId,
+          createdAtMs: newerStart,
+          deadlineMs: newerDeadline,
+        }),
+        ...("deliveryState" in state
+          ? { ...state, deliveryStateAtMs: newerDeadline }
+          : {}),
+      };
+      storage.values.set(CLASSROOM_ALARM_REGISTRY_STORAGE_KEY, JSON.stringify({
+        ...afterReset,
+        revision: afterReset.revision + 1,
+        jobs: [newer],
+      }));
+      const before = readClassroomAlarmRegistry(storage);
+      expect(before.jobs).toEqual([newer]);
+
+      const deleted = await cancelExpectedClassroomAlarmGenerationsWithReceipt(
+        [],
+        [],
+        [identity],
+        newerDeadline + 1,
+        storage,
+      );
+
+      expect(deleted.status).toBe("rolled-back");
+      expect(deleted.receipt).toBeNull();
+      expect(readClassroomAlarmRegistry(storage)).toEqual(before);
+    },
+  );
 
   it("retains a cancellation fence across a later Start and completed delivery", async () => {
     const first = job({ id: "widget-one:timer" });
@@ -1703,22 +2140,313 @@ describe("classroom alarm registry", () => {
     expect(rejected.error).toBeInstanceOf(RangeError);
   });
 
-  it("allows an explicit add-minute to replace an authorized restored job", async () => {
-    const original = job({ id: "widget-one:timer" });
-    const storage = mapStorage(JSON.stringify({ version: 1, revision: 0, jobs: [original] }));
-    await cancelClassroomAlarmIdentity(identityFor(original), START + 1, storage);
-    await restoreCancelledClassroomAlarmJob(original, START + 2, storage);
-    const adjusted = job({
-      id: original.id,
-      createdAtMs: original.createdAtMs,
-      deadlineMs: original.deadlineMs + 60_000,
+  describe("exact Undo successor authority", () => {
+    const timer = job({ id: "widget-one:timer" });
+    const phase = job({ id: "widget-one:pomodoro", widgetKind: "pomodoro", target: "pomodoro" });
+    const nextPhase = {
+      ...phase, createdAtMs: phase.deadlineMs, deadlineMs: phase.deadlineMs + 60_000,
+    };
+
+    async function undo(original: ClassroomAlarmJobV1, cancelledAtMs: number) {
+      const storage = mapStorage();
+      await startClassroomAlarmJob(original, START, storage);
+      const cancelled = await cancelClassroomAlarmIdentitiesWithReceipt(
+        [identityFor(original)], cancelledAtMs, storage,
+      );
+      if (!cancelled.receipt) throw new Error("Missing cancellation receipt");
+      const now = cancelledAtMs + 1;
+      const staged = await stageCancelledClassroomAlarmReceipt(cancelled.receipt, now, storage);
+      if (!staged.receipt) throw new Error("Missing Undo stage");
+      expect((await activateClassroomAlarmTransaction(staged.receipt, now, storage)).status)
+        .toBe("persisted");
+      const alert = vi.fn(async (_jobs: readonly ClassroomAlarmJobV1[]) => "acknowledged" as const);
+      const tick = (time: number) => claimAndMarkDueClassroomAlarmJobs("tab", time, alert, {
+        storage, locks: availableLocks() as never,
+      });
+      return { storage, now, receipt: cancelled.receipt, alert, tick };
+    }
+
+    function expectAuthorized(storage: ReturnType<typeof mapStorage>, successor: ClassroomAlarmJobV1, now: number) {
+      const registry = readClassroomAlarmRegistry(storage);
+      expect(registry.cancellationTombstones).toEqual([expect.objectContaining({
+        cancelledAtMs: now - 1, restoredAtMs: now, receiptId: null, receiptJob: null,
+        cancelledGeneration: {
+          jobId: successor.id, createdAtMs: successor.createdAtMs, deadlineMs: successor.deadlineMs,
+        },
+      })]);
+      expect(isClassroomAlarmJobCancelled(registry, successor, now)).toBe(true);
+      expect(applyClassroomAlarmCancellationAuthority(
+        registry.jobs, registry.cancellationTombstones, now,
+      )).toEqual([successor]);
+      expect(recoverClassroomAlarmJob({ ...registry, jobs: [] }, successor, now)).toEqual([]);
+    }
+
+    it("extends a restored timer twice and sounds only once at its final deadline", async () => {
+      const { storage, now, tick, alert } = await undo(timer, START + 1_000);
+      const adjusted = { ...timer, deadlineMs: timer.deadlineMs + 60_000 };
+      const final = { ...adjusted, deadlineMs: adjusted.deadlineMs + 60_000 };
+      for (const [previous, replacement] of [[timer, adjusted], [adjusted, final]]) {
+        expect((await startClassroomAlarmJob(replacement, now, storage)).status).toBe("rolled-back");
+        expect((await extendPendingClassroomAlarm(previous, replacement, now, () => vi.fn(), storage))
+          .status).toBe("persisted");
+        expectAuthorized(storage, replacement, now);
+      }
+      await tick(timer.deadlineMs);
+      await tick(adjusted.deadlineMs);
+      expect(alert).not.toHaveBeenCalled();
+      await tick(final.deadlineMs);
+      await tick(final.deadlineMs + 1);
+      expect(alert).toHaveBeenCalledOnce();
+      expect(readClassroomAlarmRegistry(storage).jobs).toEqual([]);
     });
-    const replaced = await startClassroomAlarmJob(adjusted, START + 3, storage);
-    expect(replaced.status).toBe("persisted");
-    expect(replaced.registry.jobs).toEqual([adjusted]);
-    expect(replaced.registry.cancellationTombstones[0]).toMatchObject({
-      cancelledAtMs: START + 1,
-      restoredAtMs: null,
+
+    it("rejects stale extensions, recovery and the prior Undo after re-cancellation", async () => {
+      const { storage, now, receipt } = await undo(timer, START + 1_000);
+      const adjusted = { ...timer, deadlineMs: timer.deadlineMs + 60_000 };
+      await extendPendingClassroomAlarm(timer, adjusted, now, () => vi.fn(), storage);
+      const cancelled = await cancelClassroomAlarmIdentity(identityFor(timer), now + 1, storage);
+      expect(cancelled.registry.cancellationTombstones[0].cancelledGeneration?.deadlineMs)
+        .toBe(adjusted.deadlineMs);
+      expect((await extendPendingClassroomAlarm(adjusted, {
+        ...adjusted, deadlineMs: adjusted.deadlineMs + 60_000,
+      }, now + 2, () => vi.fn(), storage)).status).toBe("rolled-back");
+      expect((await stageRecoveredClassroomAlarmJobs([adjusted], now + 2, storage)).status)
+        .toBe("rolled-back");
+      expect((await stageCancelledClassroomAlarmReceipt(receipt, now + 2, storage)).status)
+        .toBe("rolled-back");
+      expect(readClassroomAlarmRegistry(storage)).toEqual(cancelled.registry);
+    });
+
+    it.each([0, 1_000])("transfers delivered authority at deadline + %i ms", async (delay) => {
+      const { storage, now, tick, alert } = await undo(phase, phase.deadlineMs + delay);
+      await tick(now);
+      expect(alert).toHaveBeenCalledOnce();
+      expect(readClassroomAlarmRegistry(storage).jobs).toEqual([]);
+      const stage = await stageSchedulerClassroomAlarmJobs([nextPhase], now, storage);
+      if (!stage.receipt) throw new Error("Missing scheduler stage");
+      for (let retry = 0; retry < 2; retry++) {
+        expect((await activateClassroomAlarmTransaction(stage.receipt, now, storage)).status)
+          .toBe("persisted");
+        expectAuthorized(storage, nextPhase, now);
+      }
+      await tick(nextPhase.deadlineMs);
+      await tick(nextPhase.deadlineMs + 1);
+      expect(alert).toHaveBeenCalledTimes(2);
+    });
+
+    async function expectSchedulerRejected(
+      storage: ReturnType<typeof mapStorage>, now: number,
+      successor: ClassroomAlarmJobV1, previous: ClassroomAlarmJobV1[],
+    ) {
+      const before = storage.getItem(CLASSROOM_ALARM_REGISTRY_STORAGE_KEY);
+      const result = await stageSchedulerClassroomAlarmJobs([successor], now, storage, previous);
+      expect(result.status).toBe("rolled-back");
+      expect(result.receipt).toBeNull();
+      expect(storage.getItem(CLASSROOM_ALARM_REGISTRY_STORAGE_KEY)).toBe(before);
+    }
+
+    it("preserves a same-generation +1 extension against a stale scheduler without a fence", async () => {
+      const storage = mapStorage();
+      const previous = { ...phase, deadlineMs: START + 30_000 };
+      const winner = { ...previous, deadlineMs: START + 90_000 };
+      await startClassroomAlarmJob(previous, START, storage);
+      expect((await extendPendingClassroomAlarm(
+        previous, winner, START + 1, () => vi.fn(), storage,
+      )).status).toBe("persisted");
+      const stale = { ...phase, createdAtMs: previous.deadlineMs, deadlineMs: START + 50_000 };
+      await expectSchedulerRejected(storage, previous.deadlineMs, stale, [previous]);
+      expect(readClassroomAlarmRegistry(storage).jobs).toEqual([winner]);
+    });
+
+    it.each(["pending", "delivered"] as const)(
+      "accepts an exact ordinary %s predecessor across multiple phases", async (state) => {
+        const storage = mapStorage();
+        await startClassroomAlarmJob(phase, START, storage);
+        const now = nextPhase.deadlineMs;
+        if (state === "delivered") {
+          await claimAndMarkDueClassroomAlarmJobs("tab", now, () => "acknowledged", {
+            storage, locks: availableLocks() as never,
+          });
+          expect(readClassroomAlarmRegistry(storage).jobs).toEqual([]);
+        }
+        const final = { ...phase, createdAtMs: now, deadlineMs: now + 30_000 };
+        await expectSchedulerRejected(storage, now, final, []);
+        await expectSchedulerRejected(storage, now, final, [{ ...phase, createdAtMs: START + 1 }]);
+        const stage = await stageSchedulerClassroomAlarmJobs([final], now, storage, [phase]);
+        if (!stage.receipt) throw new Error("Missing ordinary scheduler stage");
+        expect((await activateClassroomAlarmTransaction(stage.receipt, now, storage)).registry.jobs)
+          .toEqual([final]);
+      },
+    );
+
+    it("rejects a partial predecessor batch and a competing ordinary Start atomically", async () => {
+      const storage = mapStorage();
+      const other = { ...phase, id: "second:pomodoro", ownerId: "second" };
+      const nextOther = { ...nextPhase, id: other.id, ownerId: other.ownerId };
+      await startClassroomAlarmJob(phase, START, storage);
+      await startClassroomAlarmJob(other, START, storage);
+      const now = phase.deadlineMs;
+      const before = storage.getItem(CLASSROOM_ALARM_REGISTRY_STORAGE_KEY);
+      const partial = await stageSchedulerClassroomAlarmJobs([nextPhase, nextOther], now, storage, [phase]);
+      expect(partial.status).toBe("rolled-back");
+      expect(partial.receipt).toBeNull();
+      expect(storage.getItem(CLASSROOM_ALARM_REGISTRY_STORAGE_KEY)).toBe(before);
+      const winner = { ...phase, createdAtMs: START + 1 };
+      expect((await startClassroomAlarmJob(winner, START + 1, storage)).status).toBe("persisted");
+      await expectSchedulerRejected(storage, now, nextPhase, [phase]);
+    });
+
+    const repeating = { ...phase, repeat: true };
+    const successor = { ...nextPhase, repeat: true };
+
+    it.each([0, 1_000])("transfers an acknowledged repeat restored at deadline + %i ms", async (delay) => {
+      const { storage, now, tick, alert } = await undo(repeating, phase.deadlineMs + delay);
+      await tick(now);
+      expect(readClassroomAlarmRegistry(storage).jobs[0].soundCount).toBe(1);
+      const stage = await stageSchedulerClassroomAlarmJobs([successor], now, storage, [repeating]);
+      if (!stage.receipt) throw new Error("Missing repeating scheduler stage");
+      expect((await activateClassroomAlarmTransaction(stage.receipt, now, storage)).status)
+        .toBe("persisted");
+      expectAuthorized(storage, successor, now);
+      await tick(now + 10_000);
+      expect(alert).toHaveBeenCalledOnce();
+      await tick(successor.deadlineMs);
+      await tick(successor.deadlineMs + 1);
+      expect(alert).toHaveBeenCalledTimes(2);
+      expect(alert.mock.calls[1][0]).toEqual([expect.objectContaining({
+        deadlineMs: successor.deadlineMs,
+      })]);
+    });
+
+    it("accepts a repeat acknowledged at the deadline after an earlier Undo", async () => {
+      const { storage, tick, alert } = await undo(repeating, START + 1);
+      const now = repeating.deadlineMs;
+      await tick(now);
+      const stage = await stageSchedulerClassroomAlarmJobs([successor], now, storage, [repeating]);
+      if (!stage.receipt) throw new Error("Missing post-cutoff stage");
+      const result = await activateClassroomAlarmTransaction(stage.receipt, now, storage);
+      expect(result.registry.jobs).toEqual([successor]);
+      expect(result.registry.cancellationTombstones[0].restoredAtMs).toBeNull();
+      await tick(successor.deadlineMs);
+      await tick(successor.deadlineMs + 1);
+      expect(alert).toHaveBeenCalledTimes(2);
+    });
+
+    it("rolls back an acknowledged repeat with its delivery and Undo preimage", async () => {
+      const { storage, now, tick } = await undo(repeating, phase.deadlineMs);
+      await tick(now);
+      await tick(now + 10_000);
+      const before = readClassroomAlarmRegistry(storage);
+      expect(before.jobs[0].soundCount).toBe(2);
+      const stage = await stageSchedulerClassroomAlarmJobs([successor], now + 10_000, storage, [repeating]);
+      if (!stage.receipt) throw new Error("Missing repeat rollback stage");
+      const rollback = await rollbackClassroomAlarmTransaction(stage.receipt, now + 10_000, storage);
+      expect(rollback.status).toBe("persisted");
+      expect(readClassroomAlarmRegistry(storage)).toEqual({ ...before, revision: rollback.registry.revision });
+    });
+
+    it.each(["settings", "count", "missing delivery", "pre-Undo", "unacknowledged",
+      "blocked", "delivering", "cancel", "start", "multiple", "competing delivery"] as const)(
+      "rejects changed repeating predecessor evidence after %s without writing", async (change) => {
+        const { storage, now, tick } = await undo(repeating, phase.deadlineMs + 1_000);
+        await tick(now);
+        const registry = readClassroomAlarmRegistry(storage);
+        const [active] = registry.jobs;
+        const [delivery] = registry.deliveredTombstones;
+        if (change === "cancel") await cancelClassroomAlarmIdentity(identityFor(phase), now, storage);
+        else if (change === "start") {
+          expect((await startClassroomAlarmJob({
+            ...repeating, createdAtMs: now, deadlineMs: now + 30_000,
+          }, now, storage)).status).toBe("persisted");
+        } else {
+          if (change === "settings") active.label = "Changed";
+          if (change === "count") active.soundCount++;
+          if (change === "missing delivery") registry.deliveredTombstones = [];
+          if (change === "pre-Undo") delivery.deliveredAtMs = now - 1;
+          if (change === "unacknowledged") registry.jobs = [repeating];
+          if (change === "multiple") registry.jobs.push({ ...active, id: "other" });
+          if (change === "competing delivery") registry.deliveredTombstones.push({
+            ...delivery, createdAtMs: START + 1, deadlineMs: phase.deadlineMs + 1,
+          });
+          if (change === "blocked" || change === "delivering") {
+            active.deliveryState = change;
+            active.deliveryStateAtMs = now;
+            active.blockedAttempts = change === "blocked" ? 1 : 0;
+          }
+          storage.setItem(CLASSROOM_ALARM_REGISTRY_STORAGE_KEY, JSON.stringify(registry));
+        }
+        await expectSchedulerRejected(storage, now, successor, [repeating]);
+      },
+    );
+
+    it("rolls a pending phase back with its complete restored preimage", async () => {
+      const { storage, now } = await undo(phase, phase.deadlineMs);
+      const before = readClassroomAlarmRegistry(storage);
+      const stage = await stageSchedulerClassroomAlarmJobs([nextPhase], now, storage);
+      if (!stage.receipt) throw new Error("Missing scheduler stage");
+      expect(stage.registry.cancellationTombstones[0].cancelledGeneration?.deadlineMs)
+        .toBe(nextPhase.deadlineMs);
+      const rollback = await rollbackClassroomAlarmTransaction(stage.receipt, now, storage);
+      expect(rollback.status).toBe("persisted");
+      expect(readClassroomAlarmRegistry(storage)).toEqual({ ...before, revision: rollback.registry.revision });
+    });
+
+    it.each(["cancel", "start", "missing", "blocked", "delivering"] as const)(
+      "leaves changed scheduler authority untouched after %s", async (change) => {
+        const { storage, now } = await undo(phase, phase.deadlineMs);
+        if (change === "cancel") await cancelClassroomAlarmIdentity(identityFor(phase), now, storage);
+        else if (change === "start") await startClassroomAlarmJob({
+          ...phase, createdAtMs: now, deadlineMs: now + 30_000,
+        }, now, storage);
+        else await mutateClassroomAlarmRegistry(() => change === "missing" ? [] : [{
+          ...phase, deliveryState: change, deliveryStateAtMs: now,
+          blockedAttempts: change === "blocked" ? 1 : 0,
+        }], storage);
+        const before = readClassroomAlarmRegistry(storage);
+        expect((await stageSchedulerClassroomAlarmJobs([nextPhase], now, storage, [phase])).status)
+          .toBe("rolled-back");
+        expect(readClassroomAlarmRegistry(storage)).toEqual(before);
+      },
+    );
+
+    it("does not transfer authority from an expired pending predecessor", async () => {
+      const { storage } = await undo(phase, phase.deadlineMs);
+      const before = readClassroomAlarmRegistry(storage);
+      const expired = phase.deadlineMs + CLASSROOM_ALARM_CATCHUP_WINDOW_MS + 1;
+      expect((await stageSchedulerClassroomAlarmJobs([nextPhase], expired, storage)).status)
+        .toBe("rolled-back");
+      expect(readClassroomAlarmRegistry(storage)).toEqual(before);
+    });
+
+    it.each(["before Undo", "competing generation"])(
+      "rejects delivered predecessor evidence with a %s record", async (change) => {
+        const { storage, now, tick } = await undo(phase, phase.deadlineMs + 1_000);
+        await tick(now);
+        const before = readClassroomAlarmRegistry(storage);
+        const [delivery] = before.deliveredTombstones;
+        if (change === "before Undo") delivery.deliveredAtMs = now - 1;
+        else before.deliveredTombstones.push({
+          ...delivery, createdAtMs: phase.createdAtMs + 1, deadlineMs: phase.deadlineMs + 1,
+        });
+        storage.setItem(CLASSROOM_ALARM_REGISTRY_STORAGE_KEY, JSON.stringify(before));
+        expect((await stageSchedulerClassroomAlarmJobs([nextPhase], now, storage)).status)
+          .toBe("rolled-back");
+        expect(readClassroomAlarmRegistry(storage)).toEqual(before);
+      },
+    );
+
+    it("requires the exact original phase for a wake-up spanning multiple phases", async () => {
+      const { storage, now, tick } = await undo(phase, nextPhase.deadlineMs + 1);
+      await tick(now);
+      const final = { ...phase, createdAtMs: nextPhase.deadlineMs, deadlineMs: now + 30_000 };
+      for (const previous of [undefined, [{ ...phase, deadlineMs: phase.deadlineMs - 1 }]]) {
+        expect((await stageSchedulerClassroomAlarmJobs([final], now, storage, previous)).status)
+          .toBe("rolled-back");
+      }
+      const stage = await stageSchedulerClassroomAlarmJobs([final], now, storage, [phase]);
+      if (!stage.receipt) throw new Error("Missing catch-up stage");
+      await activateClassroomAlarmTransaction(stage.receipt, now, storage);
+      expectAuthorized(storage, final, now);
     });
   });
 
@@ -1814,6 +2542,72 @@ describe("classroom alarm registry", () => {
     );
     expect(afterActivation.jobs).toHaveLength(1);
     expect(callback).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["the locked registry read", 1],
+    ["the compare-and-swap registry read", 2],
+    ["the post-write verification read", 3],
+  ] as const)("reports unavailable authority when %s fails", async (_label, failedRead) => {
+    const initial = JSON.stringify(createEmptyClassroomAlarmRegistry());
+    const backing = mapStorage(initial);
+    let reads = 0;
+    const storage = {
+      ...backing,
+      getItem: (key: string) => {
+        reads += 1;
+        if (reads === failedRead) throw new Error("temporary registry read failure");
+        return backing.getItem(key);
+      },
+    };
+
+    const staged = await stageRecoveredClassroomAlarmJobs(
+      [job({ id: "read-failure:timer", ownerId: "read-failure" })],
+      START + 1,
+      storage,
+    );
+
+    expect(staged).toMatchObject({
+      status: "rolled-back",
+      readUnavailable: true,
+      receipt: null,
+    });
+    expect(backing.values.get(CLASSROOM_ALARM_REGISTRY_STORAGE_KEY)).toBe(initial);
+  });
+
+  it("treats activation of an already-pending exact receipt as idempotent success", async () => {
+    const pending = job({ deadlineMs: START + 60_000, createdAtMs: START });
+    const storage = mapStorage();
+    const staged = await stageTrustedClassroomAlarmJobs([pending], START + 1, storage);
+    if (!staged.receipt) throw new Error("Staged receipt is missing.");
+    const first = await activateClassroomAlarmTransaction(staged.receipt, START + 2, storage);
+    expect(first.status).toBe("persisted");
+    const beforeRetry = readClassroomAlarmRegistry(storage);
+    const write = vi.spyOn(storage, "setItem");
+
+    const retry = await activateClassroomAlarmTransaction(staged.receipt, START + 3, storage);
+
+    expect(retry.status).toBe("persisted");
+    expect(retry.registry).toEqual(beforeRetry);
+    expect(readClassroomAlarmRegistry(storage)).toEqual(beforeRetry);
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it("does not treat a changed pending generation as an activated stale receipt", async () => {
+    const original = job({ deadlineMs: START + 60_000, createdAtMs: START });
+    const storage = mapStorage();
+    const staged = await stageTrustedClassroomAlarmJobs([original], START + 1, storage);
+    if (!staged.receipt) throw new Error("Staged receipt is missing.");
+    await activateClassroomAlarmTransaction(staged.receipt, START + 2, storage);
+    const newer = { ...original, createdAtMs: START + 3, deadlineMs: START + 120_000 };
+    await startClassroomAlarmJob(newer, START + 3, storage);
+    const beforeRetry = readClassroomAlarmRegistry(storage);
+
+    const retry = await activateClassroomAlarmTransaction(staged.receipt, START + 4, storage);
+
+    expect(retry.status).toBe("rolled-back");
+    expect(retry.registry).toEqual(beforeRetry);
+    expect(readClassroomAlarmRegistry(storage)).toEqual(beforeRetry);
   });
 
   it.each(["pending", "blocked"] as const)(

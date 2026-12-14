@@ -38,6 +38,49 @@ const AUTOSAVE_WRITER_ID = createOpaqueId("writer");
 let observedRevision: string | null | undefined;
 let observedManifestHash: string | null | undefined;
 
+/** The exact versioned autosave a caller last loaded or committed. */
+export interface ObservedAutosaveBase {
+  revision: string;
+  manifestHash: string;
+}
+
+export interface AutosaveCommitNotice {
+  project: ClassroomProject;
+  /** This context's observation immediately before the commit, if versioned. */
+  previous: ObservedAutosaveBase | null;
+  committed: ObservedAutosaveBase;
+}
+
+const autosaveCommitListeners = new Set<(notice: AutosaveCommitNotice) => void>();
+
+function currentObservedAutosaveBase(): ObservedAutosaveBase | null {
+  return typeof observedRevision === "string" && typeof observedManifestHash === "string"
+    ? { revision: observedRevision, manifestHash: observedManifestHash }
+    : null;
+}
+
+/**
+ * The versioned autosave this JS context last loaded or committed, or null
+ * before any observation and for unversioned/empty stores.
+ */
+export function observedAutosaveBase(): ObservedAutosaveBase | null {
+  return currentObservedAutosaveBase();
+}
+
+/**
+ * Observe every versioned autosave commit made by this JS context, in commit
+ * order, synchronously after the observed token advances. Listener failures
+ * never affect the save.
+ */
+export function subscribeToAutosaveCommits(
+  listener: (notice: AutosaveCommitNotice) => void,
+): () => void {
+  autosaveCommitListeners.add(listener);
+  return () => {
+    autosaveCommitListeners.delete(listener);
+  };
+}
+
 function autosaveAbortError(): Error {
   if (typeof DOMException === "function") return new DOMException("The operation was aborted.", "AbortError");
   const error = new Error("The operation was aborted.");
@@ -1305,8 +1348,19 @@ export async function saveAutosave(
   // follow-up save cannot self-conflict against work this caller did persist.
   if (!commitResult) throw new Error("Autosave did not commit a revision.");
   if (expected) {
+    const previous = currentObservedAutosaveBase();
     observedRevision = commitResult.revision;
     observedManifestHash = autosaveManifestHash(verifiedProject);
+    const committed = currentObservedAutosaveBase();
+    if (committed) {
+      for (const listener of [...autosaveCommitListeners]) {
+        try {
+          listener({ project: verifiedProject, previous, committed });
+        } catch {
+          // Observers are advisory; the commit already happened.
+        }
+      }
+    }
   }
   return { ...contentSize, ...commitResult };
 }

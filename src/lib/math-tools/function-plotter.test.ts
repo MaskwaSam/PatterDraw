@@ -2,9 +2,9 @@ import { describe, expect, it } from "vitest";
 import { DEFAULT_FUNCTION_PLOT, compileFunctionExpression, createFunctionPlotAsset, formatGraphExpression, functionPlotConfigurationFromMetadata } from "./function-plotter";
 
 describe("safe local function plotter", () => {
-  function endpointPath(expression: string) {
+  function endpointPath(expression: string, xMin = -2, xMax = 2) {
     const { asset } = createFunctionPlotAsset({
-      ...DEFAULT_FUNCTION_PLOT, expression, xMin: -2, xMax: 2, yMin: -1, yMax: 3,
+      ...DEFAULT_FUNCTION_PLOT, expression, xMin, xMax, yMin: -1, yMax: 3,
     });
     return new DOMParser().parseFromString(asset.svg, "image/svg+xml")
       .querySelector('[data-part="function"]')!.getAttribute("d")!;
@@ -42,6 +42,9 @@ describe("safe local function plotter", () => {
 
   it.each([
     ["((x-sqrt(2))*(x+sqrt(2)))^0.01", "(x^2-2)^0.01"],
+    ["(x^3-x)^0.01", "(x*(x^2-1))^0.01"],
+    ["(x*x*x-x)^0.01", "(x*(x^2-1))^0.01"],
+    ["(1-3/(x^2+1))^0.01", "((x^2-2)/(x^2+1))^0.01"],
     ["(x^3-1)^0.01", "((x-1)*(x^2+x+1))^0.01"],
     ["(x*x*x-1)^0.01", "(x^3-1)^0.01"],
     ["(x^2*x-1)^0.01", "(x^3-1)^0.01"],
@@ -58,6 +61,183 @@ describe("safe local function plotter", () => {
       return [points[0], points.at(-1)];
     });
     expect(boundaries(expression)).toEqual(boundaries(equivalent));
+  });
+
+  it("evaluates the roots and preserves the real domain in either form", () => {
+    expect(endpointPath("(x^3-x)^0.01")).toMatch(/^M 162\.00 374\.00 .*272\.00 374\.00 M 382\.00 374\.00 /);
+    expect(endpointPath("(1-3/(x^2+1))^0.01")).toContain("116.44 374.00 M 427.56 374.00");
+    for (const source of ["(x^3-x)^0.01", "(x*(x^2-1))^0.01"]) {
+      const { evaluator } = compileFunctionExpression(source);
+      for (const x of [-1, 0, 1]) expect(evaluator(x)).toBe(0);
+      for (const x of [-1.01, 0.99]) expect(evaluator(x)).toBeNaN();
+      for (const x of [-0.99, 1.01]) expect(evaluator(x)).toBeGreaterThan(0);
+    }
+    for (const source of ["(1-3/(x^2+1))^0.01", "((x^2-2)/(x^2+1))^0.01"]) {
+      const { evaluator } = compileFunctionExpression(source);
+      for (const sign of [-1, 1]) {
+        const root = Math.sqrt(2);
+        expect(evaluator(sign * root)).toBe(0);
+        expect(evaluator(sign * (root - Number.EPSILON))).toBeNaN();
+        expect(evaluator(sign * (root + Number.EPSILON))).toBeGreaterThan(0);
+      }
+    }
+  });
+
+  it.each(["x^2-5", "(x-sqrt(5))*(x+sqrt(5))", "1e155*(x^2-5)"])(
+    "keeps the boundary and pole of %s on the correct double", (base) => {
+      const root = Math.sqrt(5);
+      // In [2, 4) the spacing between adjacent doubles is 2^-51.
+      const below = root - 2 ** -51;
+      const above = root + 2 ** -51;
+      const expression = `(${base})^0.01`;
+      const { evaluator } = compileFunctionExpression(expression);
+      expect(evaluator(below)).toBeNaN();
+      expect(evaluator(root)).toBe(0);
+      expect(evaluator(above)).toBeGreaterThan(0);
+      const path = endpointPath(expression, 0, 4);
+      expect(path).toMatch(/^M 297\.97 374\.00 /);
+      expect(path.match(/M /g)).toHaveLength(1);
+
+      const shifted = `(1-1e-20/(${base}))^0.01`;
+      const reciprocal = compileFunctionExpression(shifted).evaluator;
+      expect(reciprocal(root)).toBeNaN();
+      const denominator = compileFunctionExpression(base).evaluator;
+      for (const x of [below, above]) {
+        expect(reciprocal(x)).toBe((1 - 1e-20 / denominator(x)) ** 0.01);
+      }
+      const branches = endpointPath(shifted, 0, 4);
+      expect(branches.match(/M /g)).toHaveLength(2);
+      expect(branches).not.toContain(" 374.00");
+    },
+  );
+
+  it.each(["x^2-2x+0.99999999999999999998", "1e180*(x^2-2x+0.99999999999999999998)"])(
+    "keeps two distinct boundaries of %s when the constant rounds to one", (base) => {
+      const expression = `(${base})^0.01`;
+      const { evaluator } = compileFunctionExpression(expression);
+      const offset = Math.sqrt(2e-20);
+      expect(evaluator(1 - offset)).toBe(0);
+      expect(evaluator(1)).toBeNaN();
+      expect(evaluator(1 + offset)).toBe(0);
+      expect(evaluator(1 + 2 * offset)).toBeGreaterThan(0);
+      const path = endpointPath(expression, 0.999999, 1.000001);
+      expect(path.match(/M /g)).toHaveLength(2);
+      expect(path).toContain("191.98 374.00 M 192.02 374.00");
+    },
+  );
+
+  it("preserves exact positive values where coefficient cancellation would round to zero", () => {
+    expect(compileFunctionExpression("(x^3-2*x^2+1.00000000000000000001*x)^0.01").evaluator(1))
+      .toBeCloseTo(10 ** -0.2, 12);
+    expect(compileFunctionExpression("(1-1/(x^2+1.00000000000000000001))^0.01").evaluator(0))
+      .toBeCloseTo(10 ** -0.2, 12);
+  });
+
+  it("preserves holes and poles at the discovered roots and original denominator zeros", () => {
+    expect(endpointPath("(x^3-x)/(x^3-x)").match(/M /g)).toHaveLength(4);
+    expect(endpointPath("(1-3/(x^2+1))/(1-3/(x^2+1))").match(/M /g)).toHaveLength(3);
+    const hole = "(1-0/(x^2-2))^0.01";
+    expect(compileFunctionExpression(hole).evaluator(Math.sqrt(2))).toBeNaN();
+    expect(endpointPath(hole).match(/M /g)).toHaveLength(3);
+    expect(endpointPath("0.01*(1-3/(x^2-2))").match(/M /g)).toHaveLength(3);
+  });
+
+  it.each([
+    ["3-0/(x^2-2)", 3],
+    ["0/(x^2-2)+0.3", 0.3],
+    ["1e-300+0/(x^2-2)", 1e-300],
+    ["0/(x^2-2)-(-3)", 3],
+  ] as const)("keeps %s constant on both sides of each hole", (base, height) => {
+    const expression = `(${base})^0.01`;
+    const expected = height ** 0.01;
+    const { evaluator } = compileFunctionExpression(expression);
+    for (const root of [-Math.sqrt(2), Math.sqrt(2)]) {
+      expect(evaluator(root)).toBeNaN();
+      expect([evaluator(root - Number.EPSILON), evaluator(root + Number.EPSILON)])
+        .toEqual([expected, expected]);
+    }
+    const path = endpointPath(expression);
+    expect(path.match(/M /g)).toHaveLength(3);
+    const heights = Array.from(path.matchAll(/[ML] \S+ (\S+)/g), (point) => point[1]);
+    expect(new Set(heights)).toEqual(new Set([(374 - 110 * expected).toFixed(2)]));
+  });
+
+  it.each([
+    "(15-150/(x^2+5))/(x^2-5)",
+    "(225-2250/(x^2+5))/(15*x^2-75)",
+  ])("keeps both removable holes of %s aligned across quadratic scales", (expression) => {
+    const { evaluator } = compileFunctionExpression(expression);
+    const path = endpointPath(expression, -4, 4);
+    expect(path.match(/M /g)).toHaveLength(3);
+    for (const root of [-Math.sqrt(5), Math.sqrt(5)]) {
+      expect.soft(evaluator(root)).toBeNaN();
+      for (const x of [root - 2 ** -51, root + 2 ** -51]) {
+        expect.soft(evaluator(x)).toBeCloseTo(15 / (x * x + 5), 12);
+      }
+      // Both branches approach y = 1.5 without a vertical segment at the hole.
+      const pixel = (272 + 55 * root).toFixed(2);
+      expect.soft(path.includes(`${pixel} 149.00 M ${pixel} 149.00`)).toBe(true);
+      const heights = Array.from(path.matchAll(/[ML] (\S+) (\S+)/g))
+        .filter((point) => point[1] === pixel).map((point) => Number(point[2]));
+      expect.soft(heights.every((y) => Math.abs(y - 149) < 0.02)).toBe(true);
+    }
+  });
+
+  it.each([
+    ["(-150/(x^2+5)+15)/(x^2-5)", "(-(150/(x^2+5))+15)/(x^2-5)", 5, 5, 15, 2 ** -51],
+    ["(-3/(x^2+1)+1)/(x^2-2)", "(-(3/(x^2+1))+1)/(x^2-2)", 2, 1, 1, Number.EPSILON],
+  ] as const)("keeps both removable holes aligned in %s and %s", (direct, grouped, squaredRoot, offset, scale, step) => {
+    const root = Math.sqrt(squaredRoot);
+    const limit = scale / (squaredRoot + offset);
+    const holeHeight = (44 + 70 * (3 - limit)).toFixed(2);
+    const directPath = endpointPath(direct, -4, 4);
+    const groupedPath = endpointPath(grouped, -4, 4);
+
+    for (const [expression, path] of [[direct, directPath], [grouped, groupedPath]]) {
+      const { evaluator } = compileFunctionExpression(expression);
+      expect.soft(path.match(/M /g), expression).toHaveLength(3);
+      for (const hole of [-root, root]) {
+        expect.soft(evaluator(hole), `${expression} at ${hole}`).toBeNaN();
+        for (const x of [hole - step, hole + step]) {
+          expect.soft(evaluator(x), `${expression} at ${x}`).toBeCloseTo(scale / (x * x + offset), 12);
+        }
+        const pixel = (272 + 55 * hole).toFixed(2);
+        expect.soft(path.includes(`${pixel} ${holeHeight} M ${pixel} ${holeHeight}`), expression).toBe(true);
+      }
+    }
+    expect(groupedPath === directPath, "both syntactic forms produce the same SVG path").toBe(true);
+  });
+
+  it("does not snap a shifted reciprocal root across an adjacent pole", () => {
+    const expression = "(3-1e-20/(x^2-2))^0.01";
+    const { evaluator } = compileFunctionExpression(expression);
+    for (const pole of [-Math.SQRT2, Math.SQRT2]) {
+      for (const direction of [-1, 1]) {
+        const x = pole + direction * Number.EPSILON;
+        const expected = (3 - 1e-20 / (x * x - 2)) ** 0.01;
+        expect(evaluator(x)).toBeCloseTo(expected, 6);
+        expect(evaluator(x)).toBeGreaterThan(0);
+      }
+    }
+    const path = endpointPath(expression);
+    expect(path.match(/M /g)).toHaveLength(3);
+    expect(path).not.toContain(" 374.00");
+  });
+
+  it("preserves shifted reciprocal values when denominator coefficients are extremely scaled", () => {
+    const expression = "(3e-155-1e-20/(1e155*(x^2-2)))^0.001";
+    const { evaluator } = compileFunctionExpression(expression);
+    for (const pole of [-Math.SQRT2, Math.SQRT2]) {
+      for (const direction of [-1, 1]) {
+        const x = pole + direction * Number.EPSILON;
+        const expected = (3e-155 - 1e-20 / (1e155 * (x * x - 2))) ** 0.001;
+        expect(evaluator(x)).toBeCloseTo(expected, 6);
+        expect(evaluator(x)).toBeGreaterThan(0);
+      }
+    }
+    const path = endpointPath(expression);
+    expect(path.match(/M /g)).toHaveLength(3);
+    expect(path).not.toContain(" 374.00");
   });
 
   it.each([

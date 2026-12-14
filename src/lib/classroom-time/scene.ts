@@ -9,7 +9,11 @@ import type {
 } from "@excalidraw/excalidraw/element/types";
 import { createLocalId } from "../id";
 import {
+  CLASSROOM_TIME_GENERATION_CUSTOM_DATA_KEY,
+  classroomTimeWidgetGenerationSidecar,
+  classroomTimeWidgetMetadataForPersistence,
   isClassroomTimeId,
+  mergeClassroomTimeWidgetGenerationSidecar,
   parseClassroomTimeChildData,
   parseClassroomTimeWidgetMetadata,
   sanitizeClassroomTimeWidgetMetadata,
@@ -1027,14 +1031,87 @@ function childData(ownerId: string, role: SceneRole): ClassroomTimeChildDataV1 {
   };
 }
 
-function customDataFor(data: ClassroomTimeWidgetMetadataV1 | ClassroomTimeChildDataV1): Record<string, unknown> {
+function customDataFor(data: ClassroomTimeChildDataV1): Record<string, unknown> {
   return { classroomTimeWidget: data };
+}
+
+/**
+ * Canonical anchor `customData`: the metadata in the strict V1 shape deployed
+ * releases parse, plus the completed-generation sidecar bound to this owner and
+ * anchor element when (and only when) a completed generation is proven.
+ */
+function anchorCustomDataFor(metadata: ClassroomTimeWidgetMetadataV1, anchorId: string): Record<string, unknown> {
+  const sidecar = classroomTimeWidgetGenerationSidecar(metadata, anchorId);
+  return {
+    classroomTimeWidget: classroomTimeWidgetMetadataForPersistence(metadata),
+    ...(sidecar ? { [CLASSROOM_TIME_GENERATION_CUSTOM_DATA_KEY]: sidecar } : {}),
+  };
+}
+
+/**
+ * Returns `customData` for writing new metadata onto an existing anchor: other
+ * keys are kept, the widget metadata is stored in its baseline-compatible
+ * shape, and the generation sidecar is rewritten (or removed) to match.
+ */
+export function classroomTimeWidgetAnchorCustomData(
+  element: ExcalidrawElement,
+  metadata: ClassroomTimeWidgetMetadataV1,
+): Record<string, unknown> {
+  const rest = { ...(element.customData ?? {}) };
+  delete rest.classroomTimeWidget;
+  delete rest[CLASSROOM_TIME_GENERATION_CUSTOM_DATA_KEY];
+  return { ...rest, ...anchorCustomDataFor(metadata, element.id) };
+}
+
+function sameJsonValue(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (Array.isArray(left) || Array.isArray(right)) {
+    return Array.isArray(left) && Array.isArray(right)
+      && left.length === right.length
+      && left.every((value, index) => sameJsonValue(value, right[index]));
+  }
+  if (!left || !right || typeof left !== "object" || typeof right !== "object") return false;
+  const leftKeys = Object.keys(left);
+  const rightRecord = right as Record<string, unknown>;
+  return leftKeys.length === Object.keys(right).length
+    && leftKeys.every((key) => Object.hasOwn(rightRecord, key)
+      && sameJsonValue((left as Record<string, unknown>)[key], rightRecord[key]));
+}
+
+function rawRuntimeHasGeneration(value: unknown): boolean {
+  return !!value && typeof value === "object" && Object.hasOwn(value, "generationCreatedAtMs");
+}
+
+/**
+ * Whether an accepted anchor's stored `customData` is already canonical. Only
+ * the widget key and the permitted sidecar may be present; no stored runtime
+ * may carry `generationCreatedAtMs`; and the sidecar must equal exactly the
+ * one derived from the validated metadata (absent when none is proven), so
+ * stale, foreign, or malformed sidecars are repaired away.
+ */
+function anchorCustomDataIsCanonical(anchor: ExcalidrawElement, metadata: ClassroomTimeWidgetMetadataV1): boolean {
+  const customData = (anchor.customData ?? {}) as Record<string, unknown>;
+  const keys = Object.keys(customData);
+  if (!keys.every((key) => key === "classroomTimeWidget" || key === CLASSROOM_TIME_GENERATION_CUSTOM_DATA_KEY)) return false;
+  const raw = customData.classroomTimeWidget as Record<string, unknown> | undefined;
+  if (!raw || typeof raw !== "object"
+    || rawRuntimeHasGeneration(raw.runtime)
+    || rawRuntimeHasGeneration(raw.timerRuntime)
+    || rawRuntimeHasGeneration(raw.pomodoroRuntime)) return false;
+  const expected = classroomTimeWidgetGenerationSidecar(metadata, anchor.id);
+  const stored = customData[CLASSROOM_TIME_GENERATION_CUSTOM_DATA_KEY];
+  return expected === null ? stored === undefined : sameJsonValue(stored, expected);
 }
 
 function markerFor(element: ExcalidrawElement): ClassroomTimeElementMarker | null {
   const wrapper = element.customData?.classroomTimeWidget;
-  const metadata = parseClassroomTimeWidgetMetadata(wrapper);
-  if (metadata && element.type === "image") {
+  const parsed = parseClassroomTimeWidgetMetadata(wrapper);
+  if (parsed && element.type === "image") {
+    const metadata = mergeClassroomTimeWidgetGenerationSidecar(
+      parsed,
+      element.customData?.[CLASSROOM_TIME_GENERATION_CUSTOM_DATA_KEY],
+      element.id,
+    );
     return { type: "anchor", ownerId: metadata.ownerId, metadata };
   }
   const child = parseClassroomTimeChildData(wrapper);
@@ -1248,7 +1325,7 @@ function createAnchor(
       options.groupIds ?? [],
       options.frameId ?? null,
       Number.isFinite(options.angle) ? options.angle! : 0,
-      customDataFor(metadata),
+      anchorCustomDataFor(metadata, id),
     ),
     type: "image",
     fileId,
@@ -1415,6 +1492,7 @@ export function tickClassroomTimeWidgets(
 function stripClassroomMarker(element: ExcalidrawElement, ownerId: string, now: number): ExcalidrawElement {
   const customData = { ...(element.customData ?? {}) };
   delete customData.classroomTimeWidget;
+  delete customData[CLASSROOM_TIME_GENERATION_CUSTOM_DATA_KEY];
   return bumpElement(element, {
     customData: Object.keys(customData).length ? customData : undefined,
     groupIds: element.groupIds.filter((groupId) => groupId !== ownerId),
@@ -1467,6 +1545,7 @@ export function reconcileClassroomTimeWidgets(
   const activeOwners = new Set<string>();
   const acceptedAnchorIds = new Set<string>();
   const deletedOwners = new Set<string>();
+  const overflowOwners = new Set<string>();
 
   for (const element of source) {
     if (!element.isDeleted) continue;
@@ -1478,7 +1557,11 @@ export function reconcileClassroomTimeWidgets(
     const marker = anchorMarkerFor(element);
     if (!marker || element.isDeleted) continue;
     const metadata = validMetadata(marker.metadata);
-    if (!metadata || activeOwners.has(marker.ownerId) || anchors.length >= MAX_CLASSROOM_TIME_WIDGETS) continue;
+    if (!metadata || activeOwners.has(marker.ownerId)) continue;
+    if (anchors.length >= MAX_CLASSROOM_TIME_WIDGETS) {
+      overflowOwners.add(marker.ownerId);
+      continue;
+    }
     activeOwners.add(marker.ownerId);
     acceptedAnchorIds.add(element.id);
     anchors.push({ element, marker, metadata });
@@ -1491,6 +1574,22 @@ export function reconcileClassroomTimeWidgets(
       if (element.isDeleted) return element;
       repairedOwners.add(marker.ownerId);
       return bumpElement(element, { isDeleted: true }, now);
+    }
+    if (overflowOwners.has(marker.ownerId)) {
+      repairedOwners.add(marker.ownerId);
+      if (element.isDeleted && (element.type !== "text" || element.text === "")) return element;
+      // An over-limit widget is invalid as one atomic unit. Never detach its
+      // generated rows into ordinary drawing text: Calendar/Dashboard rows
+      // may contain device-only titles and notes that persistence deliberately
+      // excludes. Keep the marker on a tombstone so later repair remains able
+      // to identify the rejected owner, and scrub every generated label.
+      const shouldScrubText = element.type === "text"
+        && marker.type === "child"
+        && isGeneratedCalendarLabelRole(marker.role);
+      return bumpElement(element, {
+        isDeleted: true,
+        ...(shouldScrubText ? { text: "", originalText: "", strokeColor: "transparent" } : {}),
+      }, now);
     }
     if (marker.type === "anchor" && !acceptedAnchorIds.has(element.id)) {
       repairedOwners.add(marker.ownerId);
@@ -1516,10 +1615,10 @@ export function reconcileClassroomTimeWidgets(
     const normalizedAnchorGroups = [ownerId, ...anchor.groupIds.filter((groupId) => groupId !== ownerId)];
     if (anchor.groupIds.length !== normalizedAnchorGroups.length
       || anchor.groupIds.some((groupId, index) => groupId !== normalizedAnchorGroups[index])
-      || Object.keys(anchor.customData ?? {}).length !== 1) {
+      || !anchorCustomDataIsCanonical(anchor, entry.metadata)) {
       anchor = bumpElement(anchor, {
         groupIds: normalizedAnchorGroups,
-        customData: customDataFor(entry.metadata),
+        customData: anchorCustomDataFor(entry.metadata, anchor.id),
       }, now);
       output[output.findIndex((element) => element.id === anchor.id)] = anchor;
       repairedOwners.add(ownerId);
@@ -1773,6 +1872,43 @@ export function canonicalizeClassroomTimeWidgetsForPersistence(
   };
 }
 
+/**
+ * Builds a clipboard-safe projection for selected Classroom Time owners.
+ * Device-calendar rows are replaced with the same project-only rows used by
+ * persistence, while immutable shell file IDs and unrelated live elements are
+ * left untouched. The caller may attach the bounded project transfer cache
+ * after this projection and restore the live device rendering after Copy.
+ */
+export function canonicalizeClassroomTimeWidgetsForClipboard(
+  elements: readonly ExcalidrawElement[],
+  projectCalendar: ClassroomProjectCalendarStoreV1 | null | undefined,
+  ownerIds: ReadonlySet<string>,
+  now = Date.now(),
+  createId: () => string = createLocalId,
+): readonly ExcalidrawElement[] {
+  if (!ownerIds.size) return elements;
+  const owned = elements.filter((element) => (
+    ownerIds.has(classroomTimeWidgetOwnerId(element) ?? "")
+  ));
+  if (!owned.length) return elements;
+  const renderContext = projectOnlyPersistenceRenderContext(owned, projectCalendar, now);
+  const prepared = tombstoneTransientCalendarLabels(owned, renderContext, now);
+  // Deliberately omit `files`: Copy can safely retain the existing immutable
+  // widget shell, while the dynamic text rows are rebuilt from project data.
+  const reconciled = reconcileClassroomTimeWidgets(prepared, {
+    now,
+    createId,
+    renderContext,
+  });
+  const replacements = new Map(reconciled.elements.map((element) => [element.id, element]));
+  const existingIds = new Set(elements.map((element) => element.id));
+  const projected = elements.map((element) => replacements.get(element.id) ?? element);
+  for (const element of reconciled.elements) {
+    if (!existingIds.has(element.id)) projected.push(element);
+  }
+  return projected;
+}
+
 function remapBindings(element: ExcalidrawElement, idMap: ReadonlyMap<string, string>): ExcalidrawElement {
   if (!idMap.size) return element;
   const mapped = { ...element } as Record<string, unknown>;
@@ -1850,12 +1986,14 @@ function forkClassroomTimeWidgetElements(
       ? original.id
       : elementMap.get(original.id);
     if (!nextOwnerId || !nextElementId) return original;
-    const nextMarker = marker.type === "anchor"
-      ? sanitizeClassroomTimeWidgetMetadata({
-        ...pauseClassroomTimeWidget(marker.metadata, now),
+    // A fork is a new owner: it never inherits the source's completed alarm
+    // generation, so both the embedded field and the sidecar are dropped.
+    const nextCustomData = marker.type === "anchor"
+      ? { classroomTimeWidget: sanitizeClassroomTimeWidgetMetadata({
+        ...classroomTimeWidgetMetadataForPersistence(pauseClassroomTimeWidget(marker.metadata, now)),
         ownerId: nextOwnerId,
-      })
-      : childData(nextOwnerId, marker.role);
+      }) }
+      : customDataFor(childData(nextOwnerId, marker.role));
     const remapped = remapBindings(original, elementMap);
     const ownerGroupId = options.ownerGroupIdByOwner?.get(marker.ownerId) ?? marker.ownerId;
     const updates = {
@@ -1867,7 +2005,7 @@ function forkClassroomTimeWidgetElements(
           && groupId !== nextOwnerId
         )),
       ],
-      customData: customDataFor(nextMarker),
+      customData: nextCustomData,
       updated: now,
     };
     if (options.preserveElementIds) return bumpElement(remapped, updates, now);

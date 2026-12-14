@@ -1273,11 +1273,12 @@ async function openClassroomFixture(
   fileName = "detached-slides.patterdraw",
   whileOpening?: () => Promise<void>,
   files: Record<string, Record<string, unknown>> = {},
+  projectId = "browser-fixture",
 ) {
   const sceneId = "scene";
   const project = {
     schemaVersion: 1,
-    id: "browser-fixture",
+    id: projectId,
     title: "Detached slides fixture",
     createdAt: "2026-07-17T00:00:00.000Z",
     updatedAt: "2026-07-17T00:00:00.000Z",
@@ -5287,7 +5288,7 @@ test("replaces live image bytes when a project reuses its scene and file IDs", a
   };
   const redDataURL = solidPngDataUrl("#ff0000");
   const blueDataURL = solidPngDataUrl("#0000ff");
-  const importColour = (dataURL: string, name: string) => openClassroomFixture(
+  const importColour = (dataURL: string, name: string, projectId: string) => openClassroomFixture(
     page,
     [image],
     [],
@@ -5301,6 +5302,7 @@ test("replaces live image bytes when a project reuses its scene and file IDs", a
         created: 1,
       },
     },
+    projectId,
   );
   const visibleColourPixels = async () => {
     const screenshot = await page.locator(".editor-host").screenshot();
@@ -5318,12 +5320,15 @@ test("replaces live image bytes when a project reuses its scene and file IDs", a
     return { red, blue };
   };
 
-  await importColour(redDataURL, "same-id-red.patterdraw");
+  // Project IDs differ so the protected-project import flow does not
+  // deliberately fork the second archive. Scene, element, and file IDs stay
+  // identical, which is the cache-replacement boundary this test exercises.
+  await importColour(redDataURL, "same-id-red.patterdraw", "same-id-red-project");
   await expect.poll(async () => (await visibleColourPixels()).red, {
     timeout: 15_000,
   }).toBeGreaterThan(5_000);
 
-  await importColour(blueDataURL, "same-id-blue.patterdraw");
+  await importColour(blueDataURL, "same-id-blue.patterdraw", "same-id-blue-project");
   await expect.poll(async () => {
     const colours = await visibleColourPixels();
     return colours.blue > 5_000 && colours.red < 500;
@@ -14019,6 +14024,12 @@ test("rotates PDF content, annotations, and off-page writing through persistence
 
   const pages = page.locator("#pdf-page-rail .pdf-page-item");
   await expect(pages).toHaveCount(1, { timeout: 20_000 });
+  // The page rail can publish before the two-frame scene hydration fence has
+  // released editor input. Draw only after the app declares the canvas safe;
+  // otherwise Excalidraw correctly refuses the forced tool change.
+  await expect(page.getByTestId("scene-hydration-input-guard")).toHaveCount(0, {
+    timeout: 20_000,
+  });
   const sheet = pages.first().locator(".page-sheet");
   const initialSheet = await sheet.boundingBox();
   expect(initialSheet).not.toBeNull();

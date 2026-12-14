@@ -15,13 +15,18 @@ import {
   startTimerRuntime,
 } from "./runtime";
 import {
+  classroomRuntimeGenerationCreatedAtMs,
   createDefaultClassroomTimeWidgetMetadata,
+  parseClassroomPomodoroRuntime,
   type ClassroomPomodoroSettingsV1,
   type ClassroomTimerRuntimeV1,
 } from "./types";
 
 const TIMER_DURATION_MS = 5_000;
 const NOW_MS = 100_000;
+/** The strict key sets deployed release f779ffcc parses for running runtimes. */
+const RUNNING_TIMER_KEYS = ["completedAtMs", "deadlineMs", "remainingMs", "status"];
+const RUNNING_POMODORO_KEYS = [...RUNNING_TIMER_KEYS, "completedFocusSessions", "phase"].sort();
 
 function runningTimer(deadlineMs: number, remainingMs = TIMER_DURATION_MS): ClassroomTimerRuntimeV1 {
   return {
@@ -58,6 +63,7 @@ describe("timer runtime", () => {
       deadlineMs: NOW_MS + TIMER_DURATION_MS,
       completedAtMs: null,
     });
+    expect(classroomRuntimeGenerationCreatedAtMs(running)).toBe(NOW_MS);
     expect(idle).toEqual(resetTimerRuntime(TIMER_DURATION_MS));
     expect(snapshotTimerRuntime(running, TIMER_DURATION_MS, NOW_MS)).toEqual({
       status: "running",
@@ -87,11 +93,13 @@ describe("timer runtime", () => {
       progress: 1,
       expired: true,
     });
+    // A legacy running runtime completes with the start its descriptor used.
     expect(completeTimerRuntime(runtime, TIMER_DURATION_MS, NOW_MS + TIMER_DURATION_MS + 60_000)).toEqual({
       status: "completed",
       remainingMs: 0,
       deadlineMs: null,
       completedAtMs: NOW_MS + TIMER_DURATION_MS,
+      generationCreatedAtMs: NOW_MS,
     });
   });
 
@@ -127,6 +135,7 @@ describe("timer runtime", () => {
       remainingMs: 0,
       deadlineMs: null,
       completedAtMs: NOW_MS + TIMER_DURATION_MS,
+      generationCreatedAtMs: NOW_MS,
     });
   });
 
@@ -157,6 +166,48 @@ describe("timer runtime", () => {
       expect(() => completeTimerRuntime(runtime, TIMER_DURATION_MS, invalidNow)).toThrow(RangeError);
     }
     expect(snapshotTimerRuntime(runtime, TIMER_DURATION_MS, NOW_MS + 1_000_000).remainingMs).toBe(0);
+  });
+
+  it("keeps the Start generation through completion and opens a new one on resume", () => {
+    const running = startTimerRuntime(resetTimerRuntime(TIMER_DURATION_MS), TIMER_DURATION_MS, NOW_MS);
+    // Running records keep the strict V1 key set; the start is encoded exactly.
+    expect(Object.keys(running).sort()).toEqual(RUNNING_TIMER_KEYS);
+    expect(classroomRuntimeGenerationCreatedAtMs(running)).toBe(NOW_MS);
+    // Late wake-ups and repeated Start/complete calls never move the generation.
+    expect(classroomRuntimeGenerationCreatedAtMs(startTimerRuntime(running, TIMER_DURATION_MS, NOW_MS + 2_000)))
+      .toBe(NOW_MS);
+    const completed = completeTimerRuntime(running, TIMER_DURATION_MS, NOW_MS + 60_000);
+    expect(completed).toEqual({
+      status: "completed",
+      remainingMs: 0,
+      deadlineMs: null,
+      completedAtMs: NOW_MS + TIMER_DURATION_MS,
+      generationCreatedAtMs: NOW_MS,
+    });
+
+    const paused = pauseTimerRuntime(running, TIMER_DURATION_MS, NOW_MS + 1_000);
+    expect(paused).not.toHaveProperty("generationCreatedAtMs");
+    const resumed = startTimerRuntime(paused, TIMER_DURATION_MS, NOW_MS + 30_000);
+    expect(resumed).not.toHaveProperty("generationCreatedAtMs");
+    expect(classroomRuntimeGenerationCreatedAtMs(resumed)).toBe(NOW_MS + 30_000);
+    expect(resetTimerRuntime(TIMER_DURATION_MS)).not.toHaveProperty("generationCreatedAtMs");
+
+    const restarted = startTimerRuntime(completed, TIMER_DURATION_MS, NOW_MS + 90_000);
+    // Restart drops the completed generation and opens a new encoded one.
+    expect(restarted).not.toHaveProperty("generationCreatedAtMs");
+    expect(classroomRuntimeGenerationCreatedAtMs(restarted)).toBe(NOW_MS + 90_000);
+  });
+
+  it("does not invent a generation for a legacy completed timer", () => {
+    const legacyCompleted: ClassroomTimerRuntimeV1 = {
+      status: "completed",
+      remainingMs: 0,
+      deadlineMs: null,
+      completedAtMs: NOW_MS,
+    };
+    expect(completeTimerRuntime(legacyCompleted, TIMER_DURATION_MS, NOW_MS + 1_000)).toBe(legacyCompleted);
+    expect(pauseTimerRuntime(legacyCompleted, TIMER_DURATION_MS, NOW_MS + 1_000)).toBe(legacyCompleted);
+    expect(classroomRuntimeGenerationCreatedAtMs(legacyCompleted)).toBeNull();
   });
 
   it("rejects invalid durations and deadline overflow", () => {
@@ -274,10 +325,79 @@ describe("pomodoro runtime", () => {
       status: "running",
       phase: "long-break",
       completedFocusSessions: 4,
-      remainingMs: 1_000,
+      // The long break started at the fourth focus deadline, not at the
+      // wake-up, so the remainder encodes the full phase from that start.
+      remainingMs: 3_000,
       deadlineMs: NOW_MS + 13_000,
       completedAtMs: null,
     });
+    expect(classroomRuntimeGenerationCreatedAtMs(result.runtime)).toBe(NOW_MS + 10_000);
+    expect(parseClassroomPomodoroRuntime(result.runtime, settings)).toEqual(result.runtime);
+  });
+
+  it("returns a valid paused runtime when automatic catch-up reaches its transition ceiling", () => {
+    const settings = shortPomodoroSettings({
+      shortBreakDurationMs: 1_000,
+      longBreakDurationMs: 1_000,
+      autoStartFocus: true,
+      autoStartBreaks: true,
+    });
+    const running = startPomodoroRuntime(resetPomodoroRuntime(settings), settings, NOW_MS);
+
+    const lastSupported = advancePomodoroRuntime(running, settings, NOW_MS + 10_000_000).runtime;
+    expect(lastSupported.status).toBe("running");
+    expect(parseClassroomPomodoroRuntime(lastSupported, settings)).toEqual(lastSupported);
+
+    const bounded = advancePomodoroRuntime(running, settings, NOW_MS + 10_001_000).runtime;
+    expect(bounded).toMatchObject({
+      status: "paused",
+      remainingMs: 1_000,
+      deadlineMs: null,
+      completedAtMs: null,
+    });
+    expect(bounded).not.toHaveProperty("generationCreatedAtMs");
+    expect(parseClassroomPomodoroRuntime(bounded, settings)).toEqual(bounded);
+  });
+
+  it("anchors auto-started phase generations at each prior deadline", () => {
+    const settings = shortPomodoroSettings({ autoStartBreaks: true });
+    const focus = startPomodoroRuntime(resetPomodoroRuntime(settings), settings, NOW_MS);
+    expect(Object.keys(focus).sort()).toEqual(RUNNING_POMODORO_KEYS);
+    expect(classroomRuntimeGenerationCreatedAtMs(focus)).toBe(NOW_MS);
+    // Wake up 1.5 s late: the break still began at the focus deadline.
+    const lateWake = advancePomodoroRuntime(focus, settings, NOW_MS + 2_500).runtime;
+    expect(lateWake).toEqual({
+      status: "running",
+      phase: "short-break",
+      completedFocusSessions: 1,
+      remainingMs: 2_000,
+      deadlineMs: NOW_MS + 3_000,
+      completedAtMs: null,
+    });
+    expect(classroomRuntimeGenerationCreatedAtMs(lateWake)).toBe(NOW_MS + 1_000);
+    // The display still counts down from the deadline, not the encoded remainder.
+    expect(snapshotPomodoroRuntime(lateWake, settings, NOW_MS + 2_500).remainingMs).toBe(500);
+    // A late pause freezes the true remainder, not the encoded one.
+    expect(pausePomodoroRuntime(lateWake, settings, NOW_MS + 2_500).remainingMs).toBe(500);
+    // A phase that waits for a manual Start has no generation until Start.
+    const waiting = advancePomodoroRuntime(lateWake, settings, NOW_MS + 5_000).runtime;
+    expect(waiting.status).toBe("paused");
+    expect(waiting).not.toHaveProperty("generationCreatedAtMs");
+    expect(classroomRuntimeGenerationCreatedAtMs(startPomodoroRuntime(waiting, settings, NOW_MS + 7_000)))
+      .toBe(NOW_MS + 7_000);
+  });
+
+  it("drops the generation on pause and creates a new one on resume", () => {
+    const settings = shortPomodoroSettings({ autoStartBreaks: true });
+    const focus = startPomodoroRuntime(resetPomodoroRuntime(settings), settings, NOW_MS);
+    const paused = pausePomodoroRuntime(focus, settings, NOW_MS + 400);
+    expect(paused).not.toHaveProperty("generationCreatedAtMs");
+    expect(classroomRuntimeGenerationCreatedAtMs(startPomodoroRuntime(paused, settings, NOW_MS + 9_000)))
+      .toBe(NOW_MS + 9_000);
+    // A late pause that first auto-advances also leaves no generation behind.
+    const latePause = pausePomodoroRuntime(focus, settings, NOW_MS + 1_400);
+    expect(latePause).not.toHaveProperty("generationCreatedAtMs");
+    expect(resetPomodoroRuntime(settings)).not.toHaveProperty("generationCreatedAtMs");
   });
 
   it("pauses and snapshots a running phase at an exact remainder", () => {
