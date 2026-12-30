@@ -49,6 +49,7 @@ interface MathJaxApi {
   startup: {
     promise: Promise<void>;
     output?: { clearFontCache?: () => void };
+    adaptor: { createWorker: (listener: (event: MessageEvent) => void) => Promise<Worker> };
   };
   tex2svg: (source: string, options: Record<string, unknown>) => HTMLElement;
   texReset?: () => void;
@@ -172,6 +173,16 @@ async function loadMathJax(): Promise<MathJaxApi> {
         if (!readyApi?.tex2svg) {
           reject(new Error("The local equation renderer did not start correctly."));
           return;
+        }
+        if (window.location.protocol === "chrome-extension:") {
+          // MathJax 4.1.3 uses the DOM adaptor to start its SRE worker on
+          // first conversion. Keep the full speech engine without exposing
+          // extension files to blob workers or changing the global Worker.
+          readyApi.startup.adaptor.createWorker = async (listener) => {
+            const worker = new Worker(localAssetUrl("./mathjax-worker.js"));
+            worker.onmessage = listener;
+            return worker;
+          };
         }
         // MathJax serializes conversion promises through startup.promise. Let
         // that promise settle before beginning a promise-based conversion.

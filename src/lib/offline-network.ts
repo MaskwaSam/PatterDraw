@@ -25,6 +25,13 @@ export function isAllowedOfflineUrl(value: string | URL, base = window.location.
     return false;
   }
   if (url.protocol === "blob:" || url.protocol === "data:") return true;
+  if (url.protocol === "chrome-extension:") {
+    // Non-HTTP URL origins can both be "null" outside Chromium. Compare
+    // the extension identity explicitly, including in test environments.
+    const owner = new URL(base);
+    return owner.protocol === "chrome-extension:" && !!owner.host
+      && url.host === owner.host && !url.username && !url.password;
+  }
   if (url.protocol !== "http:" && url.protocol !== "https:") return false;
   return url.origin === new URL(base).origin;
 }

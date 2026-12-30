@@ -21,12 +21,15 @@ import type {
   PdfPreferences,
 } from "../lib/pdf/pdf-preferences";
 import { SettingsIcon } from "./Icons";
+import { ChromeExtensionSettings } from "./ChromeExtensionSettings";
 import { useModalDialog } from "./useModalDialog";
 
 export interface SettingsMenuProps {
   preferences: FeaturePreferences;
   pdfPreferences?: PdfPreferences;
   themePreference: ThemePreference;
+  boardBackground?: string;
+  onBoardBackgroundChange?: (colour: string) => void;
   onPreferenceChange: (key: FeaturePreferenceKey, enabled: boolean) => void;
   onPdfPreferenceChange?: (key: PdfPreferenceKey, enabled: boolean) => void;
   onThemePreferenceChange: (preference: ThemePreference) => void;
@@ -78,6 +81,16 @@ const DRAWING_TOGGLES: ReadonlyArray<{
   { key: "showGrid", label: "Show grid", description: "Show and snap drawing to the canvas grid" },
   { key: "snapToObjects", label: "Snap to objects", description: "Align shapes to nearby objects" },
 ];
+
+// Excalidraw 0.18.1's default canvas swatches. The classroom wrapper owns
+// the picker so it can stay scoped to Board and Slides.
+const BOARD_BACKGROUNDS = [
+  ["#ffffff", "White"],
+  ["#f8f9fa", "Grey"],
+  ["#f5faff", "Blue"],
+  ["#fffce8", "Yellow"],
+  ["#fdf8f6", "Rose"],
+] as const;
 
 const PDF_TOGGLES: ReadonlyArray<{
   key: PdfPreferenceKey;
@@ -135,6 +148,8 @@ export function SettingsMenu({
   onPreferenceChange,
   onPdfPreferenceChange,
   onThemePreferenceChange,
+  boardBackground,
+  onBoardBackgroundChange,
   onOpenShortcutHelp,
   onOpenRecentProjects,
   activeClassBlock,
@@ -296,6 +311,8 @@ export function SettingsMenu({
             </div>
           ) : null}
 
+          <ChromeExtensionSettings />
+
           <div className="settings-group" role="group" aria-labelledby="workspace-settings-label">
             <h3 id="workspace-settings-label">Workspaces</h3>
             {WORKSPACE_TOGGLES.map((toggle) => (
@@ -340,6 +357,26 @@ export function SettingsMenu({
 
           <div className="settings-group" role="group" aria-labelledby="drawing-settings-label">
             <h3 id="drawing-settings-label">Drawing</h3>
+            {boardBackground && onBoardBackgroundChange && (
+              <label className="settings-select">
+                <span>
+                  <strong>Board background</strong>
+                  <small>Saved with this board and its slides</small>
+                </span>
+                <select
+                  aria-label="Board background"
+                  defaultValue={boardBackground}
+                  onChange={(event) => onBoardBackgroundChange(event.target.value)}
+                >
+                  {!BOARD_BACKGROUNDS.some(([colour]) => colour === boardBackground) && (
+                    <option value={boardBackground} disabled>Custom</option>
+                  )}
+                  {BOARD_BACKGROUNDS.map(([colour, label]) => (
+                    <option key={colour} value={colour}>{label}</option>
+                  ))}
+                </select>
+              </label>
+            )}
             {DRAWING_TOGGLES.map((toggle) => (
               <SettingsToggle
                 key={toggle.key}

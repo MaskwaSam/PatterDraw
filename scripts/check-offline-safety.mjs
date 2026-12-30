@@ -4,6 +4,8 @@ import { createHash } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
+import { unzipSync } from "fflate";
+import { CHROME_EXTENSION_ARCHIVE } from "../build/chrome-extension.mjs";
 import {
   findRemoteSourceFindings,
   hasReviewedLocalGeoGonFrameSourceBinding,
@@ -14,6 +16,8 @@ const scanRoots = [
   path.join(root, "src"),
   path.join(root, "index.html"),
   path.join(root, "vite.config.ts"),
+  path.join(root, "extension"),
+  path.join(root, "build/chrome-extension.mjs"),
 ];
 const findings = await findRemoteSourceFindings(root, scanRoots);
 
@@ -122,6 +126,11 @@ if (viteSource.includes("input/tex/extensions")) {
   findings.push("vite.config.ts:1 optional MathJax TeX extensions must not be shipped");
 }
 const importPdfSource = await readFile(path.join(root, "src/lib/pdf/import-pdf.ts"), "utf8");
+const pdfRuntime = await readFile(path.join(root, "src/lib/pdf/runtime.ts"), "utf8");
+if (!pdfRuntime.includes('import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url"')
+  || !pdfRuntime.includes("GlobalWorkerOptions.workerSrc = withPdfWorkerMimeQuery(pdfWorkerUrl)")) {
+  findings.push("src/lib/pdf/runtime.ts:1 PDF.js must use its bundled local worker");
+}
 if (
   !importPdfSource.includes("standardFontDataUrl")
   || !importPdfSource.includes("./pdfjs/standard_fonts/")
@@ -183,6 +192,82 @@ if (appSource.includes("openExternalWebLink") || !appSource.includes("External l
 }
 const pdfLinkOverlaySource = await readFile(path.join(root, "src/components/PdfLinkOverlay.tsx"), "utf8");
 const offlineNetworkSource = await readFile(path.join(root, "src/lib/offline-network.ts"), "utf8");
+const settings = await readFile(path.join(root, "src/components/ChromeExtensionSettings.tsx"), "utf8");
+const extensionManifest = await readFile(path.join(root, "extension/manifest.json"));
+const manifest = JSON.parse(extensionManifest.toString());
+const launcher = await readFile(path.join(root, "extension/background.js"), "utf8");
+const speechLauncher = await readFile(path.join(root, "extension/mathjax-worker.js"), "utf8");
+if (!latexSource.includes('new Worker(localAssetUrl("./mathjax-worker.js"))')
+  || !speechLauncher.includes('new URL("./mathjax/sre/mathmaps", self.location.href)')
+  || !speechLauncher.includes('importScripts("./mathjax/sre/speech-worker.js")')
+  || speechLauncher.match(/importScripts\(/g)?.length !== 1) {
+  findings.push("extension/mathjax-worker.js:1 only the bundled MathJax speech engine and maps may load");
+}
+const manifestKeys = new Set(["manifest_version", "name", "version", "key", "minimum_chrome_version",
+  "description", "icons", "action", "background", "content_security_policy"]);
+if (manifest.manifest_version !== 3 || manifest.version !== packageSource.version
+  || !manifest.key || Object.keys(manifest).some((key) => !manifestKeys.has(key))
+  || manifest.background?.service_worker !== "background.js" || manifest.action?.default_popup
+  || manifest.content_security_policy?.extension_pages !==
+    "script-src 'self' 'wasm-unsafe-eval'; object-src 'none'; connect-src 'self'; frame-src 'self'; base-uri 'none'"
+  || !launcher.includes('chrome.runtime.getURL("index.html")')
+  || !launcher.includes("documentUrls: [editorUrl]")
+  || launcher.match(/chrome\.tabs\.query\s*\(/g)?.length !== 1
+  || !launcher.includes("chrome.tabs.query({ url: editorUrl })")
+  || !launcher.includes("documentUrl === editorUrl")
+  || !launcher.includes("chrome.tabs.create({ url: editorUrl })")
+  || /\b(?:fetch|importScripts|XMLHttpRequest|WebSocket)\b|https?:\/\//.test(launcher)) {
+  findings.push("extension: keep the permission-free local toolbar launcher and restrictive MV3 policy");
+}
+if (CHROME_EXTENSION_ARCHIVE !== "assets/patterdraw-chrome.zip"
+  || !settings.includes(`fetch("./${CHROME_EXTENSION_ARCHIVE}", {`)
+  || !settings.includes('mode: "same-origin"') || !settings.includes('redirect: "error"')
+  || !settings.includes('cache: "no-store"') || !viteSource.includes("createChromeExtensionArchive(")
+  || !mainSource.includes('window.location.protocol !== "chrome-extension:"')
+  || !offlineNetworkSource.includes('owner.protocol === "chrome-extension:" && !!owner.host')
+  || !offlineNetworkSource.includes("url.host === owner.host && !url.username && !url.password")) {
+  findings.push("Chrome assets and the on-demand ZIP must stay local to their own origins");
+}
+// A fresh checkout can run source checks alone. With a built distribution,
+// check the actual installer against the web worker's finalized asset list.
+const dist = path.join(root, "dist");
+if (await stat(path.join(dist, "index.html")).then(() => true, () => false)) {
+  try {
+    const worker = await readFile(path.join(dist, "service-worker.js"), "utf8");
+    const files = unzipSync(await readFile(path.join(dist, CHROME_EXTENSION_ARCHIVE)));
+    const runtime = ["PRECACHE", "CONTINUITY"].flatMap((name) =>
+      JSON.parse(worker.match(new RegExp(`^const ${name} = (.*);$`, "m"))[1]));
+    const extensionFiles = new Set(["manifest.json", "background.js", "mathjax-worker.js", ...Object.values(manifest.icons)]);
+    if (worker.includes(CHROME_EXTENSION_ARCHIVE)
+      || !extensionManifest.equals(files["manifest.json"])
+      || !Buffer.from(launcher).equals(files["background.js"])
+      || !Buffer.from(speechLauncher).equals(files["mathjax-worker.js"])
+      || [...extensionFiles].some((name) => !files[name]?.length)
+      || !files["licenses/THIRD_PARTY_NOTICES.md"] || !files["licenses/PatterDraw-LICENSE.txt"]
+      || Buffer.from(files["geogon/index.html"]).toString().includes('type="importmap"')) {
+      throw new Error("unexpected installer in the web cache, launcher, notices or GeoGon import map");
+    }
+    for (const entry of runtime) {
+      const name = entry.path.slice(2);
+      if (!files[name]) throw new Error("missing " + name);
+      extensionFiles.add(name);
+      // Only the pinned GeoGon import map and corresponding JS imports
+      // require a different representation under Chrome's CSP.
+      if (!/^geogon\/(?:index\.html|app\.js|build\/three-0\.185\.1\/(?:controls|lines)\/[^/]+\.js)$/.test(name)
+        && createHash("sha256").update(files[name]).digest("hex") !== entry.sha256) {
+        throw new Error("runtime bytes differ for " + name);
+      }
+    }
+    for (const name of Object.keys(files)) {
+      if (!extensionFiles.has(name)
+        && !/^(?:geogon(?:\/build\/three-0\.185\.1)?|licenses|pdfjs\/standard_fonts)\/(?:LICENSE[\w.-]*|[\w.-]+\.(?:md|txt))$/.test(name)) {
+        throw new Error("unexpected file " + name);
+      }
+    }
+  } catch (error) {
+    findings.push("Chrome extension bundle validation failed: " + error.message);
+  }
+}
 const pdfLinkSource = await readFile(path.join(root, "src/lib/pdf/page-links.ts"), "utf8");
 if (
   !pdfLinkOverlaySource.includes('state.activeTool.type === "selection"')

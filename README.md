@@ -17,6 +17,8 @@ This repository is intentionally independent from PolyPad. Nothing here patches 
 - Offline, no-AI Mermaid diagrams with explicit **Preview** and **Insert** actions. Flowchart, sequence, class, ER, and state diagrams become editable Excalidraw objects and can be reopened from a selected diagram.
 - Default-off experimental **3D GeoGon** tool workspace, bundled and integrity-pinned locally. Enable experimental Math Tools, build in the controlled dialog, then choose **Insert into PatterDraw** to add a sanitized vector image. Copy/paste and dropped GeoGon PNG/SVG files remain supported. Inserted views are ordinary local images included in autosave and `.patterdraw` backups; live board embeds remain disabled.
 - Browser autosave plus portable `.patterdraw` project files containing scene data and original PDF bytes. Existing `.canvasclassroom` files remain supported for import.
+- **Settings → Chrome extension → Download extension** packages this editor for offline use from the Chrome toolbar.
+- **Settings → Drawing → Board background** applies one of Excalidraw’s five paper colours to the board and its slides. Undo restores the previous colour. PDF backgrounds stay separate.
 - **Settings → Class blocks** opens B1, B2, B3 or B4 in one click. Each class starts with a blank board. Open a PDF inside the selected block and return to its own board, annotations and last PDF page later. The highlighted button shows the active class, even if you rename the project.
 - One project can hold up to 256 MiB of scene data and original PDFs. Recovery history has a separate 512 MiB allowance, and the Personal and Screenshot Libraries share 128 MiB. These limits use space as work is saved. Available disk space and the browser's quota can limit a save sooner.
 - One-click **Export all** downloads every object on the current board as a shareable PNG, including off-screen and off-page content. Editable Excalidraw scene data is embedded when the receiving image workflow preserves PNG metadata.
@@ -36,6 +38,26 @@ This repository is intentionally independent from PolyPad. Nothing here patches 
 - Source tests for import safety, project round trips, LaTeX validation, full-board export sizing, slide ordering, PDF page ordering, reordered PDF export, PowerPoint deck structure, and expanded PDF bounds.
 
 The Moodle activity is designed but not yet implemented. See [the Moodle boundary](moodle/mod_patterdraw/README.md) and [roadmap](docs/ROADMAP.md).
+
+## Keep PatterDraw in Chrome
+
+1. On the website, choose **Settings → Chrome extension → Download extension**. Unzip `PatterDraw-Chrome.zip` into a folder you’ll keep.
+2. In desktop Chrome 147 or newer, open `chrome://extensions`, turn on **Developer mode**, and choose **Load unpacked**. Select the folder containing `manifest.json`.
+3. Pin PatterDraw in Chrome’s Extensions menu. The toolbar icon opens a full editor tab or focuses the one already open. It works offline from the first launch and requests no site access.
+
+The website and extension keep separate autosaves, recent projects, class blocks, preferences and libraries. Use **Save** to download a `.patterdraw` project and **Open** in the other copy to transfer it. Keep backups before removing or updating an extension. For a manual update, close the editor, replace the files in the same folder with the new download, and click **Reload** on the extension card.
+
+Every `npm run build` creates `dist/assets/patterdraw-chrome.zip` from the finalized startup and feature assets plus an MV3 launcher, icons and license notices. The website requests this ZIP only when you click Download. The dev server serves the last build, so rebuild after source changes. The extension uses a packaged MathJax speech worker and relative imports for GeoGon. It skips the website’s service worker and duplicate continuity pack.
+
+Keep the public `key` in `extension/manifest.json` stable. It gives unpacked copies the same Chrome ID and storage origin across build folders. This is a local installation, with manual updates. No private signing key or Web Store account is needed. Keep the manifest version in sync with `package.json`.
+
+## Exchange editable drawings
+
+Use **More export options → Excalidraw file** for a whole active board or **Excalidraw selection** for selected objects, their labels and included frame contents. Open the resulting `.excalidraw` file in Excalidraw or PatterDraw. In PDF mode the whole drawing contains the current page as a locked image and all its annotations, including work outside the page. The other pages and original PDF bytes are excluded. A selection of just the annotations omits the background.
+
+New diagrams export as a complete selection. Timers and other classroom widgets include their labels and show the time at export. Only project calendar events are included. Reminders saved on this device stay private.
+
+Use **Save** for a full lesson with original PDFs, explicit page and slide order, editable classroom tools and project metadata. Native drawings keep visual elements but omit PatterDraw-specific controls and metadata.
 
 ## Switch classes
 
@@ -104,6 +126,13 @@ npm run test:browser:production
 npm audit --audit-level=high
 ```
 
+To exercise a real Memory Saver discard and restore, run
+`PATTERDRAW_TEST_CHROME=1 npm run test:browser:production -- --project=chromium chrome-extension.spec.ts`
+with current desktop Chrome installed. The test loads the Settings download
+in a temporary profile and checks that repeated toolbar clicks restore the
+same tab and saved lesson offline. The default launcher tests also simulate
+the discarded and closed tab cases without requiring installed Chrome.
+
 The packaged browser gate includes a cold-cache Chromium budget with its page
 target under 4x CPU throttling. A dedicated test-only server applies a shared
 10 Mbps/40 ms network profile and records every cold-start GET response for the document,
@@ -137,7 +166,7 @@ required for its verifier; they cannot be used to verify a final artifact. The
 normal build omits source maps; set `PATTERDRAW_SOURCEMAPS=true` only for a local
 diagnostic build that will not be published to students.
 
-The Vite build uses a relative base so `dist/` can be served from a static subdirectory or packaged into Moodle. Browsers still require an HTTP origin for workers and IndexedDB; opening `index.html` directly with `file://` is not a supported launch path.
+The Vite build uses a relative base so `dist/` can be served from a static subdirectory or packaged into Moodle. Use HTTP(S) for the website or load the unpacked Chrome extension. Opening `index.html` directly with `file://` is unsupported.
 “Offline-first” means the app makes no external requests and keeps work on the
 device. After the first successful packaged load, PatterDraw installs a
 versioned, bounded service worker. The small startup shell and the one-time

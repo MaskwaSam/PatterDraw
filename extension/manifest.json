@@ -1,0 +1,26 @@
+{
+  "manifest_version": 3,
+  "name": "PatterDraw",
+  "version": "0.1.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAs96vYyCGAa3GTXQ39LEUjc5sQoEAcLOD5q1ZFlH8ojxnv182fNKFdHYDSpwzxfn2IQ8jgw4mDXVd0/TDrwN5uYpdLMtzkDiLeRpUYFRqjiLxndtH7/GCr+IQNRw/BzuHMnrJzmYlpHHnkCmVlacdwkysYHb9ynov9jgq6DU41SZtwuATkmJ1yZa1FF5TTg1Y7+7yXAJRom1ttYGz+DUmmVpQaseBN1yB7eVUDmCSjR5BdMrs6GI9sd+r1g9zYmyKwZZ4u9zq6SuUFkxixzSyDuKUH8sxy3ySH49H934OvRCH4h1C6NY77cyY/iV4IABRUtkDOydXMLnU5kAp1dENuwIDAQAB",
+  "minimum_chrome_version": "147",
+  "description": "Open your offline whiteboard, slides and PDF annotations from the Chrome toolbar. Projects stay on this device.",
+  "icons": {
+    "16": "icons/16.png",
+    "32": "icons/32.png",
+    "48": "icons/48.png",
+    "128": "icons/128.png"
+  },
+  "action": {
+    "default_title": "Open PatterDraw",
+    "default_icon": {
+      "16": "icons/16.png",
+      "32": "icons/32.png",
+      "48": "icons/48.png"
+    }
+  },
+  "background": { "service_worker": "background.js" },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'none'; connect-src 'self'; frame-src 'self'; base-uri 'none'"
+  }
+}

@@ -3,12 +3,8 @@ import {
 } from "@excalidraw/excalidraw";
 import type { BinaryFileData, DataURL } from "@excalidraw/excalidraw/types";
 import type { FileId } from "@excalidraw/excalidraw/element/types";
-import {
-  GlobalWorkerOptions,
-  getDocument,
-  type PDFDocumentProxy,
-} from "pdfjs-dist";
-import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
+import type { PDFDocumentProxy } from "pdfjs-dist";
+import { getDocument } from "./runtime";
 import type {
   PdfDocumentSource,
   PdfPageWorkspace,
@@ -37,9 +33,6 @@ import {
   type PdfOperationPhase,
   type PdfOperationProgressCallback,
 } from "./operation-progress";
-import { withPdfWorkerMimeQuery } from "./worker-url";
-
-GlobalWorkerOptions.workerSrc = withPdfWorkerMimeQuery(pdfWorkerUrl);
 
 // PDF.js 6.2.108 still consumes these legacy hardening flags at runtime, but
 // its public DocumentInitParameters type no longer declares them. Keep the

@@ -8,6 +8,7 @@ export default defineConfig({
     "**/production-dist.spec.ts",
     "**/production-performance.spec.ts",
     "**/production-pdf-lifecycle.spec.ts",
+    "**/chrome-extension.spec.ts",
   ],
   forbidOnly: Boolean(process.env.CI),
   failOnFlakyTests: true,

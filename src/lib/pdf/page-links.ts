@@ -1,4 +1,4 @@
-import { getDocument } from "pdfjs-dist";
+import { getDocument } from "./runtime";
 import type { PageViewport } from "pdfjs-dist/types/src/display/page_viewport";
 import { MAX_PDF_BYTES, MAX_PDF_PAGES } from "../safety";
 import { hasPdfByteSignature, safePdfDocumentParameters } from "./import-pdf";

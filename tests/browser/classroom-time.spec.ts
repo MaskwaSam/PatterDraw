@@ -3364,7 +3364,7 @@ test("all frame clipboard routes keep device reminders private", async ({ page, 
     .not.toMatch(new RegExp(`${privateTitle}|${privateNote}`));
 });
 
-async function addImageExportCalendar(page: Page, context: BrowserContext) {
+async function addImageExportCalendar(page: Page, context: BrowserContext, kind: "calendar" | "dashboard" = "calendar") {
   test.setTimeout(120_000);
   await context.grantPermissions(["clipboard-read", "clipboard-write"], {
     origin: new URL(page.url()).origin,
@@ -3372,25 +3372,27 @@ async function addImageExportCalendar(page: Page, context: BrowserContext) {
   const privateTitle = "PRIVATE_DEVICE_IMAGE_EXPORT";
   const privateNote = "PRIVATE_DEVICE_IMAGE_EXPORT_NOTE";
   const publicTitle = "PUBLIC_PROJECT_IMAGE_EXPORT";
-  const dialog = await openWidgetDialog(page, "calendar");
+  const dialog = await openWidgetDialog(page, kind);
   await dialog.getByRole("button", { name: "Calendar", exact: true }).click();
   await dialog.getByRole("combobox", { name: "View", exact: true }).selectOption({ label: "Agenda" });
-  const today = await page.evaluate(() => {
+  // The Dashboard shows only one event per day. Make both layers visible.
+  const [today, tomorrow] = await page.evaluate(() => [0, 1].map((offset) => {
     const date = new Date();
+    date.setDate(date.getDate() + offset);
     return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
-  });
-  for (const [layer, title, note] of [
-    ["This project", publicTitle, "Public project image note"],
-    ["This device", privateTitle, privateNote],
+  }));
+  for (const [layer, title, note, date] of [
+    ["This project", publicTitle, "Public project image note", today],
+    ["This device", privateTitle, privateNote, kind === "dashboard" ? tomorrow : today],
   ]) {
     await dialog.getByRole("combobox", { name: "Save to", exact: true }).selectOption({ label: layer });
-    await dialog.getByLabel("Date", { exact: true }).fill(today);
+    await dialog.getByLabel("Date", { exact: true }).fill(date);
     await dialog.getByLabel("Title", { exact: true }).fill(title);
     await dialog.getByLabel("Optional note", { exact: true }).fill(note);
     await dialog.getByRole("button", { name: "Add event", exact: true }).click();
   }
-  await addOpenWidget(page, "calendar");
-  await waitForOnlyWidget(page, "calendar");
+  await addOpenWidget(page, kind);
+  await waitForOnlyWidget(page, kind);
   await expect.poll(() => liveSceneContainsText(page, privateTitle)).toBe(true);
 
   return { privateTitle, privateNote, publicTitle };
@@ -3408,6 +3410,97 @@ async function reloadWithoutDeviceEvents(page: Page, privateTitle: string) {
   await expect(page.locator(".editor-host .excalidraw"))
     .toBeVisible({ timeout: EDITOR_MOUNT_TIMEOUT });
   await expect.poll(() => liveSceneContainsText(page, privateTitle)).toBe(false);
+}
+
+async function downloadEditableDrawing(page: Page, selection: boolean) {
+  await page.getByRole("button", { name: "More export options", exact: true }).click();
+  const [download] = await Promise.all([
+    page.waitForEvent("download", { timeout: 20_000 }),
+    page.getByRole("button", { name: selection ? /^Excalidraw selection/ : /^Excalidraw file/ }).click(),
+  ]);
+  const json = (await downloadBytes(download)).toString("utf8");
+  const drawing = JSON.parse(json) as {
+    elements: StoredElement[];
+    files: Record<string, { dataURL: string }>;
+  };
+  return { json, drawing };
+}
+
+async function addEditableTimer(page: Page) {
+  const dialog = await openWidgetDialog(page, "timer");
+  await dialog.getByLabel("Widget label", { exact: true }).fill("Quick check");
+  await dialog.getByRole("button", { name: "Timer", exact: true }).click();
+  await dialog.getByLabel("Timer hours", { exact: true }).fill("0");
+  await dialog.getByLabel("Timer minutes", { exact: true }).fill("3");
+  await dialog.getByLabel("Timer seconds", { exact: true }).fill("0");
+  await addOpenWidget(page, "timer");
+  const overlay = page.getByTestId("classroom-time-overlay");
+  await expect(overlay.getByRole("button", { name: "Start", exact: true })).toBeVisible();
+  return overlay;
+}
+
+test("immediate selection export includes the complete timer after insert and edit", async ({ page }) => {
+  const overlay = await addEditableTimer(page);
+  for (const label of ["Quick check", "Updated check"]) {
+    if (label === "Updated check") {
+      await overlay.getByRole("button", { name: "Customize", exact: true }).click();
+      const dialog = page.getByRole("dialog", { name: "Customize Timer", exact: true });
+      await dialog.getByLabel("Widget label", { exact: true }).fill(label);
+      await dialog.getByRole("button", { name: "Save changes", exact: true }).click();
+      await expect(dialog).toHaveCount(0);
+    }
+    const { drawing } = await downloadEditableDrawing(page, true);
+    expect(drawing.elements.filter((element) => element.type === "text").map((element) => element.text).sort())
+      .toEqual(["03:00", label, "idle"]);
+    const images = drawing.elements.filter((element) => element.type === "image");
+    expect(images).toHaveLength(1);
+    expect(Object.keys(drawing.files)).toEqual([images[0].fileId]);
+    expect(drawing.elements.every((element) => !element.customData)).toBe(true);
+  }
+});
+
+test("editable exports refresh the countdown without autosaving ticks", async ({ page }) => {
+  const overlay = await addEditableTimer(page);
+  await overlay.getByRole("button", { name: "Start", exact: true }).click();
+  await expect.poll(async () => (await waitForOnlyWidget(page, "timer")).runtime?.status).toBe("running");
+  const deadline = (await waitForOnlyWidget(page, "timer")).runtime?.deadlineMs;
+  if (typeof deadline !== "number") throw new Error("Missing timer deadline.");
+  await expect(page.getByText("Saved locally", { exact: true })).toBeVisible();
+  const revision = await keyvalValue(page, AUTOSAVE_REVISION_KEY);
+  expect(revision).toBeDefined();
+  await page.clock.setFixedTime(deadline - 145_000);
+  await expect.poll(() => liveWidgetRoleText(page, "primary-value")).toBe("02:25");
+  for (const selection of [false, true]) {
+    const { drawing } = await downloadEditableDrawing(page, selection);
+    expect(drawing.elements).toContainEqual(expect.objectContaining({ text: "02:25", originalText: "02:25" }));
+    expect(drawing.elements.every((element) => !element.customData)).toBe(true);
+    expect(await liveWidgetRoleText(page, "primary-value")).toBe("02:25");
+    expect(await keyvalValue(page, AUTOSAVE_REVISION_KEY)).toEqual(revision);
+  }
+});
+
+for (const kind of ["calendar", "dashboard"] as const) {
+  test(`editable board and selection exports keep project events and omit device-only reminders on a ${kind}`, async ({ page, context }) => {
+    const { publicTitle, privateTitle, privateNote } = await addImageExportCalendar(page, context, kind);
+    for (const selection of [false, true]) {
+      if (kind === "calendar") {
+        await focusEditorForClipboard(page);
+        await page.keyboard.press("ControlOrMeta+a");
+      }
+      const { json, drawing } = await downloadEditableDrawing(page, selection);
+      expect(drawing.elements.some((element) => element.text?.includes(publicTitle))).toBe(true);
+      expect(drawing.elements.every((element) => !element.customData)).toBe(true);
+      const svgSources = Object.values(drawing.files)
+        .filter((file) => file.dataURL.startsWith("data:image/svg+xml;base64,"))
+        .map((file) => Buffer.from(file.dataURL.split(",")[1], "base64").toString("utf8"));
+      for (const source of [json, ...svgSources]) {
+        expect(source).not.toContain(privateTitle);
+        expect(source).not.toContain(privateNote);
+      }
+      // Export must leave the teacher's local view intact.
+      await expect.poll(() => liveSceneContainsText(page, privateTitle)).toBe(true);
+    }
+  });
 }
 
 test("selected frame PNG and SVG omit geometrically overlapping unframed device rows", async ({ page, context }) => {

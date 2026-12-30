@@ -151,6 +151,8 @@ import {
   sanitizeLibraryItems,
   saveLibraryItems,
 } from "./lib/library-persistence";
+// Save, Open and conflict recovery must work after the first disconnect,
+// even on browsers without a service worker or a populated offline cache.
 import { decodeProjectFile, encodePreparedProjectFile } from "./lib/project-file";
 import type { AutosaveHistorySummary } from "./lib/autosave-history";
 import type { PdfImportRecovery } from "./lib/pdf/import-compatibility";
@@ -1547,11 +1549,20 @@ function serializedSceneFromChange(
   files: BinaryFiles,
   { preserveDeleted, undoPage }: Pick<PendingScenePersistence, "preserveDeleted" | "undoPage">,
 ): SerializedScene {
-  const exported = JSON.parse(serializeAsJSON(elements, appState, files, "local")) as {
+  // Keep Excalidraw's own export filtering and JSON normalization. An image
+  // data URL is already an immutable string, so don't stringify and parse its
+  // megabytes on each edit. Restore only the files the serializer selected.
+  const metadata = Object.fromEntries(Object.entries(files).map(([id, file]) => (
+    [id, { ...file, dataURL: "" as DataURL }]
+  ))) as BinaryFiles;
+  const exported = JSON.parse(serializeAsJSON(elements, appState, metadata, "local")) as {
     elements: readonly Record<string, unknown>[];
     appState: Record<string, unknown>;
     files: Record<string, Record<string, unknown>>;
   };
+  for (const [id, file] of Object.entries(exported.files ?? {})) {
+    file.dataURL = files[id as FileId]?.dataURL;
+  }
   // Theme and grid visibility are device preferences. Excalidraw serializes
   // them by default, so remove only those toggles while retaining scene data
   // such as the configured grid size and background colour.
@@ -1582,15 +1593,26 @@ function serializedSceneFromChange(
     elements: exported.elements,
     appState: exported.appState,
     files: exported.files || {},
-  });
+  }, files as unknown as SerializedScene["files"]);
 }
 
-function serializedPersistableAppState(
-  elements: readonly ExcalidrawElement[],
-  appState: AppState,
-  files: BinaryFiles,
-): Record<string, unknown> {
-  const exported = JSON.parse(serializeAsJSON(elements, appState, files, "local")) as {
+// updateScene merges partial app state. Replace group and element selection
+// together so commands on a new object cannot act on a previous group.
+function replacementSelection(
+  ids: readonly string[],
+  groupId?: string,
+): Pick<AppState, "selectedElementIds" | "selectedGroupIds" | "editingGroupId"> {
+  return {
+    selectedElementIds: Object.fromEntries(ids.map((id) => [id, true] as const)),
+    selectedGroupIds: groupId ? { [groupId]: true } : {},
+    editingGroupId: null,
+  };
+}
+
+function serializedPersistableAppState(appState: AppState): Record<string, unknown> {
+  // Excalidraw filters appState independently. The hydration fence compares
+  // elements and files separately, so neither belongs in this serialization.
+  const exported = JSON.parse(serializeAsJSON([], appState, {}, "local")) as {
     appState: Record<string, unknown>;
   };
   // Theme and grid visibility are device preferences. Excalidraw keeps both
@@ -1684,11 +1706,7 @@ export function snapshotSceneHydrationChange(
   return {
     sceneId: pending.sceneId,
     elements: structuredClone(pending.elements),
-    appState: serializedPersistableAppState(
-      pending.elements,
-      pending.appState,
-      pending.files,
-    ),
+    appState: serializedPersistableAppState(pending.appState),
     // BinaryFileData is flat and its potentially large dataURL is an
     // immutable string. Clone each record to sever mutable object aliases
     // without duplicating the encoded image bytes.
@@ -1706,7 +1724,7 @@ export function hydrationChangeMatchesSnapshot(
     && serializedValuesEqual(pending.elements, snapshot.elements)
     && serializedValuesEqual(pending.files, snapshot.files)
     && serializedValuesEqual(
-      serializedPersistableAppState(pending.elements, pending.appState, pending.files),
+      serializedPersistableAppState(pending.appState),
       snapshot.appState,
     );
 }
@@ -1722,8 +1740,8 @@ export function hydrationChangesMatch(
     // This retains real zoom/pan edits made during hydration while ignoring
     // transient selection, pointer, dialog, and layout state.
     && serializedValuesEqual(
-      serializedPersistableAppState(left.elements, left.appState, left.files),
-      serializedPersistableAppState(right.elements, right.appState, right.files),
+      serializedPersistableAppState(left.appState),
+      serializedPersistableAppState(right.appState),
     );
 }
 
@@ -6767,7 +6785,7 @@ export default function App() {
         }
         api.setActiveTool({ type: "selection" });
         api.updateScene({
-          appState: { selectedElementIds: { [element.id]: true } },
+          appState: replacementSelection([element.id]),
           captureUpdate: CaptureUpdateAction.NEVER,
         });
         api.scrollToContent(element, { animate: true, duration: 250 });
@@ -6800,7 +6818,12 @@ export default function App() {
     // Legacy projects may contain a wrapper-owned custom tool marker, but the
     // corresponding pointer overlay is React state and is not persisted.
     // Normalize a clone on read so hydration cannot revive a dead tool.
-    const hydratedAppState = { ...scene.appState };
+    // Excalidraw merges missing keys. A blank board must not inherit the
+    // previous board's paper colour when switching projects or PDF pages.
+    const hydratedAppState: Record<string, unknown> = {
+      viewBackgroundColor: DEFAULT_BOARD_APPEARANCE.viewBackgroundColor,
+      ...scene.appState,
+    };
     // Some generated scenes (notably PDF pages) intentionally omit activeTool.
     // Excalidraw merges absent app-state keys, so an outgoing wrapper custom
     // tool would otherwise survive even though its React overlay was torn down.
@@ -7293,8 +7316,6 @@ export default function App() {
       return;
     }
     const fencedSceneId = activeSceneIdRef.current;
-    const elementFingerprint = classroomTimeElementFingerprint(elements);
-    const fileFingerprint = classroomTimeFileFingerprint(files);
     const tickFenceIndex = classroomTimeTickFenceRef.current.findIndex((fence) => (
       classroomTimeTickFenceMatches(fence, fencedSceneId, elements, files)
     ));
@@ -7446,16 +7467,21 @@ export default function App() {
     }
     const sceneId = activeSceneIdRef.current;
     if (!sceneId) return;
-    const ungroupedOwnerId = elements.reduce<string | null>((ownerId, element) => {
-      if (ownerId || element.isDeleted) return ownerId;
-      const classroomOwnerId = classroomTimeWidgetOwnerId(element);
-      return classroomOwnerId && !element.groupIds.includes(classroomOwnerId)
-        ? classroomOwnerId
-        : null;
-    }, null);
     const currentProject = projectRef.current;
     const persistedAlarmScene = currentProject?.scenes[sceneId];
-    if (api && currentProject && persistedAlarmScene && !alarmAuthorityPrepared) {
+    // Check both sides. Removing the last timer must still cancel its alarm,
+    // while ordinary drawing shouldn't read the registry or build job maps.
+    const hasTimeMarkers = elements.some((element) => element.customData?.classroomTimeWidget);
+    if (api && currentProject && persistedAlarmScene && !alarmAuthorityPrepared
+      && (hasTimeMarkers || (persistedAlarmScene.elements as unknown as readonly ExcalidrawElement[])
+        .some((element) => element.customData?.classroomTimeWidget))) {
+      const ungroupedOwnerId = elements.reduce<string | null>((ownerId, element) => {
+        if (ownerId || element.isDeleted) return ownerId;
+        const classroomOwnerId = classroomTimeWidgetOwnerId(element);
+        return classroomOwnerId && !element.groupIds.includes(classroomOwnerId)
+          ? classroomOwnerId
+          : null;
+      }, null);
       const now = Date.now();
       const alarmElements = ungroupedOwnerId
         ? ungroupClassroomTimeWidget(
@@ -7512,6 +7538,7 @@ export default function App() {
       }
       const cancellationIdentities = [...cancellationByKey.values()];
       if (cancellationIdentities.length) {
+        const fileFingerprint = classroomTimeFileFingerprint(files);
         const cancellationExpectation = classroomAlarmCancellationExpectation(
           previousDescriptors,
           cancellationIdentities,
@@ -7527,7 +7554,7 @@ export default function App() {
           activeSceneId: sceneId,
           hydrationGeneration: sceneHydrationGenerationRef.current,
           operationGeneration: classroomTimeAsyncOperationGenerationRef.current,
-          elementFingerprint,
+          elementFingerprint: classroomTimeElementFingerprint(elements),
           fileFingerprint,
         };
         void (async () => {
@@ -7642,7 +7669,9 @@ export default function App() {
       }
     }
     const currentProjectId = projectRef.current?.id;
-    if (currentProjectId) {
+    if (currentProjectId && (hasTimeMarkers
+      || classroomTimeSchedulerIndexRef.current.projectId !== currentProjectId
+      || classroomTimeSchedulerIndexRef.current.scenes.has(sceneId))) {
       const nextSchedulerIndex = updateClassroomTimeSchedulerSceneIndex(
         classroomTimeSchedulerIndexRef.current,
         currentProjectId,
@@ -9971,6 +10000,35 @@ export default function App() {
     }
   }, [commitCurrentLiveScenePersistence]);
 
+  const runExcalidrawExport = useCallback(async (selectionOnly: boolean) => {
+    if (!api || switchingSceneRef.current) return;
+    setExportOpen(false);
+    setBusyMessage("Preparing editable drawing…");
+    try {
+      const capturedAt = Date.now();
+      const { selectedElementIds, selectedGroupIds } = api.getAppState();
+      const selection = selectionOnly
+        ? { selectedElementIds: { ...selectedElementIds }, selectedGroupIds: { ...selectedGroupIds } }
+        : undefined;
+      // Use the same current, project-only snapshot as Save. This also
+      // restores canonical PDF pixels instead of device-only dark previews.
+      const current = commitCurrentLiveScenePersistence();
+      if (!current || current.activeSceneId !== hydratedSceneIdRef.current) {
+        throw new Error("Wait for the current drawing to open, then try again.");
+      }
+      const scene = current.scenes[current.activeSceneId];
+      await afterNextPaint();
+      const { exportExcalidrawScene } = await import("./lib/export-excalidraw");
+      const blob = exportExcalidrawScene(scene, selection, { capturedAt, projectCalendar: current.projectCalendar });
+      const suffix = selectionOnly ? "-selection" : scene.pdfPage ? "-page" : "";
+      downloadBlob(blob, safeFileStem(current.title) + suffix + ".excalidraw");
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusyMessage(null);
+    }
+  }, [api, commitCurrentLiveScenePersistence]);
+
   const runFullBoardExport = useCallback(async () => {
     if (!api || !project) return;
     setExportOpen(false);
@@ -10238,7 +10296,7 @@ export default function App() {
       }
       api.updateScene({
         elements: reconciled.elements,
-        appState: anchorId ? { selectedElementIds: { [anchorId]: true } } : undefined,
+        appState: anchorId ? replacementSelection([anchorId]) : undefined,
         captureUpdate,
       });
       commitLiveScenePersistence(sceneId, true);
@@ -10601,7 +10659,7 @@ export default function App() {
       api.setActiveTool({ type: "selection" });
       api.updateScene({
         elements: reconciled.elements,
-        appState: { selectedElementIds: { [created.anchorId]: true } },
+        appState: replacementSelection([created.anchorId]),
         captureUpdate: CaptureUpdateAction.IMMEDIATELY,
       });
       commitLiveScenePersistence(sceneId, true);
@@ -11059,7 +11117,7 @@ export default function App() {
       const anchorId = duplicated.find((element) => classroomTimeWidgetMetadata(element) !== null)?.id;
       api.updateScene({
         elements,
-        appState: anchorId ? { selectedElementIds: { [anchorId]: true } } : undefined,
+        appState: anchorId ? replacementSelection([anchorId]) : undefined,
         captureUpdate: CaptureUpdateAction.IMMEDIATELY,
       });
       commitLiveScenePersistence(sceneId, true);
@@ -11981,7 +12039,6 @@ export default function App() {
         addCheckedImageFiles([file], elements);
         api.updateScene({
           elements,
-          appState: { selectedElementIds: { [target.id]: true } },
           captureUpdate: CaptureUpdateAction.IMMEDIATELY,
         });
         focusAfterMathToolsRef.current = "editor";
@@ -12054,7 +12111,7 @@ export default function App() {
       api.setActiveTool({ type: "selection" });
       api.updateScene({
         elements,
-        appState: { selectedElementIds: Object.fromEntries(insertedElements.map((element) => [element.id, true])) },
+        appState: replacementSelection(insertedElements.map((element) => element.id)),
         captureUpdate: CaptureUpdateAction.IMMEDIATELY,
       });
       focusAfterMathToolsRef.current = "editor";
@@ -12229,7 +12286,7 @@ export default function App() {
         });
         api.updateScene({
           elements: [...api.getSceneElementsIncludingDeleted(), ...transformed],
-          appState: { selectedElementIds: Object.fromEntries(transformed.map((element) => [element.id, true])) },
+          appState: replacementSelection(transformed.map((element) => element.id)),
           captureUpdate: CaptureUpdateAction.IMMEDIATELY,
         });
         api.setToast({ message: `${transformed.length} transformed cop${transformed.length === 1 ? "y" : "ies"} added.` });
@@ -12267,7 +12324,7 @@ export default function App() {
         api.setActiveTool({ type: "selection" });
         api.updateScene({
           elements: [...api.getSceneElementsIncludingDeleted(), ...elements],
-          appState: { selectedElementIds: Object.fromEntries(elements.map((element) => [element.id, true])) },
+          appState: replacementSelection(elements.map((element) => element.id), generated.metadata.centerMark ? groupId : undefined),
           captureUpdate: CaptureUpdateAction.IMMEDIATELY,
         });
         api.setToast({ message: "Editable compass circle added." });
@@ -12354,7 +12411,9 @@ export default function App() {
       addCheckedImageFiles([file], nextElements);
       api.updateScene({
         elements: nextElements,
-        appState: { selectedElementIds: { [equation.id]: true } },
+        // An in-place edit keeps the existing selection, including any
+        // selected group. Only a new equation replaces that selection.
+        appState: target ? undefined : replacementSelection([equation.id]),
         captureUpdate: CaptureUpdateAction.IMMEDIATELY,
       });
       api.setToast({ message: target ? "Equation updated." : "Equation added to the board." });
@@ -12441,7 +12500,7 @@ export default function App() {
       ];
       api.updateScene({
         elements: nextElements,
-        appState: { selectedElementIds: { [diagramElements[0].id]: true } },
+        appState: replacementSelection(diagramElements.map((element) => element.id), diagramId),
         captureUpdate: CaptureUpdateAction.IMMEDIATELY,
       });
       api.scrollToContent(diagramElements, {
@@ -13747,7 +13806,7 @@ export default function App() {
       api.setActiveTool({ type: "selection" });
       api.updateScene({
         elements,
-        appState: { selectedElementIds: { [image.id]: true } },
+        appState: replacementSelection([image.id]),
         captureUpdate: CaptureUpdateAction.IMMEDIATELY,
       });
       api.setToast({ message: viewportPoint ? "Screenshot placed on the canvas." : "Screenshot inserted at the center." });
@@ -13885,7 +13944,7 @@ export default function App() {
       api.setActiveTool({ type: "selection" });
       api.updateScene({
         elements,
-        appState: { selectedElementIds: { [image.id]: true } },
+        appState: replacementSelection([image.id]),
         captureUpdate: CaptureUpdateAction.IMMEDIATELY,
       });
       return true;
@@ -16808,6 +16867,13 @@ export default function App() {
           onFeaturePreferenceChange={setFeaturePreference}
           onPdfPreferenceChange={setPdfPreference}
           onThemePreferenceChange={setThemePreference}
+          boardBackground={workspaceMode !== "pdf" && api && !isSceneInputBlocked
+            ? api.getAppState().viewBackgroundColor : undefined}
+          onBoardBackgroundChange={(viewBackgroundColor) => {
+            if (!api || switchingSceneRef.current || workspaceModeRef.current === "pdf"
+              || currentSceneRef.current?.pdfPage || api.getAppState().viewBackgroundColor === viewBackgroundColor) return;
+            api.updateScene({ appState: { viewBackgroundColor }, captureUpdate: CaptureUpdateAction.IMMEDIATELY });
+          }}
           onOpenShortcutHelp={openShortcutHelp}
           onOpenRecentProjects={openRecentProjects}
           activeClassBlock={activeClass?.projectId === project.id ? activeClass.block : undefined}
@@ -17461,13 +17527,24 @@ export default function App() {
         <div className="modal-backdrop" role="presentation" onMouseDown={closeExportDialog}>
           <section ref={exportDialogRef} className="export-dialog" role="dialog" aria-modal="true" aria-labelledby="export-title" tabIndex={-1} onMouseDown={(event) => event.stopPropagation()}>
             <h2 id="export-title">More exports</h2>
-            <p>Export the current board, presentation frames, or imported PDF pages.</p>
+            <p>Use Save for a complete project. Equations and classroom tools become static objects in .excalidraw files.</p>
             <button type="button" onClick={openNativeImageExport} disabled={!api?.getSceneElements().length}>
               <strong>Export image…</strong><span>Use Excalidraw’s image options for a selection or the complete active scene.</span>
             </button>
             <button type="button" onClick={() => void runFullBoardExport()} disabled={!api?.getSceneElements().length}>
               <strong>Full board PNG</strong><span>Everything on this board, including content outside the window. Editable scene data is embedded when supported.</span>
             </button>
+            <button type="button" onClick={() => void runExcalidrawExport(false)} disabled={isSceneInputBlocked || !api?.getSceneElements().length}>
+              <strong>Excalidraw file</strong>
+              <span>{workspaceMode === "pdf"
+                ? "Current page as a locked image with editable annotations, including off-page work."
+                : "An editable .excalidraw drawing of the whole board, including off-screen work."}</span>
+            </button>
+            {api && Object.values(api.getAppState().selectedElementIds).some(Boolean) && (
+              <button type="button" onClick={() => void runExcalidrawExport(true)} disabled={isSceneInputBlocked}>
+                <strong>Excalidraw selection</strong><span>Only the selected objects and their labels as an editable .excalidraw file.</span>
+              </button>
+            )}
             {workspaceMode === "slides" && (
               <>
                 <button type="button" onClick={() => void runPdfExport("slides")} disabled={!project.slideOrder.length}>

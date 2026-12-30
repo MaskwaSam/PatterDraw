@@ -3238,6 +3238,36 @@ describe("scene hydration persistence equality", () => {
     files: {},
   } as unknown as PendingScene);
 
+  it("keeps binary data out of the serializer while detaching live file records", async () => {
+    const { serializeAsJSON } = await import("@excalidraw/excalidraw");
+    const project = createBlankProject();
+    const file = { id: "photo", dataURL: "data:image/png;base64,AAAA", mimeType: "image/png", created: 10 };
+    const change = {
+      ...pending({ viewBackgroundColor: "#fdf8f6" }),
+      sceneId: project.activeSceneId,
+      elements: [{ id: "element", type: "image", fileId: "photo" }],
+      files: { photo: file },
+    } as unknown as PendingScene;
+    const snapshot = snapshotSceneHydrationChange(change);
+    expect(hydrationChangeMatchesSnapshot(change, snapshot)).toBe(true);
+    expect(serializeAsJSON).toHaveBeenLastCalledWith([], change.appState, {}, "local");
+    const saved = projectWithPendingScene(project, change)!.scenes[change.sceneId];
+    expect(serializeAsJSON).toHaveBeenLastCalledWith(change.elements, change.appState, {
+      photo: { ...file, dataURL: "" },
+    }, "local");
+    expect(saved.files.photo).toEqual(file);
+    expect(saved.files.photo).not.toBe(file);
+    expect(saved.appState.viewBackgroundColor).toBe("#fdf8f6");
+    file.dataURL = "data:image/png;base64,AA A";
+    expect(hydrationChangeMatchesSnapshot(change, snapshot)).toBe(false);
+    expect(saved.files.photo.dataURL).toBe("data:image/png;base64,AAAA");
+    const invalid = projectWithPendingScene(project, change)!.scenes[change.sceneId];
+    expect(invalid.files).toEqual({});
+    expect(invalid.elements).toHaveLength(0);
+    file.dataURL = "data:image/png;base64,AQID";
+    expect(projectWithPendingScene(project, change)!.scenes[change.sceneId].files.photo).toEqual(file);
+  });
+
   it("keeps a persistable zoom or pan edit made between hydration paints", () => {
     expect(hydrationChangesMatch(
       pending({ scrollX: 0, scrollY: 0, zoom: { value: 1 }, theme: "light" }),

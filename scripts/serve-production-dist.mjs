@@ -88,6 +88,7 @@ const contentTypes = {
   ".txt": "text/plain; charset=utf-8",
   ".wasm": "application/wasm",
   ".woff2": "font/woff2",
+  ".zip": "application/zip",
 };
 
 // Test-only packaged performance profile. Enforcing it at the HTTP server

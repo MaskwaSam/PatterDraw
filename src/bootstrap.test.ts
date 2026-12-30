@@ -69,6 +69,9 @@ afterEach(() => {
 describe("bootstrap capability preflight", () => {
   it("accepts the browser surfaces required by the offline entrypoint", () => {
     expect(getMissingBootstrapCapabilities(completeEnvironment())).toEqual([]);
+    expect(getMissingBootstrapCapabilities({
+      ...completeEnvironment(), location: { protocol: "chrome-extension:" },
+    })).toEqual([]);
   });
 
   it("reports missing surfaces in a stable, user-readable order", () => {

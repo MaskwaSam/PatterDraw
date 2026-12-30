@@ -205,6 +205,11 @@ export function collectOfflineAppShellPaths(bundle) {
     if (visited.has(key)) continue;
     visited.add(key);
 
+    // The renderer itself used to reach the blank board through the PDF
+    // preview helpers. Its chunk can have a generic or shared output name.
+    if (next.chunk.moduleIds?.some((id) => /(?:^|[\\/])pdfjs-dist[\\/]build[\\/]pdf\.mjs(?:$|\?)/.test(id))) {
+      fail(`the PDF.js renderer must stay lazy, found it in ${next.chunk.fileName}`);
+    }
     const metadata = next.chunk.viteMetadata;
     for (const fileName of metadata?.importedCss || []) selected.add(fileName);
     for (const fileName of metadata?.importedAssets || []) {

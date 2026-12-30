@@ -23,6 +23,20 @@ describe("offline network policy", () => {
     expect(isAllowedOfflineUrl("javascript:alert(1)", base)).toBe(false);
   });
 
+  it("allows only this extension's own packaged resources in the extension", () => {
+    const root = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/";
+    const extension = root + "index.html";
+    expect(isAllowedOfflineUrl("./assets/editor.js", extension)).toBe(true);
+    expect(isAllowedOfflineUrl(root + "mathjax/tex-svg.js", extension)).toBe(true);
+    expect(isAllowedOfflineUrl("chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/a", extension)).toBe(false);
+    expect(isAllowedOfflineUrl("chrome-extension:///a", extension)).toBe(false);
+    expect(isAllowedOfflineUrl("https://classroom.local/assets/a.js", extension)).toBe(false);
+    expect(isAllowedOfflineUrl(root, base)).toBe(false);
+    expect(isAllowedOfflineUrl(root, "file:///index.html")).toBe(false);
+    expect(filterOfflineFontSources("url('./font.woff2'), url('https://example.org/font')", extension))
+      .toBe("url('./font.woff2')");
+  });
+
   it("removes remote fallback fonts while keeping local font sources", () => {
     const sources = "url('https://classroom.local/excalidraw-assets/fonts/default.woff2') format('woff2'), url('https://esm.sh/fallback.woff2') format('woff2')";
     expect(filterOfflineFontSources(sources, base)).toBe("url('https://classroom.local/excalidraw-assets/fonts/default.woff2') format('woff2')");

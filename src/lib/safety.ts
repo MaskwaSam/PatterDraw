@@ -155,11 +155,20 @@ export function canonicalizePersistedWrapperTool(appState: Record<string, unknow
   };
 }
 
-function sanitizeSceneAfterStructureCheck(scene: SerializedScene): SerializedScene {
+function sanitizeSceneAfterStructureCheck(
+  scene: SerializedScene,
+  liveFiles?: SerializedScene["files"],
+): SerializedScene {
   const safe = clone(scene);
   safe.files = Object.fromEntries(Object.entries(safe.files).flatMap(([id, file]) => {
-    if (!file || typeof file !== "object" || !isSafeLocalImageSource(file.dataURL, file)) return [];
-    const dataURL = canonicalizeCanvasEncodedGifDataUrl(file.dataURL, file);
+    if (!file || typeof file !== "object") return [];
+    // Snapshots are new objects on each edit. Reuse the parser's WeakMap
+    // through the live record only for matching content. The parser also
+    // checks the entire normalized URL, even if a record mutated in place.
+    const live = liveFiles && Object.hasOwn(liveFiles, id) ? liveFiles[id] : undefined;
+    const cacheKey = live && live.dataURL === file.dataURL ? live : file;
+    if (!isSafeLocalImageSource(file.dataURL, cacheKey)) return [];
+    const dataURL = canonicalizeCanvasEncodedGifDataUrl(file.dataURL, cacheKey);
     return [[id, dataURL === file.dataURL ? file : {
       ...file,
       dataURL,
@@ -257,12 +266,12 @@ function stripProjectCalendarTransferCaches(scene: SerializedScene): void {
   });
 }
 
-export function sanitizeScene(scene: SerializedScene): SerializedScene {
+export function sanitizeScene(scene: SerializedScene, liveFiles?: SerializedScene["files"]): SerializedScene {
   // This is intentionally before structuredClone: a hostile native scene can
   // otherwise force a second deep traversal before the sanitizer has a chance
   // to reject its shape.
   assertSceneStructure(scene, { label: "Scene" });
-  return sanitizeSceneAfterStructureCheck(scene);
+  return sanitizeSceneAfterStructureCheck(scene, liveFiles);
 }
 
 export function sanitizeProject(project: ClassroomProject): ClassroomProject {

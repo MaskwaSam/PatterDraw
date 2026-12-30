@@ -274,6 +274,15 @@ test("selects the startup closure but leaves feature-only dynamic chunks lazy", 
   assert.match(manifest.version, /^[0-9a-f]{20}$/);
 });
 
+test("keeps the PDF.js renderer out of the blank board even in a shared chunk", () => {
+  const bundle = fixtureBundle();
+  const pdf = "/checkout/node_modules/pdfjs-dist/build/pdf.mjs";
+  bundle["assets/pdf-export-12345678.js"].moduleIds = [pdf];
+  assert.doesNotThrow(() => collectOfflineAppShellPaths(bundle));
+  bundle["assets/editor-12345678.js"].moduleIds = [pdf];
+  assert.throws(() => collectOfflineAppShellPaths(bundle), /PDF\.js renderer must stay lazy/);
+});
+
 test("changes the cache version when startup bytes change", () => {
   const first = collectOfflineAppShell(fixtureBundle());
   const changed = fixtureBundle();

@@ -558,7 +558,9 @@ describe("PatterDraw autosave persistence", () => {
         writerId: "tab-a",
         sequence: 2,
       },
-    )).resolves.toMatchObject({ writerId: "tab-a", revision: expect.any(String) });
+    )).resolves.toMatchObject({
+      writerId: "tab-a", revision: expect.any(String), manifestHash: autosaveManifestHash(next),
+    });
 
     expect(transaction.puts).toEqual([
       "patterdraw:autosave:project:v1",

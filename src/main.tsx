@@ -62,7 +62,10 @@ async function bootstrap(root: Root, mount: HTMLElement): Promise<void> {
     // Registration is optional and deferred until window load. A new worker
     // may install in the background, but it never replaces the code beneath
     // this open classroom lesson or forces a reload.
-    if (import.meta.env.PROD) installOfflineAppShellExperience();
+    // Chrome already installed every asset and owns the extension's worker.
+    if (import.meta.env.PROD && window.location.protocol !== "chrome-extension:") {
+      installOfflineAppShellExperience();
+    }
   } catch (error) {
     showFatal({ kind: "bootstrap", error });
   }

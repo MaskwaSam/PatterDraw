@@ -24,6 +24,7 @@ export default defineConfig({
     crossEnginePdfLifecycleSpec,
     imageEmbedSafetySpec,
     "**/pdf-links.spec.ts",
+    "**/chrome-extension.spec.ts",
   ],
   // Packaged PDF/MathJax flows and cross-engine page setup are intentionally
   // serial. Allow constrained CI hosts time to finish without accepting a

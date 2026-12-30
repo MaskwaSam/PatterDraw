@@ -6,6 +6,7 @@ import { fileURLToPath, URL } from "node:url";
 import { readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Plugin } from "vite";
+import { CHROME_EXTENSION_ARCHIVE, createChromeExtensionArchive } from "./build/chrome-extension.mjs";
 import {
   collectOfflineAppShellPaths,
   collectOfflineContinuityPathsFromFiles,
@@ -348,6 +349,10 @@ function offlineAppShellBundle(): Plugin {
           if (!generated.continuityPack || !generated.continuityPackSource) {
             throw new Error("offline-app-shell: the finalized continuity pack is missing");
           }
+          const archive = await createChromeExtensionArchive(
+            directory, [...generated.entries, ...generated.continuityEntries],
+          );
+          await writeOutputAtomically(path.join(directory, CHROME_EXTENSION_ARCHIVE), archive);
           await writeOutputAtomically(
             path.join(directory, generated.continuityPack.path.slice(2)),
             generated.continuityPackSource,
@@ -370,6 +375,26 @@ export default defineConfig({
   base: "./",
   plugins: [
     react(),
+    {
+      name: "serve-built-chrome-extension",
+      // Development must serve compiled production assets, never the dev
+      // server's module graph or its live-reload client.
+      configureServer(server) {
+        server.middlewares.use(async (request, response, next) => {
+          if (request.url !== "/" + CHROME_EXTENSION_ARCHIVE) return next();
+          const archive = path.resolve(server.config.root, server.config.build.outDir, CHROME_EXTENSION_ARCHIVE);
+          const bytes = await readFile(archive).catch(() => null);
+          response.setHeader("Cache-Control", "no-store");
+          if (!bytes) {
+            response.statusCode = 503;
+            response.end("Run npm run build to prepare the Chrome extension.");
+            return;
+          }
+          response.setHeader("Content-Type", "application/zip");
+          response.end(bytes);
+        });
+      },
+    },
     localExcalidrawFonts(),
     localPdfjsAssets(),
     localMathJaxAssets(),

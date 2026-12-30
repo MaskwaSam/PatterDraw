@@ -2020,6 +2020,23 @@ test("keeps the 320px production layout inside the viewport", async ({ page }) =
   }));
   expect(viewport.bodyWidth).toBeLessThanOrEqual(viewport.viewportWidth + 1);
   expect(viewport.documentWidth).toBeLessThanOrEqual(viewport.viewportWidth + 1);
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const settings = page.getByRole("dialog", { name: "Settings", exact: true });
+  await expect(settings.getByRole("button", { name: "Download extension" })).toBeInViewport();
+  await settings.getByText("How to install", { exact: true }).click();
+  await expect(settings.getByText("Load unpacked", { exact: true })).toBeVisible();
+  expect(await settings.evaluate((dialog) => dialog.scrollWidth <= dialog.clientWidth)).toBe(true);
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "More export options", exact: true }).click();
+  const exports = page.getByRole("dialog", { name: "More exports" });
+  await expect(exports).toBeVisible();
+  await expect(page.locator("#patterdraw-offline-app-shell-status")).toBeHidden();
+  await expect(exports.getByRole("button", { name: /^Excalidraw file/ })).toBeVisible();
+  expect(await exports.evaluate((dialog) => {
+    const { top, bottom } = dialog.getBoundingClientRect();
+    return top >= 0 && bottom <= innerHeight && dialog.scrollWidth <= dialog.clientWidth;
+  })).toBe(true);
+  await exports.getByRole("button", { name: "Cancel", exact: true }).click();
   await page.getByRole("button", { name: "Slides", exact: true }).click();
   await expect(page.locator("#slide-rail")).toBeVisible();
   await expect(page.getByRole("button", { name: "Close slide navigator", exact: true })).toBeVisible();
@@ -2107,7 +2124,7 @@ test("keeps the 320px production layout inside the viewport", async ({ page }) =
 
 });
 
-test("switches recent lessons offline when service workers are unavailable", async ({ page, context }, testInfo) => {
+test("switches recent lessons and saves a backup offline when service workers are unavailable", async ({ page, context }, testInfo) => {
   test.skip(testInfo.project.name !== "chromium", "The disconnected editor regression is covered once in Chromium.");
   await page.addInitScript(() => {
     Object.defineProperty(navigator, "serviceWorker", { value: undefined });
@@ -2136,6 +2153,39 @@ test("switches recent lessons offline when service workers are unavailable", asy
     await secondDialog.getByRole("button", { name: /^Offline lesson/ }).click();
     await expect(title).toHaveValue("Offline lesson");
     await expect(secondDialog).toHaveCount(0);
+    // Go through the actual file path for the first time while disconnected.
+    // Autosave alone cannot recover a board from a storage conflict.
+    await expect(page.getByTestId("scene-hydration-input-guard")).toHaveCount(0);
+    await expect(page.locator(".busy-overlay")).toHaveCount(0);
+    await title.fill("Edited while offline");
+    await page.getByTitle("Rectangle — R or 2", { exact: true }).click();
+    await expect(page.getByTestId("toolbar-rectangle")).toBeChecked();
+    await page.mouse.move(560, 360);
+    await page.mouse.down();
+    await page.mouse.move(700, 470, { steps: 5 });
+    await page.mouse.up();
+    const download = page.waitForEvent("download", { timeout: 30_000 });
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    const savedBytes = await downloadBytes(await download);
+    const archive = unzipSync(new Uint8Array(savedBytes));
+    const project = JSON.parse(strFromU8(archive["project.json"]));
+    expect(project.title).toBe("Edited while offline");
+    expect(project.scenes[project.activeSceneId].elements).toContainEqual(
+      expect.objectContaining({ type: "rectangle", isDeleted: false }),
+    );
+
+    const thirdDialog = await openRecents();
+    await thirdDialog.getByRole("button", { name: "New Project", exact: true }).click();
+    await expect(title).toHaveValue("Untitled PatterDraw canvas");
+    await expect(thirdDialog).toHaveCount(0);
+    await page.getByLabel("Open project file").setInputFiles({
+      name: "offline.patterdraw",
+      mimeType: "application/vnd.patterdraw+zip",
+      buffer: savedBytes,
+    });
+    // The original is still parked in Recents, so Open protects it by
+    // assigning the restored project a new identity.
+    await expect(title).toHaveValue("Edited while offline (copy)");
     expect(await page.evaluate(() => performance.timeOrigin)).toBe(documentStart);
   } finally {
     await context.setOffline(false);

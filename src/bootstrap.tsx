@@ -94,7 +94,8 @@ export function getMissingBootstrapCapabilities(
   }
 
   const protocol = environment.location?.protocol;
-  if (typeof protocol === "string" && protocol !== "http:" && protocol !== "https:") {
+  if (typeof protocol === "string" && protocol !== "http:" && protocol !== "https:"
+    && protocol !== "chrome-extension:") {
     missing.push("an HTTP(S) origin");
   }
 

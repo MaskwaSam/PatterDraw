@@ -1855,6 +1855,11 @@ export function canonicalizeClassroomTimeWidgetsForPersistence(
   now = Date.now(),
   createId: () => string = createLocalId,
 ): CanonicalizedClassroomTimeWidgetsForPersistence {
+  // Retain the detached file map expected by pending saves. Include deleted
+  // markers in the check because they can still require calendar scrubbing.
+  if (!elements.some((element) => element.customData?.classroomTimeWidget)) {
+    return { elements, files: { ...files } };
+  }
   const renderContext = projectOnlyPersistenceRenderContext(elements, projectCalendar, now);
   const prepared = tombstoneTransientCalendarLabels(elements, renderContext, now);
   const reconciled = reconcileClassroomTimeWidgets(prepared, {

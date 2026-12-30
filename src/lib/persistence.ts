@@ -170,6 +170,8 @@ export interface AutosaveCommitResult {
   recoveredBlock?: ClassBlock;
 }
 
+type CommittedAutosave = AutosaveCommitResult & Pick<AutosaveRevisionRecord, "manifestHash">;
+
 interface AutosaveMigrationCommitResult extends AutosaveCommitResult {
   revisionRecord: AutosaveRevisionRecord | null;
 }
@@ -418,21 +420,21 @@ export function commitAutosaveTransaction(
   parkProject?: LoadedClassroomProject,
   consumeRecent?: RecentProjectSummary,
   createClassBlock?: ClassBlock,
-): Promise<AutosaveCommitResult> {
+): Promise<CommittedAutosave> {
   if (signal?.aborted) return Promise.reject(autosaveAbortReason(signal));
   const nextRevision = nextAutosaveRevision(
     verifiedProject,
     expected?.writerId || AUTOSAVE_WRITER_ID,
     expected?.sequence ?? 0,
   );
-  return new Promise<AutosaveCommitResult>((resolve, reject) => {
+  return new Promise<CommittedAutosave>((resolve, reject) => {
     const transaction = store.transaction;
     let conflict: AutosaveConflictError | undefined;
     let recoveredBlock: ClassBlock | undefined;
     let settled = false;
     let signalAbort: Error | undefined;
     const removeAbortListener = () => signal?.removeEventListener("abort", abortForSignal);
-    const settleResolve = (result: AutosaveCommitResult) => {
+    const settleResolve = (result: CommittedAutosave) => {
       if (settled) return;
       settled = true;
       removeAbortListener();
@@ -461,6 +463,7 @@ export function commitAutosaveTransaction(
     transaction.oncomplete = () => conflict ? settleReject(conflict) : settleResolve({
       revision: nextRevision.revision,
       writerId: nextRevision.writerId,
+      manifestHash: nextRevision.manifestHash,
       ...(recoveredBlock ? { recoveredBlock } : {}),
     });
     transaction.onerror = () => settleReject(transaction.error);
@@ -1102,7 +1105,7 @@ async function setManyAndDeleteStaleAtomically(
   parkProject?: LoadedClassroomProject,
   consumeRecent?: RecentProjectSummary,
   createClassBlock?: ClassBlock,
-): Promise<AutosaveCommitResult> {
+): Promise<CommittedAutosave> {
   // Unit environments can replace createStore with an unavailable test
   // double. Production browsers always use this single readwrite transaction,
   // whose object-store serialization is the no-Web-Locks cross-tab mutex.
@@ -1138,7 +1141,11 @@ async function setManyAndDeleteStaleAtomically(
     throwIfAutosaveAborted(signal);
     precommitGuard?.();
     await setMany(parkProject ? [...entries, ...recentProjectEntries(parkProject)] : entries);
-    return { revision: nextRevision.revision, writerId: nextRevision.writerId };
+    return {
+      revision: nextRevision.revision,
+      writerId: nextRevision.writerId,
+      manifestHash: nextRevision.manifestHash,
+    };
   }
   return autosaveStore(
     "readwrite",
@@ -1273,7 +1280,7 @@ export async function saveAutosave(
   const contentSize = assertProjectFitsContentBudget(verifiedProject, pdfBytes);
   options.onContentMeasured?.(contentSize.totalBytes);
   throwIfAutosaveAborted(options.signal);
-  let commitResult: AutosaveCommitResult | undefined;
+  let commitResult: CommittedAutosave | undefined;
 
   await enqueueMutation(async (hasCrossContextLock) => {
     // A save may have waited behind a different tab/context mutation. Check
@@ -1331,7 +1338,7 @@ export async function saveAutosave(
     throwIfAutosaveAborted(options.signal);
     options.precommitGuard?.();
     await setMany(options.parkProject ? [...entries, ...recentProjectEntries(options.parkProject)] : entries);
-    commitResult = { revision: nextRevision.revision, writerId };
+    commitResult = { revision: nextRevision.revision, writerId, manifestHash: nextRevision.manifestHash };
 
     const staleKeys = getStaleAutosaveKeys(existingKeys, referencedKeys);
     if (staleKeys.length && !options.signal?.aborted) {
@@ -1347,10 +1354,13 @@ export async function saveAutosave(
   // late to undo it. Report success and advance the observed token so a
   // follow-up save cannot self-conflict against work this caller did persist.
   if (!commitResult) throw new Error("Autosave did not commit a revision.");
+  // Use the fingerprint actually written with this revision. Re-serializing
+  // a large project after commit costs a second full pass over its images.
+  const { manifestHash, ...receipt } = commitResult;
   if (expected) {
     const previous = currentObservedAutosaveBase();
     observedRevision = commitResult.revision;
-    observedManifestHash = autosaveManifestHash(verifiedProject);
+    observedManifestHash = manifestHash;
     const committed = currentObservedAutosaveBase();
     if (committed) {
       for (const listener of [...autosaveCommitListeners]) {
@@ -1362,7 +1372,7 @@ export async function saveAutosave(
       }
     }
   }
-  return { ...contentSize, ...commitResult };
+  return { ...contentSize, ...receipt };
 }
 
 async function loadAutosaveAttempt(

@@ -1,9 +1,5 @@
 import type { DataURL } from "@excalidraw/excalidraw/types";
-import {
-  GlobalWorkerOptions,
-  getDocument,
-} from "pdfjs-dist";
-import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
+import type { getDocument } from "pdfjs-dist";
 import {
   encodedDataUrlByteLength,
   getPdfImportEncodedByteBudget,
@@ -23,9 +19,6 @@ import {
   pdfAbortError,
   throwIfPdfOperationAborted,
 } from "./operation-progress";
-import { withPdfWorkerMimeQuery } from "./worker-url";
-
-GlobalWorkerOptions.workerSrc = withPdfWorkerMimeQuery(pdfWorkerUrl);
 
 // PDF.js 6.2.108 still consumes these legacy hardening flags at runtime, but
 // its public DocumentInitParameters type no longer declares them.
@@ -328,7 +321,10 @@ export async function renderLightPdfPagePreview({
   assertRasterSize(targetWidth, targetHeight, rasterBudget);
   const rasterOptions = getPdfJsRasterOptions(rasterBudget);
   const encodedBudget = getPdfImportEncodedByteBudget(rasterBudget);
-  const { assertPdfEmbeddedImageLimit } = await import("./embedded-image-limits");
+  const [{ assertPdfEmbeddedImageLimit }, { getDocument }] = await Promise.all([
+    import("./embedded-image-limits"),
+    import("./runtime"),
+  ]);
   await assertPdfEmbeddedImageLimit(bytes, rasterOptions.maxImageSize, {
     immutableSha256,
     maxEdge: rasterBudget.maxEdge,

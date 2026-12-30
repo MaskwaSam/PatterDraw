@@ -30,7 +30,8 @@ import type {
   PdfPreferences,
 } from "../lib/pdf/pdf-preferences";
 
-interface TopBarProps extends Pick<SettingsMenuProps, "activeClassBlock" | "onOpenClassBlock"> {
+interface TopBarProps extends Pick<SettingsMenuProps,
+  "activeClassBlock" | "onOpenClassBlock" | "boardBackground" | "onBoardBackgroundChange"> {
   placement?: "top" | "bottom";
   statusControls?: ReactNode;
   title: string;
@@ -258,6 +259,8 @@ export function TopBar({
   onFeaturePreferenceChange,
   onPdfPreferenceChange,
   onThemePreferenceChange,
+  boardBackground,
+  onBoardBackgroundChange,
   onOpenShortcutHelp,
   onOpenRecentProjects,
   activeClassBlock,
@@ -304,6 +307,8 @@ export function TopBar({
           onPreferenceChange={onFeaturePreferenceChange}
           onPdfPreferenceChange={onPdfPreferenceChange}
           onThemePreferenceChange={onThemePreferenceChange}
+          boardBackground={boardBackground}
+          onBoardBackgroundChange={onBoardBackgroundChange}
           onOpenShortcutHelp={onOpenShortcutHelp}
           onOpenRecentProjects={onOpenRecentProjects}
           activeClassBlock={activeClassBlock}

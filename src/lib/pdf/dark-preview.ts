@@ -1,10 +1,5 @@
 import type { DataURL } from "@excalidraw/excalidraw/types";
-import {
-  GlobalWorkerOptions,
-  OPS,
-  getDocument,
-} from "pdfjs-dist";
-import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
+import type { getDocument } from "pdfjs-dist";
 import {
   getBrowserPdfRasterBudget,
   getPdfImportEncodedByteBudget,
@@ -13,9 +8,6 @@ import {
   releasePdfRasterCanvas,
   type PdfRasterBudget,
 } from "./raster-limits";
-import { withPdfWorkerMimeQuery } from "./worker-url";
-
-GlobalWorkerOptions.workerSrc = withPdfWorkerMimeQuery(pdfWorkerUrl);
 
 // PDF.js 6.2.108 still consumes these legacy hardening flags at runtime, but
 // its public DocumentInitParameters type no longer declares them. Keep the
@@ -29,33 +21,6 @@ type SafePdfDocumentInitParameters = NonNullable<Parameters<typeof getDocument>[
 /** Matches Excalidraw's dark-canvas transform used for page previews. */
 export const DARK_PDF_CANVAS_FILTER = "invert(93%) hue-rotate(180deg)";
 const DARK_PDF_CANVAS_INVERSE_FILTER = "hue-rotate(180deg) invert(100%) contrast(116.2790698%)";
-
-// Colour image XObjects are deliberately absent so pictures retain their
-// natural colours. Image masks stay with vector content: PDF authors commonly
-// use them for text, glyphs, and single-colour artwork.
-const VECTOR_PAINT_OPERATORS = new Set<number>([
-  OPS.stroke,
-  OPS.closeStroke,
-  OPS.fill,
-  OPS.eoFill,
-  OPS.fillStroke,
-  OPS.eoFillStroke,
-  OPS.closeFillStroke,
-  OPS.closeEOFillStroke,
-  OPS.showText,
-  OPS.showSpacedText,
-  OPS.nextLineShowText,
-  OPS.nextLineSetSpacingShowText,
-  OPS.shadingFill,
-  OPS.paintImageMaskXObject,
-  OPS.paintImageMaskXObjectGroup,
-  OPS.paintImageMaskXObjectRepeat,
-  OPS.paintSolidColorImageMask,
-  // PDF.js folds optimized path painting into constructPath and passes the
-  // actual fill/stroke operator as an argument rather than a second op.
-  OPS.constructPath,
-  OPS.rawFillPath,
-]);
 
 const FILTERED_CANVAS_METHODS = new Set<PropertyKey>([
   "fill",
@@ -372,7 +337,37 @@ export async function renderDarkPdfPreview({
   let currentOperation: number | null = null;
   const rasterOptions = getPdfJsRasterOptions(rasterBudget);
   const embeddedImageBudget = getPdfImportEncodedByteBudget(rasterBudget);
-  const { assertPdfEmbeddedImageLimit } = await import("./embedded-image-limits");
+  const [{ assertPdfEmbeddedImageLimit }, { getDocument, OPS }] = await Promise.all([
+    import("./embedded-image-limits"),
+    import("./runtime"),
+  ]);
+  // Colour image XObjects are deliberately absent so pictures retain their
+  // natural colours. Image masks stay with vector content: PDF authors commonly
+  // use them for text, glyphs, and single-colour artwork.
+  const vectorPaintOperators = new Set<number>([
+    OPS.stroke,
+    OPS.closeStroke,
+    OPS.fill,
+    OPS.eoFill,
+    OPS.fillStroke,
+    OPS.eoFillStroke,
+    OPS.closeFillStroke,
+    OPS.closeEOFillStroke,
+    OPS.showText,
+    OPS.showSpacedText,
+    OPS.nextLineShowText,
+    OPS.nextLineSetSpacingShowText,
+    OPS.shadingFill,
+    OPS.paintImageMaskXObject,
+    OPS.paintImageMaskXObjectGroup,
+    OPS.paintImageMaskXObjectRepeat,
+    OPS.paintSolidColorImageMask,
+    // PDF.js folds optimized path painting into constructPath and passes the
+    // actual fill/stroke operator as an argument rather than a second op.
+    OPS.constructPath,
+    OPS.rawFillPath,
+  ]);
+
   await assertPdfEmbeddedImageLimit(bytes, rasterOptions.maxImageSize, {
     immutableSha256,
     maxEdge: rasterBudget.maxEdge,
@@ -546,7 +541,7 @@ export async function renderDarkPdfPreview({
           : target.fillStyle;
         const darkenVectorPaint = targetInfo.isRenderSurface
           && !isCanvasPattern(style)
-          && (currentOperation === null || VECTOR_PAINT_OPERATORS.has(currentOperation));
+          && (currentOperation === null || vectorPaintOperators.has(currentOperation));
         const previousFilter = target.filter;
         if (darkenVectorPaint) {
           targetInfo.containsFilteredPaint = true;
