@@ -183,7 +183,7 @@ async function verifyOfflineEditor(folder: string) {
   }
 }
 
-test("Settings downloads an on-demand local ZIP that opens and reuses the full offline editor", async ({ page }) => {
+test("Settings downloads an on-demand local ZIP that opens and reuses the full offline editor", async ({ page, request }) => {
   const archives: string[] = [];
   page.on("request", (request) => {
     if (request.url().endsWith(".zip")) archives.push(request.url());
@@ -203,11 +203,17 @@ test("Settings downloads an on-demand local ZIP that opens and reuses the full o
     button.click(),
   ]);
   expect(archives).toEqual([url]);
+  expect(response.status()).toBe(200);
   expect(response.headers()["content-type"]).toContain("application/zip");
   expect(download.suggestedFilename()).toBe("PatterDraw-Chrome.zip");
   await expect(settings.getByText("Load unpacked", { exact: true })).toBeVisible();
   const bytes = await readFile(await download.path());
-  expect(bytes.equals(await response.body())).toBe(true);
+  // The ZIP exceeds Chromium's inspector body cache. Compare it with the
+  // served artifact independently of the one browser request asserted above.
+  const expected = await request.get(url, { maxRedirects: 0 });
+  expect(expected.status()).toBe(200);
+  expect(bytes.equals(await expected.body())).toBe(true);
+  await expected.dispose();
   const files = unzipSync(bytes);
   const manifest = JSON.parse(strFromU8(files["manifest.json"]));
   expect(manifest.manifest_version).toBe(3);

@@ -20,12 +20,13 @@ export function ChromeExtensionSettings() {
         signal: controller.signal,
       });
       if (!response.ok) throw new Error("Installer unavailable");
-      const archive = await response.blob();
-      const header = new Uint8Array(await archive.slice(0, 4).arrayBuffer());
-      if (header[0] !== 0x50 || header[1] !== 0x4b || header[2] !== 3 || header[3] !== 4) {
+      // Chrome can fail to spool a large response directly to a Blob even
+      // after a successful GET. Read the ZIP once and validate it in memory.
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      if (bytes[0] !== 0x50 || bytes[1] !== 0x4b || bytes[2] !== 3 || bytes[3] !== 4) {
         throw new Error("Invalid installer");
       }
-      downloadBlob(archive, "PatterDraw-Chrome.zip");
+      downloadBlob(new Blob([bytes], { type: "application/zip" }), "PatterDraw-Chrome.zip");
       setStatus("ready");
       if (instructions.current) instructions.current.open = true;
     } catch {

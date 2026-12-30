@@ -1,6 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { readFile } from "node:fs/promises";
-import { strFromU8, unzipSync } from "fflate";
+import { strFromU8, unzipSync, zipSync } from "fflate";
 import { PDFDocument } from "pdf-lib";
 
 async function ready(page: Page) {
@@ -262,4 +262,35 @@ test("Settings only fetches a requested ZIP and lets the user retry an unavailab
   await expect.poll(() => requests).toBe(2);
   await expect(dialog.getByRole("alert")).toBeVisible();
   await expect(button).toBeEnabled();
+});
+
+test("Settings downloads the ZIP when Chrome cannot spool a response directly to a Blob", async ({ page }) => {
+  const archive = Buffer.from(zipSync({ "manifest.json": Buffer.from('{"manifest_version":3}') }));
+  let requests = 0;
+  await page.route("**/assets/patterdraw-chrome.zip", async (route) => {
+    requests++;
+    await route.fulfill({ status: 200, contentType: "application/zip", body: archive });
+  });
+  // A persistent Chrome profile can receive a valid 200 response and still
+  // reject Response.blob(). Keep all other response readers functional.
+  await page.addInitScript(() => {
+    const original = Response.prototype.blob;
+    Response.prototype.blob = function () {
+      if (this.url.endsWith("/assets/patterdraw-chrome.zip")) {
+        return Promise.reject(new TypeError("Failed to fetch"));
+      }
+      return original.call(this);
+    };
+  });
+  await page.goto("/");
+  await ready(page);
+  const dialog = await settings(page);
+  const [download] = await Promise.all([
+    page.waitForEvent("download", { timeout: 15_000 }),
+    dialog.getByRole("button", { name: "Download extension", exact: true }).click(),
+  ]);
+  expect(requests).toBe(1);
+  expect(download.suggestedFilename()).toBe("PatterDraw-Chrome.zip");
+  expect(await readFile(await download.path())).toEqual(archive);
+  await expect(dialog.getByText("Load unpacked", { exact: true })).toBeVisible();
 });
