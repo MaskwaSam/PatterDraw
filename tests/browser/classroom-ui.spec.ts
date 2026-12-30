@@ -2792,6 +2792,10 @@ test("customizes optional features from device-local settings", async ({ page })
   await expect(dialog).toBeVisible();
   await expect(dialog).toContainText("Preferences stay on this device.");
   const recentProjects = dialog.getByRole("button", { name: /^Recent Projects\b/ });
+  const extension = dialog.getByRole("group", { name: "Chrome extension", exact: true });
+  const downloadExtension = extension.getByRole("button", { name: "Download extension", exact: true });
+  const installHelp = extension.getByText("How to install", { exact: true });
+  const installStep = extension.getByText("Load unpacked", { exact: true });
   const slidesPreference = dialog.getByRole("switch", { name: "Slides", exact: true });
   const restoreDefaults = dialog.getByRole("button", { name: "Restore defaults", exact: true });
   const blockButtons = dialog.getByRole("group", { name: "Class blocks" }).getByRole("button");
@@ -2802,7 +2806,20 @@ test("customizes optional features from device-local settings", async ({ page })
   }
   await expect(recentProjects).toBeFocused();
   await page.keyboard.press("Tab");
+  await expect(downloadExtension).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(installHelp).toBeFocused();
+  await expect(installStep).toBeHidden();
+  await page.keyboard.press("Enter");
+  await expect(installStep).toBeVisible();
+  await page.keyboard.press("Space");
+  await expect(installStep).toBeHidden();
+  await page.keyboard.press("Tab");
   await expect(slidesPreference).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(installHelp).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(downloadExtension).toBeFocused();
   await page.keyboard.press("Shift+Tab");
   await expect(recentProjects).toBeFocused();
   await page.keyboard.press("ControlOrMeta+Shift+H");
