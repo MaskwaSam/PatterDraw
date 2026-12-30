@@ -371,9 +371,26 @@ function offlineAppShellBundle(): Plugin {
   };
 }
 
+// Excalidraw 0.18.1 uses unload only to reset its blur state. Register that
+// cleanup on pagehide, including when the browser caches a page for Back.
+// Keep the editor's beforeunload handlers for pending edits unchanged.
+const excalidrawPageHide = {
+  name: "excalidraw-pagehide",
+  transform(code: string, id: string) {
+    if (!/\/@excalidraw\/excalidraw\/dist\/(?:dev|prod)\/index\.js$/.test(id)) return;
+    const listener = /(\(window,\s*)"unload"(?: \/\* UNLOAD \*\/)?(?=,\s*this\.onUnload,)/;
+    if (!listener.test(code)) throw new Error("Review Excalidraw's page-exit handler after the dependency change.");
+    return code.replace(listener, '$1"pagehide"');
+  },
+};
+
 export default defineConfig({
   base: "./",
+  optimizeDeps: {
+    rolldownOptions: { plugins: [excalidrawPageHide] },
+  },
   plugins: [
+    excalidrawPageHide,
     react(),
     {
       name: "serve-built-chrome-extension",

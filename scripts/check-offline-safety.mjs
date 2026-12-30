@@ -29,6 +29,9 @@ if (!mainSource.includes("installLocalExcalidrawAssets()")) {
   findings.push("src/main.tsx:1 local Excalidraw asset path is not installed");
 }
 const indexSource = await readFile(path.join(root, "index.html"), "utf8");
+if (!indexSource.includes('href="/extension/icons/32.png?inline"')) {
+  findings.push("index.html: use the bundled PatterDraw icon without a network request");
+}
 const cspMatch = indexSource.match(
   /<meta\s+http-equiv=["']Content-Security-Policy["'][^>]*\scontent="([^"]+)"/i,
 );

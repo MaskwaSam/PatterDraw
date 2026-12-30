@@ -1675,6 +1675,16 @@ test("keeps A usable, bounds B/C/D updates, and advances after A closes", async 
 
 test("loads the production bundle and working board from the root static path", async ({ page }) => {
   const { badResponses, consoleErrors, failedRequests, pageErrors, requests, unhandledRejections } = await captureBrowserProblems(page);
+  // Some engines still accept unload silently. Catch the registration even
+  // when the browser doesn't emit Chrome's Permissions Policy warning.
+  await page.addInitScript(() => {
+    window.addEventListener = new Proxy(window.addEventListener, {
+      apply(target, receiver, args) {
+        if (args[0] === "unload") console.error("Unexpected window unload listener");
+        return Reflect.apply(target, receiver, args);
+      },
+    });
+  });
 
   const response = await page.goto("/", { waitUntil: "domcontentloaded" });
   expect(response).not.toBeNull();
@@ -1685,6 +1695,11 @@ test("loads the production bundle and working board from the root static path", 
   await expect(page.getByRole("textbox", { name: "Project title", exact: true })).toHaveValue("Untitled PatterDraw canvas");
 
   await settleBrowserProblems(page);
+  // Browser-initiated /favicon.ico requests can be invisible to Playwright.
+  const icon = await page.locator('link[rel="icon"]').evaluateAll((links) =>
+    links.map((link) => link.getAttribute("href")));
+  const iconBytes = await readFile(new URL("../../extension/icons/32.png", import.meta.url));
+  expect.soft(icon).toEqual([`data:image/png;base64,${iconBytes.toString("base64")}`]);
   expect(failedRequests, failedRequests.join("\n")).toEqual([]);
   expect(badResponses, badResponses.join("\n")).toEqual([]);
   expect(consoleErrors, consoleErrors.join("\n")).toEqual([]);
